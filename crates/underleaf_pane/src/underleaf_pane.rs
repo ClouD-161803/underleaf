@@ -216,20 +216,28 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
                 break;
             }
         }
-        let (folders, source) = workspace.read_with(cx, |workspace, cx| {
-            let folders: Vec<PathBuf> = workspace
-                .visible_worktrees(cx)
-                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                .collect();
-            let source = workspace
-                .items_of_type::<Editor>(cx)
-                .find_map(|editor| tex_path(editor.read(cx), cx));
-            (folders, source)
-        })?;
         let home = util::paths::home_dir().join(PAPERS);
-        let opened = source.clone();
-        let root = cx
-            .background_spawn(async move {
+        let mut known: Option<(Option<PathBuf>, PathBuf)> = None;
+        let (source, root) = loop {
+            let (folders, source, shown) = workspace.read_with(cx, |workspace, cx| {
+                let folders: Vec<PathBuf> = workspace
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                    .collect();
+                let source = workspace
+                    .items_of_type::<Editor>(cx)
+                    .find_map(|editor| tex_path(editor.read(cx), cx));
+                let shown = workspace.item_of_type::<PdfView>(cx).is_some();
+                (folders, source, shown)
+            })?;
+            if shown {
+                return Ok(());
+            }
+            if let Some(known) = known.take_if(|(at, _)| *at == source) {
+                break known;
+            }
+            let (home, opened) = (home.clone(), source.clone());
+            let root = cx.background_spawn(async move {
                 let home = home.canonicalize().ok()?;
                 let folder = folders.into_iter().find(|folder| {
                     folder
@@ -237,10 +245,11 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
                         .is_ok_and(|folder| folder != home && folder.starts_with(&home))
                 })?;
                 shield::run(|| build::find_root(&opened.unwrap_or(folder), None)).flatten()
-            })
-            .await;
-        let Some(root) = root else {
-            return Ok(());
+            });
+            let Some(root) = root.await else {
+                return Ok(());
+            };
+            known = Some((source, root));
         };
         if source.is_none() {
             let open = workspace.update_in(cx, |workspace, window, cx| {

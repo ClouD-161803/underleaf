@@ -17,6 +17,7 @@ use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
     build::{Finding, Kind},
+    page::{Glyph, PageText},
     synctex::Position,
 };
 use workspace::{AppState, ItemHandle as _, MultiWorkspace, Workspace};
@@ -24,6 +25,7 @@ use workspace::{AppState, ItemHandle as _, MultiWorkspace, Workspace};
 use crate::{
     Jump,
     diagnostics::Panel,
+    motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::PdfView,
 };
@@ -121,6 +123,32 @@ fn a_file_made_by_a_build_is_not_a_source() {
     ] {
         assert!(!is_source(Path::new(name)), "{name}");
     }
+}
+
+#[test]
+fn the_caret_stays_on_its_word_after_a_rebuild() {
+    let page = |text: &str| PageText {
+        glyphs: text
+            .chars()
+            .map(|letter| Glyph {
+                text: letter.to_string(),
+                ..Glyph::default()
+            })
+            .collect(),
+        ..PageText::default()
+    };
+    let old = "the tide of the sea and the tide of the lake";
+    let at = old.rfind("tide").unwrap();
+    for new in [
+        "now the tide of the sea and the tide of the lake",
+        "the sea and the tide of the lake",
+        "the tide of the sea and the tide in a lake",
+    ] {
+        let found = follow(&page(old), &page(new), at);
+        assert_eq!(found, new.rfind("tide").unwrap(), "{new}");
+    }
+    assert_eq!(follow(&page(old), &page("moon"), at), at);
+    assert_eq!(follow(&page(""), &page(old), 0), 0);
 }
 
 struct Picture(Arc<RenderImage>);

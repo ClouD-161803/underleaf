@@ -34,7 +34,9 @@ use workspace::{
 
 use crate::{
     FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark, ToggleDraft,
-    ToggleStopAtFirstError, open_origin,
+    ToggleStopAtFirstError,
+    motion::follow,
+    open_origin,
     paper::{BuildState, Paper, PaperEvent},
     save_and_build, tell, text,
 };
@@ -144,7 +146,7 @@ pub struct PdfView {
     failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
-    waiting: Option<Waiting>,
+    waiting: Option<(usize, Waiting)>,
     unseen: Option<Spot>,
     places: HashMap<PathBuf, Place>,
     gesture: Option<(Gesture, Instant)>,
@@ -297,7 +299,7 @@ impl PdfView {
             CommandOutcome::Done => {}
             CommandOutcome::Yank(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CommandOutcome::NeedPage(page) => {
-                self.waiting = Some(waiting);
+                self.waiting = Some((page, waiting));
                 self.request_text(page, cx);
             }
         }
@@ -305,10 +307,10 @@ impl PdfView {
         cx.notify();
     }
 
-    fn resume(&mut self, cx: &mut Context<Self>) {
-        match self.waiting.take() {
-            Some(Waiting::Command(command)) => self.run(command, cx),
-            Some(Waiting::Arrive(spot)) => self.arrive(spot, cx),
+    fn resume(&mut self, page: usize, cx: &mut Context<Self>) {
+        match self.waiting.take_if(|(waiting, _)| *waiting == page) {
+            Some((_, Waiting::Command(command))) => self.run(command, cx),
+            Some((_, Waiting::Arrive(spot))) => self.arrive(spot, cx),
             None => {}
         }
         cx.notify();
@@ -561,6 +563,9 @@ impl PdfView {
                 self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
             }
         }
+        if let Some(caret) = self.view.caret() {
+            self.request_text(caret.page, cx);
+        }
         self.rendering.retain(|slot, _| wanted.contains(slot));
         let stale: Vec<Slot> = self
             .shown
@@ -763,17 +768,25 @@ impl PdfView {
             let text = pending.await.log_err();
             this.update(cx, |this, cx| {
                 let Some(text) = text else {
-                    this.waiting = None;
+                    this.waiting.take_if(|(waiting, _)| *waiting == page);
                     return;
                 };
                 this.text_tasks.remove(&page);
                 if let Some(slot) = this.texts.0.get_mut(page) {
-                    *slot = Some(Text {
+                    let old = slot.replace(Text {
                         revision: pdf.revision,
-                        text,
+                        text: text.clone(),
                     });
+                    if let (Some(old), Some(caret)) = (old, this.view.caret())
+                        && caret.page == page
+                    {
+                        let glyph = follow(&old.text, &text, caret.glyph);
+                        this.guard(cx, |this, _| {
+                            this.view.set_caret(Caret { page, glyph }, &this.texts)
+                        });
+                    }
                 }
-                this.resume(cx);
+                this.resume(page, cx);
             })
             .ok();
         });
