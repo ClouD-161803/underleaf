@@ -1077,6 +1077,7 @@ impl PdfView {
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.paper.read(cx);
         let state = paper.state();
+        let figure = paper.target().figure.is_some();
         let mode = self.view.viewport().mode();
         let color = if state == BuildState::Failed {
             Color::Error
@@ -1113,7 +1114,7 @@ impl PdfView {
             .bg(cx.theme().colors().toolbar_background)
             .child(recompile)
             .child(self.menu(cx))
-            .when(paper.target().figure.is_some(), |bar| {
+            .when(figure, |bar| {
                 bar.child(
                     Button::new("paper", text::PAPER)
                         .tooltip(|_, cx| Tooltip::for_action(text::PAPER, &ShowPaper, cx))

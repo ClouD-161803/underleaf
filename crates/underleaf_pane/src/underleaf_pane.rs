@@ -141,7 +141,7 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
         return;
     };
     let mut reported = None;
-    let mut following = None;
+    let mut _following = None;
     cx.subscribe_in(
         &cx.entity(),
         window,
@@ -154,7 +154,7 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             if !matches!(event, EditorEvent::SelectionsChanged { local: true }) {
                 return;
             }
-            following = tex_path(editor, cx).map(|path| follow_cursor(path, window, cx));
+            _following = tex_path(editor, cx).map(|path| follow_cursor(path, window, cx));
             let word = match editor.selections.pending_mode() {
                 Some(SelectMode::Word(word)) => Some(word),
                 _ => None,

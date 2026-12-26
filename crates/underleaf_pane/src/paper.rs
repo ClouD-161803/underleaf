@@ -14,7 +14,7 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{self, Cancel, Finding, Options, Outcome, Target},
+    build::{Cancel, Finding, Options, Outcome, Target},
     page::PageText,
     pdf::Document,
     shield,
