@@ -63,11 +63,13 @@ pub(super) struct Context<'a> {
 #[derive(Debug, Default)]
 pub(super) struct Grams {
     places: HashMap<u64, Vec<(u32, u32)>>,
+    headings: HashMap<String, Vec<(u32, u32)>>,
 }
 
 impl Grams {
     pub fn new(sources: &[Source]) -> Self {
         let mut places: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+        let mut headings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         for (index, source) in sources.iter().enumerate() {
             let chars: Vec<char> = source.atoms.iter().map(|atom| atom.ch).collect();
             for (at, gram) in chars.windows(GRAM).enumerate() {
@@ -76,8 +78,15 @@ impl Grams {
                     .or_default()
                     .push((index as u32, at as u32));
             }
+            for (start, end) in source.headings() {
+                let title = chars[start as usize..end as usize].iter().collect();
+                headings
+                    .entry(title)
+                    .or_default()
+                    .push((index as u32, start));
+            }
         }
-        Self { places }
+        Self { places, headings }
     }
 }
 
@@ -116,7 +125,7 @@ impl PageMap {
             solve(&task, &mut inks, &mut matched, context.sources);
         }
         entries(&mut inks, &mut matched, &hints, context);
-        search(&mut inks, &mut matched, &hints, context);
+        search(text, &mut inks, &mut matched, &hints, context);
         let mut places: Vec<(u32, u32, u32, u32)> = inks
             .iter()
             .enumerate()
@@ -737,6 +746,7 @@ fn bridge(
 }
 
 fn search(
+    text: &PageText,
     inks: &mut [Ink],
     matched: &mut [Option<(u32, u32)>],
     hints: &[Option<Hint>],
@@ -761,7 +771,42 @@ fn search(
         if end - i > GRAM {
             find_run(i, end, inks, matched, hints, context);
         }
+        if inks[i..end].iter().all(|ink| ink.hit.is_none()) {
+            find_head(text, &mut inks[i..end], hints, context);
+        }
         i = end;
+    }
+}
+
+fn find_head(text: &PageText, inks: &mut [Ink], hints: &[Option<Hint>], context: &Context<'_>) {
+    let letter = |ink: &Ink| ink.ch.is_alphabetic();
+    let Some(from) = inks.iter().position(letter) else {
+        return;
+    };
+    let to = inks.iter().rposition(letter).map_or(from, |at| at + 1);
+    let line = text.glyphs[inks[from].glyph as usize].baseline;
+    let mut lines = text.glyphs.iter().map(|glyph| glyph.baseline - line);
+    if to - from < 3 || !(lines.clone().all(|y| y > -2.0) || lines.all(|y| y < 2.0)) {
+        return;
+    }
+    let title: String = inks[from..to].iter().map(|ink| ink.ch).collect();
+    let Some(places) = (context.grams)().headings.get(&title) else {
+        return;
+    };
+    let anchor = hints[inks[from].glyph as usize].and_then(|hint| bands(&hint, context, 0));
+    let before = |place: &&(u32, u32)| {
+        anchor.is_some_and(|(home, band, _)| home == place.0 as usize && place.1 <= band.1)
+    };
+    let (source, start) = *places.iter().rev().find(before).unwrap_or(&places[0]);
+    let atoms = &context.sources[source as usize].atoms[start as usize..];
+    for (ink, atom) in inks[from..to].iter_mut().zip(atoms) {
+        ink.hit = Some(Hit {
+            source,
+            start: atom.start,
+            end: atom.end,
+            exact: true,
+            direct: false,
+        });
     }
 }
 
