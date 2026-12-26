@@ -15,6 +15,7 @@ pub const FOLLOW: &str = "Follow source cursor";
 pub const WINDOW: &str = "In a window of its own";
 pub const LOG: &str = "Open build log";
 pub const COPY: &str = "Save copy to Downloads";
+pub const FIND: &str = "Find in the PDF";
 pub const OPTIONS: &str = "Build options";
 pub const NO_ROOT: &str = "A LaTeX root document was not found in this folder.";
 pub const COPY_NO_PDF: &str = "A PDF has not been built yet. Recompile before saving a copy.";

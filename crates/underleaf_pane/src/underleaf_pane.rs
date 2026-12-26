@@ -61,6 +61,9 @@ actions!(
         OpenLog,
         SaveCopy,
         ShowPaper,
+        Find,
+        AcceptFind,
+        CancelFind,
     ]
 );
 
@@ -70,6 +73,7 @@ const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu"
 const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
 const PDF_WINDOW: &str = "UnderleafPdfWindow";
+const FIND: &str = "UnderleafFind > Editor";
 
 pub fn init(cx: &mut App) {
     shield::install(|info| log::error!("{info}"));
@@ -85,6 +89,10 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
         KeyBinding::new("cmd-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
+        KeyBinding::new("/", Find, Some(PDF)),
+        KeyBinding::new("cmd-f", Find, Some(PDF)),
+        KeyBinding::new("enter", AcceptFind, Some(FIND)),
+        KeyBinding::new("escape", CancelFind, Some(FIND)),
         KeyBinding::new("cmd-w", ToggleWindow, Some(PDF_WINDOW)),
         KeyBinding::new("cmd-shift-w", ToggleWindow, Some(PDF_WINDOW)),
         KeyBinding::new("cmd-alt-p", ShowPaper, Some(PDF)),

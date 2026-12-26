@@ -1058,6 +1058,53 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+    })
+    .await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    let at = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (text, glyph) = view.caret_text()?;
+            let rest = text.glyphs[glyph..].iter().take(12);
+            let rest: String = rest.map(|glyph| glyph.text.as_str()).collect();
+            Some((view.current_page()?, glyph, rest))
+        })
+    };
+    let title = "Rotating Shallow";
+    cx.simulate_keystrokes("/");
+    cx.simulate_input(title);
+    cx.simulate_keystrokes("enter");
+    wait(cx, |cx| at(cx).is_some()).await;
+    let entry = at(cx).unwrap();
+    assert!(title.replace(' ', "").starts_with(&entry.2.replace(' ', "")));
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+    cx.simulate_keystrokes("n");
+    wait(cx, |cx| at(cx).is_some_and(|at| at != entry)).await;
+    let heading = at(cx).unwrap();
+    assert!(heading.0 > entry.0);
+    assert_eq!(heading.2, entry.2);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(at(cx).as_ref(), Some(&entry));
+    cx.simulate_keystrokes("g d");
+    wait(cx, |cx| at(cx).is_some_and(|at| at != entry)).await;
+    assert_eq!(at(cx).unwrap().0, heading.0);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(at(cx), Some(entry));
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("escape 2 shift-g");
+    wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
+}
+
+#[gpui::test]
 async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let file = folder.cache.path().join("file");
