@@ -10,6 +10,13 @@ pub use motion::caret_at;
 pub use viewport::{Mode, PagePoint, Place, Size, Viewport, VisiblePage, compute_text_box};
 
 const MAX_COUNT: usize = 100_000;
+const MAX_JUMP_LIST: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JumpEntry {
+    caret: Option<Caret>,
+    place: Place,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Caret {
@@ -122,6 +129,8 @@ pub struct View {
     caret: Option<Caret>,
     desired_x: Option<f32>,
     pending_count: Option<usize>,
+    follow_cursor: bool,
+    jump_list: Vec<JumpEntry>,
 }
 
 impl View {
@@ -131,6 +140,8 @@ impl View {
             caret: None,
             desired_x: None,
             pending_count: None,
+            follow_cursor: false,
+            jump_list: Vec::new(),
         }
     }
 
@@ -346,6 +357,116 @@ impl View {
             self.set_caret(c, source);
         }
         Ok(hit)
+    }
+
+    pub fn follow_cursor(&self) -> bool {
+        self.follow_cursor
+    }
+
+    pub fn set_follow_cursor(&mut self, enabled: bool) {
+        self.follow_cursor = enabled;
+    }
+
+    pub fn toggle_follow_cursor(&mut self) -> bool {
+        self.follow_cursor = !self.follow_cursor;
+        self.follow_cursor
+    }
+
+    pub fn arrive_from_source(
+        &mut self,
+        page: usize,
+        glyph: Option<usize>,
+        rect: Rect,
+        record_jump: bool,
+        source: &impl PageSource,
+    ) -> CommandOutcome {
+        if self.viewport.page_count() == 0 {
+            return CommandOutcome::Done;
+        }
+        let target_page = page.min(self.viewport.page_count() - 1);
+        let page_text = source.page_text(target_page);
+        if glyph.is_none() && page_text.is_none() {
+            return CommandOutcome::NeedPage(target_page);
+        }
+
+        let (new_caret, new_desired_x, reveal_rect) = match (page_text, glyph) {
+            (Some(pt), Some(g)) if !pt.glyphs.is_empty() => {
+                let idx = g.min(pt.glyphs.len() - 1);
+                (
+                    Some(Caret {
+                        page: target_page,
+                        glyph: idx,
+                    }),
+                    Some(motion::glyph_center_x(pt, idx)),
+                    pt.glyphs[idx].rect,
+                )
+            }
+            (Some(pt), None) if !pt.glyphs.is_empty() => {
+                let mx = (rect.x0 + rect.x1) * 0.5;
+                let my = (rect.y0 + rect.y1) * 0.5;
+                match caret_at(pt, mx, my) {
+                    Some(idx) => (
+                        Some(Caret {
+                            page: target_page,
+                            glyph: idx,
+                        }),
+                        Some(motion::glyph_center_x(pt, idx)),
+                        pt.glyphs[idx].rect,
+                    ),
+                    None => (self.caret, self.desired_x, rect),
+                }
+            }
+            (Some(_), _) => (self.caret, self.desired_x, rect),
+            (None, Some(g)) => (
+                Some(Caret {
+                    page: target_page,
+                    glyph: g,
+                }),
+                Some((rect.x0 + rect.x1) * 0.5),
+                rect,
+            ),
+            (None, None) => unreachable!(),
+        };
+
+        if record_jump && new_caret != self.caret {
+            self.push_jump();
+        }
+        self.caret = new_caret;
+        self.desired_x = new_desired_x;
+        self.pending_count = None;
+        self.viewport.reveal_if_outside(target_page, reveal_rect);
+        CommandOutcome::Done
+    }
+
+    pub fn follow_source(
+        &mut self,
+        page: usize,
+        glyph: Option<usize>,
+        rect: Rect,
+        source: &impl PageSource,
+    ) -> CommandOutcome {
+        if !self.follow_cursor {
+            return CommandOutcome::Done;
+        }
+        self.arrive_from_source(page, glyph, rect, false, source)
+    }
+
+    fn push_jump(&mut self) {
+        let entry = JumpEntry {
+            caret: self.caret,
+            place: self.viewport.place(),
+        };
+        if let Some(last) = self.jump_list.last()
+            && last.caret == entry.caret
+            && last.place.page == entry.place.page
+            && (last.place.y - entry.place.y).abs() < 1e-3
+        {
+            return;
+        }
+        if self.jump_list.len() >= MAX_JUMP_LIST {
+            self.jump_list.remove(0);
+        }
+        self.jump_list.push(entry);
     }
 
     fn run_goto_start(
