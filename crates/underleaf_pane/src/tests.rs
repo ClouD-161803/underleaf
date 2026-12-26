@@ -9,7 +9,7 @@ use std::{
 use editor::Editor;
 use gpui::{
     AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
-    NoopTextSystem, Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext,
+    NoopTextSystem, PinchEvent, Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, Window, canvas, point, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
@@ -23,7 +23,7 @@ use underleaf::{
 use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::{
-    Jump,
+    FitPage, FitText, Jump,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
@@ -637,6 +637,73 @@ async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppCont
     let old = drawn(cx).unwrap();
     wait(cx, |cx| drawn(cx).unwrap() != old).await;
     assert!((drawn(cx).unwrap() / old - larger / scale).abs() < 0.01);
+}
+
+#[gpui::test]
+async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let resize = |width: f32, cx: &mut VisualTestContext| {
+        cx.simulate_resize(size(px(width), px(700.0)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let ends = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let viewport = view.viewport();
+            let (left, right) = viewport.text_box().unwrap();
+            let end = |x: f32| viewport.to_window(0, x, 0.0).unwrap().0;
+            (end(left), viewport.window_size().width - end(right))
+        })
+    };
+    let scale = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.viewport().scale())
+    };
+    let mut last = 0.0;
+    for width in [500.0, 700.0, 900.0] {
+        resize(width, cx);
+        let (left, right) = ends(cx);
+        assert!((left - right).abs() < 1.0, "{left} {right}");
+        assert!(left > 0.0 && left < 0.05 * width, "{left} of {width}");
+        assert!(scale(cx) > last);
+        last = scale(cx);
+    }
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    cx.dispatch_action(FitPage);
+    let page = view.read_with(cx, |view, _| view.viewport().page_rect(0).unwrap());
+    assert!(page.y1 - page.y0 <= 700.0 && page.x1 - page.x0 <= 900.0);
+    cx.dispatch_action(FitText);
+    assert!((scale(cx) - last).abs() < 0.001);
+    cx.simulate_event(PinchEvent {
+        position: point(px(300.0), px(400.0)),
+        delta: 0.2,
+        ..Default::default()
+    });
+    let zoomed = scale(cx);
+    assert!((zoomed / last - 1.2).abs() < 0.001);
+    resize(600.0, cx);
+    assert!((scale(cx) - zoomed).abs() < 0.001);
+    cx.dispatch_action(FitText);
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-1300.0))),
+        ..Default::default()
+    });
+    let place = view.read_with(cx, |view, _| view.place());
+    assert!(place.page > 0);
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.revision() == Some(2))).await;
+    let now = view.read_with(cx, |view, _| view.place());
+    assert_eq!(now.page, place.page);
+    assert_eq!(now.mode, place.mode);
+    assert!((now.y - place.y).abs() < 0.5, "{} {}", now.y, place.y);
 }
 
 #[gpui::test]

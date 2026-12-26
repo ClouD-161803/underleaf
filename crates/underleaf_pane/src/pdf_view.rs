@@ -1011,7 +1011,14 @@ impl PdfView {
         let paper = self.paper.read(cx);
         let state = paper.state();
         let mode = self.view.viewport().mode();
-        let arrows = Icon::new(IconName::ArrowCircle).size(IconSize::Small);
+        let color = if state == BuildState::Failed {
+            Color::Error
+        } else {
+            Color::Default
+        };
+        let arrows = Icon::new(IconName::ArrowCircle)
+            .size(IconSize::Small)
+            .color(color);
         let arrows = if state == BuildState::Building {
             arrows.with_rotate_animation(1).into_any_element()
         } else {
@@ -1022,7 +1029,7 @@ impl PdfView {
                 h_flex()
                     .gap_1()
                     .child(arrows)
-                    .child(Label::new(text::RECOMPILE)),
+                    .child(Label::new(text::RECOMPILE).color(color)),
             )
             .tooltip(|_, cx| Tooltip::for_action(text::RECOMPILE, &Recompile, cx))
             .on_click(cx.listener(|this, _, window, cx| this.recompile(&Recompile, window, cx)))
