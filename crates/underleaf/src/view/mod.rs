@@ -289,7 +289,13 @@ impl View {
             _ => {}
         }
 
-        let current = match motion::ensure_caret(self.caret, source) {
+        if matches!(command, Command::HalfPageDown | Command::HalfPageUp) {
+            let down = matches!(command, Command::HalfPageDown);
+            let n = count.unwrap_or(1).max(1);
+            return self.run_half_page(down, n, source);
+        }
+
+        let current = match motion::ensure_caret(self.caret, &self.viewport, source) {
             Ok(Some(c)) => c,
             Ok(None) => return CommandOutcome::Done,
             Err(missing) => return CommandOutcome::NeedPage(missing),
@@ -308,27 +314,12 @@ impl View {
             Command::LineEnd => motion::move_line_end(current, n, source),
             Command::ParagraphForward => motion::move_paragraph_forward(current, n, source),
             Command::ParagraphBackward => motion::move_paragraph_backward(current, n, source),
-            Command::HalfPageDown | Command::HalfPageUp => {
-                let down = matches!(command, Command::HalfPageDown);
-                match motion::move_half_page(
-                    current,
-                    down,
-                    n,
-                    self.desired_x,
-                    &self.viewport,
-                    source,
-                ) {
-                    Ok((res, dy)) => {
-                        self.viewport.scroll_by(0.0, dy);
-                        Ok(res)
-                    }
-                    Err(p) => Err(p),
-                }
-            }
             Command::Digit(_)
             | Command::Escape
             | Command::DocStart
             | Command::DocEnd
+            | Command::HalfPageDown
+            | Command::HalfPageUp
             | Command::ToggleVisual
             | Command::Yank => {
                 unreachable!()
@@ -520,12 +511,58 @@ impl View {
         self.jump_list.push(entry);
     }
 
+    fn run_half_page(
+        &mut self,
+        down: bool,
+        count: usize,
+        source: &impl PageSource,
+    ) -> CommandOutcome {
+        let (base, desired_x) = match self.caret {
+            Some(c)
+                if c.page < source.page_count()
+                    && motion::caret_is_visible(c, &self.viewport, source) =>
+            {
+                match motion::ensure_caret(Some(c), &self.viewport, source) {
+                    Ok(Some(valid)) => (valid, self.desired_x),
+                    Ok(None) => return CommandOutcome::Done,
+                    Err(missing) => return CommandOutcome::NeedPage(missing),
+                }
+            }
+            _ => match motion::visible_caret(&self.viewport, source) {
+                Ok(Some(vis)) => (vis, None),
+                Ok(None) => {
+                    let dy = motion::half_page_delta(&self.viewport, down, count);
+                    self.viewport.scroll_by(0.0, dy);
+                    if let Ok(Some(vis)) = motion::visible_caret(&self.viewport, source) {
+                        self.caret = Some(vis);
+                        if let Some(pt) = source.page_text(vis.page) {
+                            self.desired_x = Some(motion::glyph_center_x(pt, vis.glyph));
+                        }
+                    }
+                    return CommandOutcome::Done;
+                }
+                Err(missing) => return CommandOutcome::NeedPage(missing),
+            },
+        };
+
+        match motion::move_half_page(base, down, count, desired_x, &self.viewport, source) {
+            Ok((res, dy)) => {
+                self.viewport.scroll_by(0.0, dy);
+                self.caret = Some(res.caret);
+                self.desired_x = res.desired_x;
+                self.reveal_caret(source);
+                CommandOutcome::Done
+            }
+            Err(missing) => CommandOutcome::NeedPage(missing),
+        }
+    }
+
     fn run_toggle_visual(&mut self, source: &impl PageSource) -> CommandOutcome {
         if self.selection_anchor.is_some() {
             self.selection_anchor = None;
             return CommandOutcome::Done;
         }
-        match motion::ensure_caret(self.caret, source) {
+        match motion::ensure_caret(self.caret, &self.viewport, source) {
             Ok(Some(c)) => {
                 self.caret = Some(c);
                 self.selection_anchor = Some(c);

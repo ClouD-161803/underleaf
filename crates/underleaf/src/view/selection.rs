@@ -82,7 +82,7 @@ pub fn selection_text(
         if g0 > g1 {
             continue;
         }
-        let words = motion::page_words(pt);
+        let words = motion::page_space_words(pt);
         let lines = motion::page_lines(pt);
         let paras = motion::page_paragraphs(pt);
 
@@ -104,9 +104,9 @@ pub fn selection_text(
                     (Some(pp), Some(p_idx)) if pp == page => p_idx == cur_para,
                     (Some(pp), Some(p_idx)) => {
                         if let Some(prev_pt) = source.page_text(pp) {
-                            let last_para =
-                                motion::page_paragraphs(prev_pt).len().saturating_sub(1);
-                            p_idx == last_para
+                            let prev_paras = motion::page_paragraphs(prev_pt);
+                            let last_para = motion::last_body_para_index(prev_pt, &prev_paras);
+                            Some(p_idx) == last_para
                                 && cur_para == 0
                                 && motion::continues_onto_next_page(prev_pt, pt)
                         } else {
