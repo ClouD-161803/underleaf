@@ -17,15 +17,10 @@ cargo test --workspace --locked --no-run
 offline cargo test --workspace --locked --offline
 
 step "test document, without network"
-documents=(testdocs/*/main.tex(N))
-if (( $#documents )); then
-  document=$documents[1]
-  offline latexmk -cd -pdf -synctex=1 -interaction=nonstopmode -halt-on-error \
-    -outdir=$work/tex $document > $work/latexmk.log 2>&1 || { tail -40 $work/latexmk.log; fail $document }
-  [[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "no PDF of $document"
-else
-  print "skipped: no testdocs/"
-fi
+document=testdocs/paper/main.tex
+offline latexmk -cd -pdf -synctex=1 -interaction=nonstopmode -halt-on-error \
+  -outdir=$work/tex $document > $work/latexmk.log 2>&1 || { tail -40 $work/latexmk.log; fail $document }
+[[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "no PDF of $document"
 
 step "no HTTP client"
 clients='(reqwest|reqwest_client|http_client|hyper|hyper-util|h2|h3|quinn|ureq|curl|curl-sys|isahc|attohttpc|minreq|surf|awc|tungstenite|tokio-tungstenite|async-tungstenite)'
