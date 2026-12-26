@@ -1,0 +1,24 @@
+\documentclass{article}
+\usepackage{hyperref}
+
+\begin{document}
+
+\section{Protected Regions}\label{sec:protected}
+
+Text that is already right, e.g.\ in Section~\ref{sec:protected} and~\cite{shannon1948}, uses \dots, i.e.\ standard macros.
+
+% Comment lines with Section \ref{sec:protected}, e.g. raw text, i.e. notes, and ... stay unchanged.
+
+\begin{verbatim}
+Section \ref{sec:protected} and \cite{shannon1948}
+e.g. verbatim prose, i.e. literal text, and ...
+\end{verbatim}
+
+The station archive URL is \url{https://example.org/tides/.../index.html}.
+The local path is ../archive/.../tides.csv for raw gauge series.
+
+\begin{thebibliography}{1}
+\bibitem{shannon1948} Claude E. Shannon, \emph{A Mathematical Theory of Communication}, 1948.
+\end{thebibliography}
+
+\end{document}

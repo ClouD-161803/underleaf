@@ -1,0 +1,42 @@
+\begin{tikzpicture}[scale=1.05, >=stealth]
+  % Background tidal envelope (filled light blue ellipse)
+  \fill[blue!14, draw=blue!65!black, thick] (0,0) ellipse (2.75 and 1.55);
+
+  % Solid Earth (filled teal/green-blue circle)
+  \fill[teal!40!white, draw=teal!75!black, thick] (0,0) circle (1.35);
+
+  % Earth center and equator / axis line
+  \draw[gray!60!black, dashed] (-3.3,0) -- (6.2,0);
+  \draw[gray!60!black, dashed] (0,-2.0) -- (0,2.0);
+  \fill[black] (0,0) circle (1.6pt);
+
+  % Labels for Earth and bulges
+  \node[font=\small\bfseries, text=teal!40!black] at (0,0.28) {Earth};
+  \node[font=\scriptsize, text=teal!40!black] at (0,-0.22) {radius $a$};
+  \node[font=\footnotesize, text=blue!60!black, align=center] at (-2.05,-0.52) {Antipodal\\bulge};
+  \node[font=\footnotesize, text=blue!60!black, align=center] at (2.05,-0.52) {Sublunar\\bulge};
+
+  % Angle psi to a fluid parcel on the surface
+  \coordinate (P) at (42:1.35);
+  \draw[thick, orange!80!black] (0,0) -- (P);
+  \draw[orange!80!black, thick] (0.55,0) arc (0:42:0.55);
+  \node[font=\footnotesize, text=orange!75!black] at (21:0.82) {$\psi$};
+  \fill[red!75!black] (P) circle (2.2pt);
+  \node[font=\footnotesize, text=red!70!black, anchor=west] at (42:1.52) {Parcel};
+
+  % Tractive force arrows along the surface toward the bulges
+  \draw[->, very thick, red!75!black] (58:1.58) arc (58:24:1.58);
+  \draw[->, very thick, red!75!black] (122:1.58) arc (122:156:1.58);
+  \draw[->, very thick, red!75!black] (-58:1.58) arc (-58:-24:1.58);
+  \draw[->, very thick, red!75!black] (-122:1.58) arc (-122:-156:1.58);
+  \node[font=\scriptsize, text=red!70!black] at (0,1.82) {Horizontal tractive force};
+
+  % Moon on the right (not to scale)
+  \fill[yellow!20!gray!35, draw=gray!65!black, thick] (5.35,0) circle (0.48);
+  \node[font=\small\bfseries, text=gray!25!black] at (5.35,0) {Moon};
+  \node[font=\scriptsize, text=gray!50!black] at (5.35,-0.78) {(not to scale)};
+
+  % Distance bracket r_m
+  \draw[<->, thick, blue!50!black] (0,-1.85) -- (5.35,-1.85)
+    node[midway, fill=white, font=\footnotesize] {$r_{\mathrm{m}}$};
+\end{tikzpicture}
