@@ -48,11 +48,7 @@ pub fn selection_rects(
     Ok(out)
 }
 
-pub fn selection_text(
-    from: Caret,
-    to: Caret,
-    source: &impl PageSource,
-) -> Result<String, usize> {
+pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Result<String, usize> {
     if source.page_count() == 0 {
         return Ok(String::new());
     }

@@ -682,11 +682,7 @@ impl Viewport {
         }
         let d_prev = doc_y - prev_bottom;
         let d_next = self.page_tops[prev + 1] - doc_y;
-        if d_next < d_prev {
-            prev + 1
-        } else {
-            prev
-        }
+        if d_next < d_prev { prev + 1 } else { prev }
     }
 
     fn hit_unclamped(&self, x: f32, y: f32) -> Option<PagePoint> {
@@ -767,11 +763,7 @@ pub fn compute_text_box<'a>(pages: impl IntoIterator<Item = &'a PageText>) -> Op
     x1s.sort_by(|a, b| a.total_cmp(b));
     let x0 = median(&x0s);
     let x1 = median(&x1s);
-    if x1 > x0 + 1.0 {
-        Some((x0, x1))
-    } else {
-        None
-    }
+    if x1 > x0 + 1.0 { Some((x0, x1)) } else { None }
 }
 
 fn line_span(page: &PageText, range: std::ops::Range<usize>) -> Option<(f32, f32, usize)> {

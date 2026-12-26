@@ -1,13 +1,19 @@
+mod links;
 mod motion;
+mod search;
 mod selection;
 mod viewport;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use crate::page::{PageText, Rect};
 
+pub use links::{Link, LinkTarget};
 pub use motion::caret_at;
+pub use search::SearchMatch;
 pub use selection::{selection_rects, selection_text};
 pub use viewport::{Mode, PagePoint, Place, Size, Viewport, VisiblePage, compute_text_box};
 
@@ -119,13 +125,19 @@ pub enum Command {
     ParagraphForward,
     ToggleVisual,
     Yank,
+    NextMatch,
+    PrevMatch,
+    FollowLink,
+    JumpBack,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Done,
     Yank(String),
+    OpenUri(String),
     NeedPage(usize),
+    NeedLinks(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +147,9 @@ pub struct View {
     desired_x: Option<f32>,
     pending_count: Option<usize>,
     selection_anchor: Option<Caret>,
+    search_matches: Vec<SearchMatch>,
+    current_match: Option<usize>,
+    page_links: HashMap<usize, Vec<Link>>,
     follow_cursor: bool,
     jump_list: Vec<JumpEntry>,
 }
@@ -147,6 +162,9 @@ impl View {
             desired_x: None,
             pending_count: None,
             selection_anchor: None,
+            search_matches: Vec::new(),
+            current_match: None,
+            page_links: HashMap::new(),
             follow_cursor: false,
             jump_list: Vec::new(),
         }
@@ -164,6 +182,9 @@ impl View {
         let count = sizes.len();
         self.viewport.set_pages(sizes);
         self.selection_anchor = None;
+        self.search_matches.clear();
+        self.current_match = None;
+        self.page_links.clear();
         if count == 0 {
             self.caret = None;
             self.desired_x = None;
@@ -253,7 +274,10 @@ impl View {
         }
         let count = self.pending_count;
         let outcome = self.run_with_count(command, count, source);
-        if !matches!(outcome, CommandOutcome::NeedPage(_)) {
+        if !matches!(
+            outcome,
+            CommandOutcome::NeedPage(_) | CommandOutcome::NeedLinks(_)
+        ) {
             self.pending_count = None;
         }
         outcome
@@ -286,6 +310,14 @@ impl View {
             Command::DocEnd => return self.run_goto_end(count, source),
             Command::ToggleVisual => return self.run_toggle_visual(source),
             Command::Yank => return self.run_yank(source),
+            Command::NextMatch => {
+                return self.run_search_step(true, count.unwrap_or(1), source);
+            }
+            Command::PrevMatch => {
+                return self.run_search_step(false, count.unwrap_or(1), source);
+            }
+            Command::FollowLink => return self.run_follow_link(source),
+            Command::JumpBack => return self.run_jump_back(count.unwrap_or(1), source),
             _ => {}
         }
 
@@ -321,7 +353,11 @@ impl View {
             | Command::HalfPageDown
             | Command::HalfPageUp
             | Command::ToggleVisual
-            | Command::Yank => {
+            | Command::Yank
+            | Command::NextMatch
+            | Command::PrevMatch
+            | Command::FollowLink
+            | Command::JumpBack => {
                 unreachable!()
             }
         };
@@ -381,10 +417,7 @@ impl View {
         }
     }
 
-    pub fn selection_rects(
-        &self,
-        source: &impl PageSource,
-    ) -> Result<Vec<(usize, Rect)>, usize> {
+    pub fn selection_rects(&self, source: &impl PageSource) -> Result<Vec<(usize, Rect)>, usize> {
         let Some((from, to)) = self.selection() else {
             return Ok(Vec::new());
         };
@@ -396,6 +429,33 @@ impl View {
             return Ok(String::new());
         };
         selection_text(from, to, source)
+    }
+
+    pub fn set_search_matches(&mut self, mut matches: Vec<SearchMatch>) {
+        matches.sort_by_key(|m| (m.page, m.glyphs.start));
+        self.current_match = search::match_index_from(&matches, self.search_origin());
+        self.search_matches = matches;
+    }
+
+    pub fn jump_to_current_match(&mut self, source: &impl PageSource) -> CommandOutcome {
+        self.run_search_step(true, 1, source)
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_matches.clear();
+        self.current_match = None;
+    }
+
+    pub fn search_matches(&self) -> &[SearchMatch] {
+        &self.search_matches
+    }
+
+    pub fn current_match(&self) -> Option<usize> {
+        self.current_match
+    }
+
+    pub fn set_page_links(&mut self, page: usize, links: Vec<Link>) {
+        self.page_links.insert(page, links);
     }
 
     pub fn follow_cursor(&self) -> bool {
@@ -557,6 +617,155 @@ impl View {
         }
     }
 
+    fn search_origin(&self) -> Caret {
+        self.caret.unwrap_or(Caret {
+            page: self.viewport.place().page,
+            glyph: 0,
+        })
+    }
+
+    fn run_search_step(
+        &mut self,
+        forward: bool,
+        count: usize,
+        source: &impl PageSource,
+    ) -> CommandOutcome {
+        let origin = self.search_origin();
+        let skip = self.caret.is_some();
+        let Some(idx) = search::step_index(&self.search_matches, origin, skip, forward, count)
+        else {
+            return CommandOutcome::Done;
+        };
+        let found = &self.search_matches[idx];
+        let (page, glyph, rect) = (found.page, found.glyphs.start, found.rects.first().copied());
+        if page >= self.viewport.page_count() {
+            return CommandOutcome::Done;
+        }
+        let Some(pt) = source.page_text(page) else {
+            return CommandOutcome::NeedPage(page);
+        };
+        self.current_match = Some(idx);
+        if pt.glyphs.is_empty() {
+            return CommandOutcome::Done;
+        }
+        let glyph = glyph.min(pt.glyphs.len() - 1);
+        self.jump_caret(Caret { page, glyph }, pt);
+        self.viewport
+            .reveal(page, rect.unwrap_or(pt.glyphs[glyph].rect));
+        CommandOutcome::Done
+    }
+
+    fn jump_caret(&mut self, caret: Caret, pt: &PageText) {
+        if self.caret != Some(caret) {
+            self.push_jump();
+        }
+        self.caret = Some(caret);
+        self.desired_x = Some(motion::glyph_center_x(pt, caret.glyph));
+    }
+
+    fn run_follow_link(&mut self, source: &impl PageSource) -> CommandOutcome {
+        let Some(caret) = self.caret else {
+            return CommandOutcome::Done;
+        };
+        if caret.page >= self.viewport.page_count() || caret.page >= source.page_count() {
+            return CommandOutcome::Done;
+        }
+        let Some(pt) = source.page_text(caret.page) else {
+            return CommandOutcome::NeedPage(caret.page);
+        };
+        if pt.glyphs.is_empty() {
+            return CommandOutcome::Done;
+        }
+        let Some(page_links) = self.page_links.get(&caret.page) else {
+            return CommandOutcome::NeedLinks(caret.page);
+        };
+        let g_idx = caret.glyph.min(pt.glyphs.len() - 1);
+        let glyph_rect = pt.glyphs[g_idx].rect;
+        let Some(link) = links::find_link_for_rect(page_links, glyph_rect).cloned() else {
+            return CommandOutcome::Done;
+        };
+        match link.target {
+            LinkTarget::Uri(uri) => CommandOutcome::OpenUri(uri),
+            LinkTarget::Page { page, x, y } => {
+                if page >= self.viewport.page_count() || page >= source.page_count() {
+                    return CommandOutcome::Done;
+                }
+                let Some(target_pt) = source.page_text(page) else {
+                    return CommandOutcome::NeedPage(page);
+                };
+                self.push_jump();
+                self.selection_anchor = None;
+                if let Some(g) = links::target_glyph_for_destination(target_pt, x, y) {
+                    self.caret = Some(Caret { page, glyph: g });
+                    self.desired_x = Some(motion::glyph_center_x(target_pt, g));
+                    if x.is_none() && y.is_none() {
+                        self.viewport.scroll_to_page(page);
+                    } else {
+                        self.viewport.reveal(page, target_pt.glyphs[g].rect);
+                    }
+                } else if let Some(ty) = y {
+                    let tx = x.unwrap_or(0.0);
+                    self.viewport.reveal(
+                        page,
+                        Rect {
+                            x0: tx,
+                            y0: ty,
+                            x1: tx + 1.0,
+                            y1: ty + 1.0,
+                        },
+                    );
+                } else {
+                    self.viewport.scroll_to_page(page);
+                }
+                CommandOutcome::Done
+            }
+        }
+    }
+
+    fn run_jump_back(&mut self, count: usize, source: &impl PageSource) -> CommandOutcome {
+        let mut popped = None;
+        for _ in 0..count.max(1) {
+            if let Some(entry) = self.jump_list.pop() {
+                popped = Some(entry);
+            } else {
+                break;
+            }
+        }
+        let Some(entry) = popped else {
+            return CommandOutcome::Done;
+        };
+        self.selection_anchor = None;
+        let place = Place {
+            mode: self.viewport.mode(),
+            zoom: self.viewport.scale(),
+            ..entry.place
+        };
+        self.viewport.restore(place);
+        match entry.caret {
+            Some(c) if c.page < self.viewport.page_count() => {
+                if let Some(pt) = source.page_text(c.page)
+                    && !pt.glyphs.is_empty()
+                {
+                    let g = c.glyph.min(pt.glyphs.len() - 1);
+                    self.caret = Some(Caret {
+                        page: c.page,
+                        glyph: g,
+                    });
+                    self.desired_x = Some(motion::glyph_center_x(pt, g));
+                    self.viewport.reveal_if_outside(c.page, pt.glyphs[g].rect);
+                } else {
+                    self.caret = Some(c);
+                    self.desired_x = None;
+                }
+            }
+            _ => {
+                self.caret = None;
+                self.desired_x = None;
+            }
+        }
+        CommandOutcome::Done
+    }
+
     fn run_toggle_visual(&mut self, source: &impl PageSource) -> CommandOutcome {
         if self.selection_anchor.is_some() {
             self.selection_anchor = None;
@@ -586,24 +795,20 @@ impl View {
         }
     }
 
-    fn run_goto_start(
-        &mut self,
-        count: Option<usize>,
-        source: &impl PageSource,
-    ) -> CommandOutcome {
+    fn run_goto_start(&mut self, count: Option<usize>, source: &impl PageSource) -> CommandOutcome {
         if let Some(page_one_based) = count {
             return self.goto_page_one_based(page_one_based, source);
         }
         match motion::first_text_page(source) {
             Ok(Some(page)) => {
                 if let Some(pt) = source.page_text(page) {
-                    self.caret = Some(Caret { page, glyph: 0 });
-                    self.desired_x = Some(motion::glyph_center_x(pt, 0));
+                    self.jump_caret(Caret { page, glyph: 0 }, pt);
                     self.reveal_caret(source);
                 }
                 CommandOutcome::Done
             }
             Ok(None) => {
+                self.push_jump();
                 self.viewport.scroll_to_page(0);
                 CommandOutcome::Done
             }
@@ -620,14 +825,14 @@ impl View {
                 if let Some(pt) = source.page_text(page) {
                     let lines = motion::page_lines(pt);
                     let glyph = lines.last().map(|l| l.start).unwrap_or(0);
-                    self.caret = Some(Caret { page, glyph });
-                    self.desired_x = Some(motion::glyph_center_x(pt, glyph));
+                    self.jump_caret(Caret { page, glyph }, pt);
                     self.reveal_caret(source);
                 }
                 CommandOutcome::Done
             }
             Ok(None) => {
                 let last = self.viewport.page_count().saturating_sub(1);
+                self.push_jump();
                 self.viewport.scroll_to_page(last);
                 CommandOutcome::Done
             }
@@ -648,15 +853,15 @@ impl View {
             return CommandOutcome::NeedPage(target);
         };
         if pt.glyphs.is_empty() {
-            self.viewport.scroll_to_page(target);
-            return CommandOutcome::Done;
+            self.push_jump();
+        } else {
+            let caret = Caret {
+                page: target,
+                glyph: 0,
+            };
+            self.jump_caret(caret, pt);
         }
-        self.caret = Some(Caret {
-            page: target,
-            glyph: 0,
-        });
-        self.desired_x = Some(motion::glyph_center_x(pt, 0));
-        self.reveal_caret(source);
+        self.viewport.scroll_to_page(target);
         CommandOutcome::Done
     }
 
