@@ -1,13 +1,14 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, Entity, HeadlessAppContext, KeyBinding, Render, RenderImage, TestAppContext,
-    VisualTestContext, Window, actions, canvas, div, prelude::*, px, size,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, KeyBinding, NoopTextSystem,
+    Render, RenderImage, TestAppContext, VisualTestContext, Window, actions, canvas, div,
+    prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
@@ -135,9 +136,8 @@ impl Render for Picture {
 
 #[test]
 fn a_window_is_captured_without_a_screen() {
-    let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
-        text,
+        Arc::new(NoopTextSystem::new()),
         Arc::new(assets::Assets),
         gpui_platform::current_headless_renderer,
     );
@@ -154,9 +154,12 @@ fn a_window_is_captured_without_a_screen() {
     );
 }
 
+static BUILDS: Mutex<()> = Mutex::new(());
+
 struct Folder {
     cache: tempfile::TempDir,
     paper: tempfile::TempDir,
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Folder {
@@ -165,6 +168,7 @@ impl Folder {
         let folder = Self {
             cache: tempfile::tempdir().unwrap(),
             paper: tempfile::tempdir().unwrap(),
+            _alone: BUILDS.lock().unwrap_or_else(PoisonError::into_inner),
         };
         copy(&source, folder.paper.path());
         unsafe { std::env::set_var("UNDERLEAF_CACHE", folder.cache.path()) };
@@ -194,9 +198,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 #[test]
 fn a_page_is_drawn_in_the_pane() {
     let folder = Folder::new();
-    let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
-        text,
+        Arc::new(NoopTextSystem::new()),
         Arc::new(assets::Assets),
         gpui_platform::current_headless_renderer,
     );
@@ -225,8 +228,8 @@ fn a_page_is_drawn_in_the_pane() {
         cx.update(|cx| cx.refresh_windows());
         cx.run_until_parked();
         let state = cx.update(|cx| paper.read(cx).state());
-        let drawn = window
-            .read_with(&cx.app.borrow(), |view, _| view.is_sharp())
+        let drawn = cx
+            .update(|cx| window.read_with(cx, |view, _| view.is_sharp()))
             .unwrap();
         if state == BuildState::Ready && drawn {
             break;
@@ -271,7 +274,7 @@ async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppConte
     cx.executor().allow_parking();
     let folder = Folder::new();
     init(cx);
-    let fs = Arc::new(RealFs::new(None, cx.executor()));
+    let fs = RealFs::new(None, cx.executor());
     let project = Project::test(fs, [folder.root().parent().unwrap()], cx).await;
     let (windows, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
