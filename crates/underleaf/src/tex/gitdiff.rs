@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,8 +31,20 @@ const UNFINISHED: [&str; 7] = [
 
 const LIMIT: Duration = Duration::from_secs(2);
 
+fn ended(child: &mut Child, until: Instant) -> Option<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return Some(status);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn read(child: &mut Child) -> Option<(bool, Vec<u8>)> {
-    let end = Instant::now() + LIMIT;
+    let until = Instant::now() + LIMIT;
     let mut pipe = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -39,15 +52,7 @@ fn read(child: &mut Child) -> Option<(bool, Vec<u8>)> {
         let _ = sender.send(pipe.read_to_end(&mut bytes).ok().map(|_| bytes));
     });
     let bytes = receiver.recv_timeout(LIMIT).ok()??;
-    loop {
-        if let Some(status) = child.try_wait().ok()? {
-            return Some((status.success(), bytes));
-        }
-        if Instant::now() >= end {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
+    Some((ended(child, until)?.success(), bytes))
 }
 
 fn git(folder: &Path, args: &[&str]) -> Option<(bool, String)> {
@@ -68,11 +73,12 @@ fn git(folder: &Path, args: &[&str]) -> Option<(bool, String)> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
     let Some((done, bytes)) = read(&mut child) else {
-        let _ = child.kill();
-        thread::spawn(move || child.wait());
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        ended(&mut child, Instant::now() + LIMIT);
         return None;
     };
     let text = String::from_utf8(bytes).ok()?;

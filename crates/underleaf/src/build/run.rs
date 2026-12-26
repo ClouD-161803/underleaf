@@ -105,7 +105,13 @@ fn lock_path(target: &Target) -> PathBuf {
 
 pub fn building(target: &Target) -> bool {
     let Ok(file) = File::open(lock_path(target)) else { return false };
-    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(error) => matches!(error, TryLockError::WouldBlock),
+    }
 }
 
 pub struct Lock(pub File);
