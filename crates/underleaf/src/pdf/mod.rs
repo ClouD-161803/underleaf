@@ -30,11 +30,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
-            Self::Invalid => f.write_str("invalid PDF"),
-            Self::Encrypted => f.write_str("encrypted PDF"),
-            Self::Page => f.write_str("no such page"),
-            Self::Size => f.write_str("bitmap too large"),
-            Self::Cancelled => f.write_str("cancelled"),
+            Self::Invalid => f.write_str("The file is not a valid PDF."),
+            Self::Encrypted => f.write_str("This PDF is encrypted and cannot be opened."),
+            Self::Page => f.write_str("The requested page does not exist in this PDF."),
+            Self::Size => f.write_str("The rendered page exceeds the maximum image size."),
+            Self::Cancelled => f.write_str("The render was cancelled."),
         }
     }
 }
