@@ -28,6 +28,7 @@ backup=$applications/Zed.app.stock
 mkdir -p $root/build
 work=$(mktemp -d $root/build/install.XXXXXX)
 home=
+stage=
 stop_test() {
   [[ -n $home ]] || return 0
   local attempt signal=TERM tested="${home:t}|${work:t}/"
@@ -41,7 +42,7 @@ stop_test() {
 }
 cleanup() {
   stop_test || true
-  rm -rf $work ${home:+$home}
+  rm -rf $work ${home:+$home} ${stage:+$stage}
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM HUP
@@ -58,11 +59,20 @@ check_backup() {
     fail "$app is a stock Zed and a backup already exists at $backup. Delete one of them and run the command again."
 }
 
+stage_folder() {
+  stage=$(mktemp -d $applications/.underleaf.XXXXXX) || fail "The folder $applications cannot be written. Nothing was changed."
+}
+
 swap() {
   local new=$1 old=$2
+  trap '' INT TERM HUP
   [[ ! -e $app ]] || mv $app $old || fail "macOS did not allow $app to be moved. Allow your terminal app in System Settings > Privacy & Security > App Management and run the command again. The build is kept, so the next run is short."
   if ! mv $new $app; then
-    [[ ! -e $old ]] || mv $old $app
+    [[ -e $old ]] || fail "The new app could not be put in place at $app."
+    if ! mv $old $app; then
+      stage=
+      fail "The new app could not be put in place, and the old app could not be put back. The old app is at $old. Move it to $app."
+    fi
     fail "The new app could not be put in place. The old app was put back at $app."
   fi
 }
@@ -94,7 +104,8 @@ check_backup
 
 if (( restore )); then
   [[ -e $backup ]] || fail "No backup was found at $backup. Nothing was restored."
-  swap $backup $work/old
+  stage_folder
+  swap $backup $stage/old
   print "The stock Zed is back at $app."
   exit
 fi
@@ -103,6 +114,8 @@ $root/bin/zed app $work
 check_start $work/Zed.app
 check_closed
 check_backup
-if [[ -e $app ]] && ! is_ours; then swap $work/Zed.app $backup; else swap $work/Zed.app $work/old; fi
+stage_folder
+mv $work/Zed.app $stage/Zed.app || fail "The new app could not be copied to $applications. $app was not changed."
+if [[ -e $app ]] && ! is_ours; then swap $stage/Zed.app $backup; else swap $stage/Zed.app $stage/old; fi
 print "underleaf is installed at $app."
 [[ ! -e $backup ]] || print "The stock Zed is kept at $backup. Run ./install --restore to bring it back."
