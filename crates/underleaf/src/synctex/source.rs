@@ -1468,11 +1468,49 @@ impl Labels {
             let Some(key) = text[at + 7..].split('}').next() else {
                 continue;
             };
+            let entry = text[at..].split("\\endentry").next().unwrap_or_default();
             self.citations
                 .entry(key.to_string())
-                .or_insert_with(|| vec![(index + 1).to_string()]);
+                .or_insert_with(|| vec![printed_key(entry).unwrap_or((index + 1).to_string())]);
         }
     }
+}
+
+fn field<'a>(entry: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = entry.split_once(&format!("\\field{{{name}}}{{"))?;
+    rest.split('}').next()
+}
+
+fn printed_key(entry: &str) -> Option<String> {
+    if let Some(label) = field(entry, "labelalpha") {
+        return Some(label.to_string());
+    }
+    field(entry, "labeldatesource")?;
+    let year = field(entry, "labelyear").or(field(entry, "year"))?;
+    let extra = field(entry, "extradate")
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|value| (1..=26).contains(value))
+        .map_or(String::new(), |value| {
+            char::from(b'a' + value - 1).to_string()
+        });
+    let source = field(entry, "labelnamesource").unwrap_or("author");
+    let (_, names) = entry.split_once(&format!("\\name{{{source}}}{{"))?;
+    let names = names.split("\\name{").next()?.split("\\strng{").next()?;
+    let names: Vec<String> = names
+        .match_indices("family={")
+        .filter_map(|(at, start)| {
+            let start = at + start.len();
+            Some(names[start..closing(names, start, b'}')?].replace(['{', '}'], ""))
+        })
+        .collect();
+    let names = match names.as_slice() {
+        [] => return None,
+        [name] => name.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second}, and {third}"),
+        [first, ..] => format!("{first} et al."),
+    };
+    Some(format!("{names} {year}{extra}"))
 }
 
 #[cfg(test)]
@@ -1506,6 +1544,47 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn a_citation_prints_its_authors_and_year() {
+        let entry = |key: &str, names: &[&str], fields: &str| {
+            let names: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    format!("{{{{hash=x}}{{%\n family={{{name}}},\n familyi={{x}},\n}}}}%\n")
+                })
+                .collect();
+            let names = names.concat();
+            format!(
+                "\\entry{{{key}}}{{article}}{{}}{{}}\n\\name{{author}}{{9}}{{}}{{%\n{names}}}\n\\strng{{namehash}}{{x}}\n\\field{{labelnamesource}}{{author}}\n{fields}\\name{{editor}}{{1}}{{}}{{family={{No}},}}\n\\endentry\n"
+            )
+        };
+        let year = "\\field{labeldatesource}{}\n\\field{year}{2005}\n";
+        let text = [
+            entry(
+                "a",
+                &["Reed"],
+                &format!("\\field{{extradate}}{{2}}\n{year}"),
+            ),
+            entry("b", &["Reed", "{Ash}"], year),
+            entry("c", &["Reed", "Ash", "Fern"], year),
+            entry("d", &["Reed", "Ash", "Fern", "Moss"], year),
+            entry("e", &["Reed"], "\\field{labelalpha}{Ree05}\n"),
+            entry("f", &["Reed"], "\\field{year}{2005}\n"),
+        ];
+        let mut labels = Labels::default();
+        labels.read_bbl(&text.concat());
+        for (key, printed) in [
+            ("a", "Reed 2005b"),
+            ("b", "Reed and Ash 2005"),
+            ("c", "Reed, Ash, and Fern 2005"),
+            ("d", "Reed et al. 2005"),
+            ("e", "Ree05"),
+            ("f", "6"),
+        ] {
+            assert_eq!(labels.citations[key], [printed]);
+        }
     }
 
     #[test]
