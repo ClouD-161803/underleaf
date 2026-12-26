@@ -76,6 +76,12 @@ impl Segment {
         let shared = self.bottom.min(bottom) - self.top.max(top);
         shared / (self.bottom - self.top).min(bottom - top).max(0.1)
     }
+
+    fn stacks(&self, other: &Self) -> bool {
+        let em = self.size.max(other.size);
+        let gap = (self.top - other.bottom).max(other.top - self.bottom);
+        self.tall && (self.u0 - other.u0).abs() < 0.1 * em && gap < 0.2 * em
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,10 +141,31 @@ impl Line {
         if segment.u0 < self.u0 - 0.5 * em || right > 1.5 * em {
             return self.limit(segment);
         }
-        let beside = |other: &Segment| other.tall && segment.overlap(other.top, other.bottom) > 0.15;
+        self.touches(segment) || (last && self.under(segment))
+    }
+
+    fn touches(&self, segment: &Segment) -> bool {
+        let beside = |other: &Segment| {
+            other.tall && (segment.overlap(other.top, other.bottom) > 0.15 || segment.stacks(other))
+        };
         segment.overlap(self.top, self.bottom) > 0.15
-            || self.segments.iter().rev().take(3).any(beside)
+            || self.segments.iter().rev().take(8).any(beside)
             || self.limit(segment)
+    }
+
+    fn under(&self, segment: &Segment) -> bool {
+        let drop = segment.v - self.v;
+        let center = (segment.u0 + segment.u1) / 2.0;
+        !segment.tall
+            && !self.tall
+            && segment.size < 0.78 * self.size
+            && drop > 0.4 * self.size
+            && drop < 1.05 * self.size
+            && self.segments.last().is_some_and(|other| {
+                (other.v - self.v).abs() < 0.15 * self.size
+                    && center > other.u0.max(other.u1 - 3.0 * self.size)
+                    && center < other.u1 + 0.5 * self.size
+            })
     }
 
     fn limit(&self, segment: &Segment) -> bool {
@@ -210,9 +237,13 @@ fn lines(raws: &[Raw]) -> Vec<Line> {
         let turned = |line: &Line| {
             (line.direction.0 - direction.0).abs() + (line.direction.1 - direction.1).abs() > 0.01
         };
+        let open = |k: usize| {
+            let parts = &lines[k + 1..];
+            parts.iter().all(|part| part.segments.iter().any(|s| lines[k].touches(s)))
+        };
         let near: Vec<usize> = (count.saturating_sub(6)..count)
             .rev()
-            .filter(|&k| !turned(&lines[k]) && lines[k].accepts(&segment, k + 1 == count))
+            .filter(|&k| !turned(&lines[k]) && lines[k].accepts(&segment, k + 1 == count) && open(k))
             .collect();
         let level = near.iter().find(|&&k| lines[k].level(&segment));
         let found = level.or(near.first()).copied();
@@ -495,6 +526,36 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_under_a_word_is_on_its_line() {
+        let mut n = 0;
+        let mut raws = run("N = min", 200.0, 100.0, 10.0, &mut n);
+        raws.extend(run("iS", 220.0, 107.2, 7.0, &mut n));
+        raws.extend(run("x", 236.0, 100.0, 10.0, &mut n));
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(strings(&page, &page.lines), ["N=miniSx"]);
+    }
+
+    #[test]
+    fn stacked_bars_are_on_the_line_of_their_formula() {
+        let mut n = 0;
+        let mut raws = run("y", 200.0, 100.0, 10.0, &mut n);
+        for x in [210.0, 230.0] {
+            for row in 0..4 {
+                let mut bar = run("|", x, 85.5 + 6.0 * row as f32, 10.0, &mut n);
+                bar[0].ink = Some((0.0, -6.0));
+                raws.extend(bar);
+            }
+            if x < 220.0 {
+                raws.extend(run("x", 218.0, 100.0, 10.0, &mut n));
+            }
+        }
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(strings(&page, &page.lines), ["y||||x||||"]);
+    }
+
+    #[test]
     fn two_columns_are_not_mixed() {
         let mut n = 0;
         let mut raws = Vec::new();
@@ -507,6 +568,25 @@ mod tests {
         sound(&page);
         assert_eq!(page.lines.len(), 24);
         assert_eq!(page.paragraphs.len(), 2);
+    }
+
+    #[test]
+    fn short_columns_are_not_mixed() {
+        for shift in [0.0, 3.0] {
+            for rows in 2..8 {
+                let mut n = 0;
+                let mut raws = Vec::new();
+                for (x, y) in [(70.0, 100.0), (180.0, 100.0 + shift)] {
+                    for row in 0..rows {
+                        let y = y + 12.0 * row as f32;
+                        raws.extend(run("some words in columns", x, y, 10.0, &mut n));
+                    }
+                }
+                let page = layout(600.0, 800.0, &raws);
+                sound(&page);
+                assert_eq!(page.lines.len(), 2 * rows, "{shift} {rows}");
+            }
+        }
     }
 
     #[test]

@@ -1,8 +1,11 @@
 use super::*;
 use crate::page::Glyph;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::Thread;
 use std::time::Duration;
 
 const SOURCE: &str = r"\documentclass[twocolumn]{article}
@@ -95,6 +98,14 @@ fn sound(document: &Document, name: &str) {
         }
         for word in &text.words {
             assert!(text.lines.iter().any(|l| l.start <= word.start && word.end <= l.end), "{at}");
+        }
+        assert!(text.words.windows(2).all(|pair| pair[0].end <= pair[1].start), "{at}");
+        let orders: HashSet<u32> = text.glyphs.iter().map(|g| g.order).collect();
+        assert_eq!(orders.len(), text.glyphs.len(), "{at}");
+        for figure in document.figures(page).wait().unwrap().iter() {
+            let rect = figure.rect;
+            assert!(rect.x0 >= 0.0 && rect.x1 <= size.width && rect.x1 > rect.x0, "{at}");
+            assert!(rect.y0 >= 0.0 && rect.y1 <= size.height && rect.y1 > rect.y0, "{at}");
         }
         for glyph in &text.glyphs {
             let rect = glyph.rect;
@@ -300,4 +311,190 @@ fn papers_are_read() {
     for file in files {
         sound(&Document::open(&file).unwrap(), &file.display().to_string());
     }
+}
+
+fn assemble(objects: &[&str]) -> Vec<u8> {
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (index, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
+    }
+    let start = out.len();
+    let size = objects.len() + 1;
+    out.extend(table.bytes());
+    out.extend(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").bytes());
+    out
+}
+
+fn stream(content: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+}
+
+const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+
+#[test]
+fn a_damaged_tree_of_names_ends() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [null 9 0 R 5 0 R 6 0 R] >>";
+    let bytes = assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 4 0 R >> >>",
+        PAGES,
+        page,
+        "<< /Names [(lost) 9 0 R (null) null (there) [3 0 R /XYZ null 150 null]] /Kids [4 0 R null 4 0 R] >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /Dest (there) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [30 10 40 20] /A << /S /URI /URI (https://example.org) >> >>",
+    ]);
+    let links = Document::from_bytes(bytes).unwrap().links(0).wait().unwrap();
+    let target = Target::Page {
+        page: 0,
+        x: None,
+        y: Some(50.0),
+    };
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert_eq!(links[0].target, target);
+}
+
+#[test]
+fn outlined_text_is_read_once() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>";
+    let content = stream("BT /F 12 Tf 2 Tr 20 100 Td (both) Tj 1 Tr 0 -20 Td (line) Tj ET");
+    let bytes = assemble(&["<< /Type /Catalog /Pages 2 0 R >>", PAGES, page, &content, FONT]);
+    let text = Document::from_bytes(bytes).unwrap().text(0).wait().unwrap();
+    assert_eq!(joined(&text.glyphs), "bothline");
+}
+
+#[test]
+fn a_file_that_is_still_written_is_an_error() {
+    let bytes = build("cut", SOURCE);
+    assert!(Document::from_bytes(bytes.clone()).is_ok());
+    for part in 1..40 {
+        let cut = bytes[..bytes.len() * part / 40].to_vec();
+        assert!(matches!(Document::from_bytes(cut), Err(Error::Invalid)), "{part}");
+    }
+    assert!(matches!(Document::from_bytes(bytes[..bytes.len() - 6].to_vec()), Err(Error::Invalid)));
+}
+
+#[test]
+fn a_region_is_rounded_outward_and_bounded() {
+    let document = sample();
+    let ask = |scale: f32, clip: [f32; 4]| {
+        let [x0, y0, x1, y1] = clip;
+        let clip = Some(Rect { x0, y0, x1, y1 });
+        document.render(RenderRequest { page: 0, scale, clip, ..Default::default() }).wait()
+    };
+    let rect = ask(2.0, [99.996, 0.0, 200.004, 100.0]).unwrap().rect;
+    assert!(rect.x0 <= 99.996 && rect.x1 >= 200.004, "{rect:?}");
+    assert!(matches!(ask(2.0, [f32::NAN, 0.0, 10.0, 10.0]), Err(Error::Size)));
+    assert!(matches!(ask(2.0, [0.0, 0.0, f32::INFINITY, 10.0]), Err(Error::Size)));
+    assert!(matches!(ask(1e8, [100.0, 100.0, 100.00001, 100.00001]), Err(Error::Size)));
+    assert!(matches!(document.render(request(0, 20.0)).wait(), Err(Error::Size)));
+    let far = ask(20.0, [500.0, 700.0, 510.0, 710.0]).unwrap();
+    assert_eq!((far.width, far.height), (200, 200));
+}
+
+#[test]
+fn figures_are_found_with_their_labels() {
+    let document = paper();
+    let found: Vec<(usize, Figure)> = (0..7)
+        .flat_map(|p| document.figures(p).wait().unwrap().iter().map(|f| (p, *f)).collect::<Vec<_>>())
+        .collect();
+    let kinds: Vec<FigureKind> = found.iter().map(|(_, f)| f.kind).collect();
+    assert_eq!(kinds, [FigureKind::Vector, FigureKind::Raster], "{found:?}");
+    for (page, figure) in found {
+        let text = document.text(page).wait().unwrap();
+        let caption = text
+            .lines
+            .iter()
+            .find(|l| joined(&text.glyphs[(*l).clone()]).starts_with("Figure"))
+            .unwrap();
+        assert!(figure.rect.y1 <= text.glyphs[caption.start].rect.y0 + 1.0, "{figure:?}");
+        for glyph in &text.glyphs[..caption.start] {
+            let (x, y) = ((glyph.rect.x0 + glyph.rect.x1) / 2.0, glyph.baseline);
+            let rect = figure.rect;
+            let inside = x > rect.x0 && x < rect.x1 && y > rect.y0 && y < rect.y1;
+            assert!(inside || glyph.rect.y1 < rect.y0, "{glyph:?} {rect:?}");
+        }
+    }
+}
+
+#[test]
+fn tiles_meet_without_a_seam() {
+    let document = sample();
+    let whole = document.render(request(0, 2.5)).wait().unwrap();
+    let mut left = 0.0;
+    let mut covered = 0;
+    while covered < whole.width {
+        let clip = Rect {
+            x0: left,
+            y0: 80.0,
+            x1: (left + 97.3).min(612.0),
+            y1: 200.0,
+        };
+        let ask = RenderRequest {
+            clip: Some(clip),
+            ..request(0, 2.5)
+        };
+        let tile = document.render(ask).wait().unwrap();
+        let x = (tile.rect.x0 * 2.5).round() as u32;
+        assert!(x <= covered);
+        for row in 0..tile.height as usize {
+            let from = ((200 + row) * whole.width as usize + x as usize) * 4;
+            let part = tile.width as usize * 4;
+            let (a, b) = (&whole.bgra[from..from + part], &tile.bgra[row * part..(row + 1) * part]);
+            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 8));
+        }
+        covered = x + tile.width;
+        left = clip.x1;
+    }
+}
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+#[test]
+fn a_pending_answer_is_a_future() {
+    let document = sample();
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut pending = Box::pin(document.render(request(0, 4.0)));
+    let bitmap = loop {
+        match pending.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(bitmap) => break bitmap.unwrap(),
+            Poll::Pending => std::thread::park_timeout(Duration::from_secs(60)),
+        }
+    };
+    assert_eq!(bitmap.width, 2448);
+}
+
+#[test]
+fn threads_end_with_the_document() {
+    let document = Document::from_bytes(build("end", SOURCE)).unwrap();
+    let late = document.text(0);
+    let alive = document.0.alive();
+    let copy = document.clone();
+    drop(document);
+    assert!(copy.render(request(0, 1.0)).wait().is_ok());
+    drop(copy);
+    assert!(late.wait().is_ok());
+    for _ in 0..200 {
+        if alive.strong_count() == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{}", alive.strong_count());
+}
+
+#[test]
+fn an_encrypted_file_is_named_as_such() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>";
+    let bytes = assemble(&["<< /Type /Catalog /Pages 2 0 R >>", PAGES, page]);
+    let lock = "/Encrypt << /Filter /Standard /V 9 /R 9 /Length 128 /P 0 /O () /U () >> /ID [(a) (b)]";
+    let text = String::from_utf8(bytes).unwrap().replace("/Root 1 0 R", &format!("/Root 1 0 R {lock}"));
+    assert!(matches!(Document::from_bytes(text.into_bytes()), Err(Error::Encrypted)));
 }

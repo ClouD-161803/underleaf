@@ -1,4 +1,5 @@
 mod engine;
+mod figures;
 mod layout;
 mod links;
 mod pending;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 pub use pending::Pending;
 
 pub const MAX_SIDE: u32 = 16384;
+pub const MAX_PIXELS: u32 = 1 << 26;
 
 #[derive(Debug)]
 pub enum Error {
@@ -115,6 +117,18 @@ pub struct Match {
     pub rects: Vec<Rect>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Figure {
+    pub rect: Rect,
+    pub kind: FigureKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FigureKind {
+    Vector,
+    Raster,
+}
+
 #[derive(Clone)]
 pub struct Document(Arc<engine::Handle>);
 
@@ -145,6 +159,10 @@ impl Document {
 
     pub fn links(&self, page: usize) -> Pending<Arc<Vec<Link>>> {
         self.0.links(page)
+    }
+
+    pub fn figures(&self, page: usize) -> Pending<Arc<Vec<Figure>>> {
+        self.0.figures(page)
     }
 
     pub fn search(&self, query: &str) -> Pending<Vec<Match>> {

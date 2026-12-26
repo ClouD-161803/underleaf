@@ -5,7 +5,7 @@ use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, Object, Rect as Box, String as Text};
 use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::Point;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const DEPTH: usize = 32;
 
@@ -43,26 +43,29 @@ impl Destinations {
             .get::<Dict<'_>>("Names")
             .and_then(|names| names.get::<Dict<'_>>("Dests"))
         {
-            found.walk(pdf, &root, 0);
+            found.walk(pdf, &root, 0, &mut HashSet::new());
         }
         found
     }
 
-    fn walk(&mut self, pdf: &Pdf, node: &Dict<'_>, depth: usize) {
-        if depth > DEPTH {
+    fn walk(&mut self, pdf: &Pdf, node: &Dict<'_>, depth: usize, seen: &mut HashSet<(u32, i32)>) {
+        let fresh = node.obj_id().is_none_or(|id| seen.insert((id.obj_number, id.gen_number)));
+        if depth > DEPTH || !fresh {
             return;
         }
         if let Some(pairs) = node.get::<Array<'_>>("Names") {
-            let mut items = pairs.iter::<Object<'_>>();
+            let mut items = pairs.raw_iter().map(|item| resolve(pdf, item));
             while let (Some(key), Some(value)) = (items.next(), items.next()) {
-                if let Object::String(key) = key {
+                if let (Some(Object::String(key)), Some(value)) = (key, value) {
                     self.insert(pdf, key.as_bytes(), value);
                 }
             }
         }
         if let Some(kids) = node.get::<Array<'_>>("Kids") {
-            for kid in kids.iter::<Dict<'_>>() {
-                self.walk(pdf, &kid, depth + 1);
+            for kid in kids.raw_iter() {
+                if let Some(Object::Dict(kid)) = resolve(pdf, kid) {
+                    self.walk(pdf, &kid, depth + 1, seen);
+                }
             }
         }
     }
@@ -88,14 +91,14 @@ impl Destinations {
             MaybeRef::NotRef(_) => return None,
         };
         let page = pdf.pages().get(index)?;
-        let mut rest = array.iter::<Object<'_>>().skip(1);
-        let kind = match rest.next() {
+        let mut rest = array.raw_iter().skip(1).map(|item| resolve(pdf, item));
+        let kind = match rest.next().flatten() {
             Some(Object::Name(name)) => name,
             _ => return Some(Target::Page { page: index, x: None, y: None }),
         };
         let numbers: Vec<Option<f64>> = rest
             .map(|item| match item {
-                Object::Number(number) => Some(number.as_f64()),
+                Some(Object::Number(number)) => Some(number.as_f64()),
                 _ => None,
             })
             .collect();
@@ -120,6 +123,13 @@ impl Destinations {
     }
 }
 
+fn resolve<'a>(pdf: &'a Pdf, item: MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+    match item {
+        MaybeRef::Ref(id) => pdf.xref().get(id.into()),
+        MaybeRef::NotRef(object) => Some(object),
+    }
+}
+
 fn place(page: &Page<'_>, x: Option<f64>, y: Option<f64>) -> (Option<f32>, Option<f32>) {
     let transform = page.initial_transform(true).to_kurbo();
     let at = transform * Point::new(x.unwrap_or(0.0), y.unwrap_or(0.0));
@@ -138,8 +148,11 @@ pub(super) fn links(pdf: &Pdf, destinations: &Destinations, page: &Page<'_>) -> 
     };
     let transform = page.initial_transform(true).to_kurbo();
     annotations
-        .iter::<Dict<'_>>()
+        .raw_iter()
         .filter_map(|annotation| {
+            let Object::Dict(annotation) = resolve(pdf, annotation)? else {
+                return None;
+            };
             if annotation.get::<Name<'_>>("Subtype")?.as_ref() != b"Link" {
                 return None;
             }
