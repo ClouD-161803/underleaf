@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claudio Vestini <cvestini@gmail.com>
 Date: Sat, 26 Dec 2026 12:15:32 -0500
-Subject: [PATCH] Add Underleaf pane
+Subject: [PATCH 1/2] Add Underleaf pane
 
 ---
  Cargo.lock                                 | 416 +++++++++++++++++++--
