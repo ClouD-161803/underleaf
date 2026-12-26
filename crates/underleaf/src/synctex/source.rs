@@ -6,7 +6,7 @@ use super::symbols::{environment, fold, hidden, symbol};
 
 const DEPTH: usize = 24;
 const ATOMS: usize = 4_000_000;
-const GROUP: usize = 400;
+pub(super) const GROUP: usize = 400;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Atom {
@@ -103,6 +103,31 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
+    pub fn headings(&self) -> Vec<(u32, u32)> {
+        let span = Span::file(&self.text);
+        let mut found = Vec::new();
+        let mut i = 0;
+        while let Some(at) = find_command(&self.text, i) {
+            let (name, end) = command(&self.text, at);
+            i = end;
+            if !matches!(
+                name,
+                "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph"
+            ) {
+                continue;
+            }
+            if let Some((_, title)) = argument(&span, hide(&span, star(&self.text, end), "o")) {
+                let (start, end) = title.range(0, title.text.len());
+                let atom = |offset: u32| self.atoms.partition_point(|atom| atom.start < offset);
+                let (start, end) = (atom(start) as u32, atom(end) as u32);
+                if end > start {
+                    found.push((start, end));
+                }
+            }
+        }
+        found
+    }
+
     fn line(&self, line: usize) -> &str {
         let (start, end) = (self.offset(line, 0), self.offset(line, usize::MAX / 2));
         self.text[start as usize..end as usize].trim()
@@ -117,13 +142,13 @@ impl Source {
         self.line(line).contains(command) || before.is_some_and(|line| line.contains(command))
     }
 
-    pub fn band(&self, low: usize, high: usize, slack: usize) -> (u32, u32) {
+    pub fn band(&self, low: usize, high: usize, slack: usize, reach: usize) -> (u32, u32) {
         let count = self.lines.len();
         let low = low.min(count - 1);
         let high = high.min(count - 1).max(low);
         let mut start = low.saturating_sub(slack);
-        for open in &self.open[low..=high.min(low + GROUP)] {
-            start = start.min(*open as usize);
+        for (line, open) in (low..=high.min(low + GROUP)).zip(&self.open[low..]) {
+            start = start.min((*open as usize).max(line.saturating_sub(reach)));
         }
         let end = (high + slack).min(count - 1);
         (self.first[start], self.last[end].max(self.first[start]))
@@ -401,6 +426,18 @@ impl Macros {
         };
         self.commands.insert(name.to_string(), entry);
     }
+}
+
+pub(super) fn entry_title(line: &str) -> Option<String> {
+    let line = line.trim_start().strip_prefix("\\contentsline")?;
+    let span = Span::file(line);
+    let (next, _) = argument(&span, 0)?;
+    let (_, title) = argument(&span, next)?;
+    let text = title.text.trim_start();
+    Some(match text.strip_prefix("\\numberline") {
+        Some(text) => text[hide(&Span::file(text), 0, "h")..].to_string(),
+        None => text.to_string(),
+    })
 }
 
 fn find_command(text: &str, from: usize) -> Option<usize> {
@@ -885,23 +922,24 @@ impl<'a> Scanner<'a> {
                 self.display = display;
                 return at;
             }
-            "IfBooleanTF" | "IfNoValueTF" | "IfValueTF" => {
-                let parts = argument(span, end).and_then(|(next, test)| {
-                    let (next, yes) = argument(span, next)?;
-                    let (next, no) = argument(span, next)?;
-                    let set = argument(&test, 0).is_some_and(|(_, value)| !value.text.is_empty());
-                    let yes = if set == (name != "IfNoValueTF") {
-                        yes
-                    } else {
-                        no
-                    };
-                    Some((next, yes))
-                });
-                let Some((next, part)) = parts else {
+            "IfBooleanTF" | "IfBooleanT" | "IfBooleanF" | "IfValueTF" | "IfValueT" | "IfValueF"
+            | "IfNoValueTF" | "IfNoValueT" | "IfNoValueF" => {
+                let Some((mut at, test)) = argument(span, end) else {
                     return end;
                 };
-                self.nested(&part);
-                return next;
+                let set = argument(&test, 0).is_some_and(|(_, value)| !value.text.is_empty());
+                let hit = set != name.starts_with("IfNoValue");
+                let branches = [(name.contains('T'), hit), (name.ends_with('F'), !hit)];
+                for (_, taken) in branches.into_iter().filter(|(present, _)| *present) {
+                    let Some((next, part)) = argument(span, at) else {
+                        break;
+                    };
+                    if taken {
+                        self.nested(&part);
+                    }
+                    at = next;
+                }
+                return at;
             }
             "underset" => {
                 let parts = argument(span, end)
@@ -1431,11 +1469,49 @@ impl Labels {
             let Some(key) = text[at + 7..].split('}').next() else {
                 continue;
             };
+            let entry = text[at..].split("\\endentry").next().unwrap_or_default();
             self.citations
                 .entry(key.to_string())
-                .or_insert_with(|| vec![(index + 1).to_string()]);
+                .or_insert_with(|| vec![printed_key(entry).unwrap_or((index + 1).to_string())]);
         }
     }
+}
+
+fn field<'a>(entry: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = entry.split_once(&format!("\\field{{{name}}}{{"))?;
+    rest.split('}').next()
+}
+
+fn printed_key(entry: &str) -> Option<String> {
+    if let Some(label) = field(entry, "labelalpha") {
+        return Some(label.to_string());
+    }
+    field(entry, "labeldatesource")?;
+    let year = field(entry, "labelyear").or(field(entry, "year"))?;
+    let extra = field(entry, "extradate")
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|value| (1..=26).contains(value))
+        .map_or(String::new(), |value| {
+            char::from(b'a' + value - 1).to_string()
+        });
+    let source = field(entry, "labelnamesource").unwrap_or("author");
+    let (_, names) = entry.split_once(&format!("\\name{{{source}}}{{"))?;
+    let names = names.split("\\name{").next()?.split("\\strng{").next()?;
+    let names: Vec<String> = names
+        .match_indices("family={")
+        .filter_map(|(at, start)| {
+            let start = at + start.len();
+            Some(names[start..closing(names, start, b'}')?].replace(['{', '}'], ""))
+        })
+        .collect();
+    let names = match names.as_slice() {
+        [] => return None,
+        [name] => name.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second}, and {third}"),
+        [first, ..] => format!("{first} et al."),
+    };
+    Some(format!("{names} {year}{extra}"))
 }
 
 #[cfg(test)]
@@ -1472,6 +1548,47 @@ mod tests {
     }
 
     #[test]
+    fn a_citation_prints_its_authors_and_year() {
+        let entry = |key: &str, names: &[&str], fields: &str| {
+            let names: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    format!("{{{{hash=x}}{{%\n family={{{name}}},\n familyi={{x}},\n}}}}%\n")
+                })
+                .collect();
+            let names = names.concat();
+            format!(
+                "\\entry{{{key}}}{{article}}{{}}{{}}\n\\name{{author}}{{9}}{{}}{{%\n{names}}}\n\\strng{{namehash}}{{x}}\n\\field{{labelnamesource}}{{author}}\n{fields}\\name{{editor}}{{1}}{{}}{{family={{No}},}}\n\\endentry\n"
+            )
+        };
+        let year = "\\field{labeldatesource}{}\n\\field{year}{2005}\n";
+        let text = [
+            entry(
+                "a",
+                &["Reed"],
+                &format!("\\field{{extradate}}{{2}}\n{year}"),
+            ),
+            entry("b", &["Reed", "{Ash}"], year),
+            entry("c", &["Reed", "Ash", "Fern"], year),
+            entry("d", &["Reed", "Ash", "Fern", "Moss"], year),
+            entry("e", &["Reed"], "\\field{labelalpha}{Ree05}\n"),
+            entry("f", &["Reed"], "\\field{year}{2005}\n"),
+        ];
+        let mut labels = Labels::default();
+        labels.read_bbl(&text.concat());
+        for (key, printed) in [
+            ("a", "Reed 2005b"),
+            ("b", "Reed and Ash 2005"),
+            ("c", "Reed, Ash, and Fern 2005"),
+            ("d", "Reed et al. 2005"),
+            ("e", "Ree05"),
+            ("f", "6"),
+        ] {
+            assert_eq!(labels.citations[key], [printed]);
+        }
+    }
+
+    #[test]
     fn a_starred_delimiter_encloses_its_argument() {
         let text = "\\DeclarePairedDelimiter{\\pair}{(}{)}$\\pair*{x}+\\pair[\\big]{y}+\\pair{z}$";
         assert_eq!(scan(text).1, "(x)+(y)+(z)");
@@ -1483,6 +1600,12 @@ mod tests {
         assert_eq!(scan(text).1, "max(va)!b(uc)!");
         let text = "\\NewDocumentCommand{\\both}{t+ d<> e{^_} o m}{#6\\IfNoValueTF{#5}{u}{v}}\\both+{a}!\\both[b]{c}!";
         assert_eq!(scan(text).1, "a u!cv!".replace(' ', ""));
+    }
+
+    #[test]
+    fn a_condition_with_one_branch_prints_only_a_true_one() {
+        let text = "\\NewDocumentCommand{\\one}{s o}{\\IfBooleanT{#1}{a}\\IfBooleanF{#1}{b}\\IfValueT{#2}{c}\\IfValueF{#2}{d}\\IfNoValueT{#2}{e}\\IfNoValueF{#2}{f}}\\one!\\one*[x]!";
+        assert_eq!(scan(text).1, "bde!acf!");
     }
 
     #[test]
