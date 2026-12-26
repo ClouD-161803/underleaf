@@ -1982,6 +1982,76 @@ fn link_target_stays_in_the_column_of_its_position() {
     assert_eq!(follow_to(&doc, Some(318.0), Some(105.0)), at(3));
 }
 
+#[test]
+fn place_after_a_jump_to_a_page_is_the_top_of_that_page() {
+    let sizes: Vec<Size> = [792.0, 500.0, 842.0, 792.0, 600.0, 792.0]
+        .map(|h| Size::new(612.0, h))
+        .to_vec();
+    let doc: Vec<PageText> = sizes
+        .iter()
+        .map(|s| {
+            build_page(
+                s.width,
+                s.height,
+                &[&[line(90.0, 100.0, &["some", "words"])]],
+            )
+        })
+        .collect();
+    let jumps: [fn(&mut View, &Vec<PageText>); 3] = [
+        |view, doc| {
+            view.run(Command::Digit(3), doc);
+            view.run(Command::DocEnd, doc);
+        },
+        |view, _| {
+            let y = view.viewport().page_rect(2).unwrap().y0;
+            view.viewport_mut().scroll_by(0.0, y + 100.0);
+            view.viewport_mut().set_mode(Mode::FitPage);
+        },
+        |view, doc| {
+            view.set_caret(Caret { page: 0, glyph: 0 }, doc);
+            let link = Link {
+                rect: doc[0].glyphs[0].rect,
+                target: LinkTarget::Page {
+                    page: 2,
+                    x: None,
+                    y: None,
+                },
+            };
+            view.set_page_links(0, vec![link]);
+            view.run(Command::FollowLink, doc);
+        },
+    ];
+    for (i, jump) in jumps.into_iter().enumerate() {
+        for mode in [Mode::FitText, Mode::FitPage, Mode::Free] {
+            let mut view = View::new(sizes.clone());
+            view.viewport_mut().set_window(1000.0, 700.0);
+            view.viewport_mut().set_mode(mode);
+            jump(&mut view, &doc);
+            let place = view.viewport().place();
+            assert_eq!((place.page, place.y), (2, 0.0), "jump {i} {mode:?}");
+            assert_close(view.viewport().page_rect(2).unwrap().y0, 12.0, 0.1);
+
+            let mut fresh = Viewport::new(sizes.clone());
+            fresh.set_window(1000.0, 700.0);
+            fresh.restore(place);
+            assert_eq!(fresh.place().page, 2);
+            assert_close(fresh.page_rect(2).unwrap().y0, 12.0, 0.1);
+
+            view.set_pages(sizes.clone());
+            assert_close(view.viewport().page_rect(2).unwrap().y0, 12.0, 0.1);
+
+            if view.viewport().mode() != Mode::Free {
+                view.viewport_mut().set_window(900.0, 640.0);
+                assert_eq!(view.viewport().place().page, 2);
+                assert_close(view.viewport().page_rect(2).unwrap().y0, 12.0, 0.1);
+            }
+            if view.viewport().mode() == Mode::FitPage {
+                assert_close(view.viewport().scale(), (640.0 - 24.0) / 842.0, 1e-3);
+            }
+        }
+    }
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,
