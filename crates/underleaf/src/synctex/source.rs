@@ -38,6 +38,7 @@ pub(super) struct Source {
     pub open: Vec<u32>,
     pub close: Vec<u32>,
     pub entries: HashMap<String, (u32, u32)>,
+    pub headings: Vec<(u32, u32)>,
 }
 
 impl Source {
@@ -76,7 +77,7 @@ impl Source {
             Style::Tex => groups(&text, count),
             _ => ((0..count as u32).collect(), (0..count as u32).collect()),
         };
-        Self {
+        let mut source = Self {
             path,
             style,
             text,
@@ -87,7 +88,12 @@ impl Source {
             open,
             close,
             entries,
+            headings: Vec::new(),
+        };
+        if style == Style::Tex {
+            source.find_headings(macros, labels);
         }
+        source
     }
 
     pub fn line_of(&self, offset: u32) -> usize {
@@ -105,12 +111,15 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
-    pub fn headings(&self) -> Vec<(u32, u32)> {
-        let span = Span::file(&self.text);
+    fn find_headings(&mut self, macros: &Macros, labels: &Labels) {
+        let text = self.text.clone();
+        let span = Span::file(&text);
+        let mut scanner = Scanner::new(macros, labels);
+        let count = self.atoms.len();
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(at) = find_command(&self.text, i) {
-            let (name, end) = command(&self.text, at);
+        while let Some(at) = find_command(&text, i) {
+            let (name, end) = command(&text, at);
             i = end;
             if !matches!(
                 name,
@@ -118,16 +127,29 @@ impl Source {
             ) {
                 continue;
             }
-            if let Some((_, title)) = argument(&span, hide(&span, star(&self.text, end), "o")) {
+            let mut end = star(&text, end);
+            if let Some((next, title)) = option(&span, end) {
+                end = next;
+                let start = scanner.atoms.len();
+                scanner.gap = true;
+                scanner.scan(&title);
+                if scanner.atoms.len() > start {
+                    let place = |at: usize| (count + at) as u32;
+                    found.push((place(start), place(scanner.atoms.len())));
+                }
+            }
+            if let Some((_, title)) = argument(&span, end) {
                 let (start, end) = title.range(0, title.text.len());
-                let atom = |offset: u32| self.atoms.partition_point(|atom| atom.start < offset);
+                let atoms = &self.atoms;
+                let atom = |offset: u32| atoms.partition_point(|atom| atom.start < offset);
                 let (start, end) = (atom(start) as u32, atom(end) as u32);
                 if end > start {
                     found.push((start, end));
                 }
             }
         }
-        found
+        self.atoms.append(&mut scanner.atoms);
+        self.headings = found;
     }
 
     pub fn line(&self, line: usize) -> &str {

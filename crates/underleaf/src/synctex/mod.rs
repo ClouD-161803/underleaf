@@ -601,7 +601,7 @@ fn heading_lines(
 ) -> Vec<(usize, u32, u32)> {
     let mut headings: Vec<(String, (usize, u32, u32))> = Vec::new();
     for (index, source) in sources.iter().enumerate() {
-        for (start, end) in source.headings() {
+        for (start, end) in source.headings.iter().copied() {
             let title = source.atoms[start as usize..end as usize].iter();
             headings.push((title.map(|atom| atom.ch).collect(), (index, start, end)));
         }

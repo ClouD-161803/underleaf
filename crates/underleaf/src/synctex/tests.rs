@@ -463,6 +463,7 @@ fn a_short_entry_of_the_contents_leads_to_its_heading() {
         (1, 2, "1 Mud"),
         (1, 3, "Mud."),
         (1, 5, "3 Mud"),
+        (2, 2, "2 Reed 1"),
     ];
     let files = [("main.tex", text), ("main.toc", contents.as_str())];
     let made = made_of("contents", &files, &printed);
@@ -470,6 +471,13 @@ fn a_short_entry_of_the_contents_leads_to_its_heading() {
         let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
         let place = Position { line, column: 10 };
         assert_eq!(origin.unwrap().position, place);
+    }
+    for at in 0..4 {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(30 + at), &[]);
+        let origin = origin.unwrap();
+        let column = 9 + at as u32;
+        assert_eq!(origin.position, Position { line: 3, column });
+        assert_eq!(origin.precision, Precision::Character);
     }
     for (line, glyph) in [(1, 17), (4, 26)] {
         assert_eq!(made.forward(line, 10, None).unwrap().glyph, Some(glyph));
@@ -619,6 +627,22 @@ fn a_source_in_another_encoding_keeps_its_letters() {
     );
     for column in 0..20 {
         assert!(made.forward(0, column, None).is_some(), "{column}");
+    }
+}
+
+#[test]
+fn a_running_head_leads_to_the_short_title() {
+    let filler = "Rain fell over the hills.\n".repeat(200);
+    let text = format!("\\section[Mud]{{The colour of the banks}}\n{filler}Sand and stone.\n");
+    let made = made(
+        "short",
+        &text,
+        &[(202, "2 1 MUD"), (202, "Sand and stone.")],
+    );
+    for at in 0..3 {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(4 + at), &[]);
+        let column = 9 + at as u32;
+        assert_eq!(origin.unwrap().position, Position { line: 0, column });
     }
 }
 

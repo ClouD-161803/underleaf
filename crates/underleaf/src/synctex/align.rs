@@ -78,7 +78,7 @@ impl Grams {
                     .or_default()
                     .push((index as u32, at as u32));
             }
-            for (start, end) in source.headings() {
+            for (start, end) in source.headings.iter().copied() {
                 let title = chars[start as usize..end as usize].iter().collect();
                 headings
                     .entry(title)
