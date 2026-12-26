@@ -1,0 +1,524 @@
+use super::log::{Place, Report, Wrapper, read_blg, read_log};
+use super::source::{clean, code, commands, read, real};
+use super::{Cancel, Error, Options, Outcome, Target, root};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{File, TryLockError};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const RC: &str = r#"if ( ( $ENV{UNDERLEAF_DEPTH} // 0 ) > 1 ) { exit 0; }
+$ENV{UNDERLEAF_DEPTH} = ( $ENV{UNDERLEAF_DEPTH} // 0 ) + 1;
+$pdf_mode = $ENV{UNDERLEAF_ENGINE};
+$out_dir = $aux_dir = $ENV{UNDERLEAF_OUT};
+set_tex_cmds('-synctex=1 -interaction=nonstopmode -file-line-error %O %S');
+"#;
+const DRAFT: &str = r"\PassOptionsToPackage{draft}{graphicx}\PassOptionsToPackage{draft}{graphics}";
+const GENERATED: &[&str] = &[
+    "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
+    "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
+];
+const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
+const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
+
+type Stamp = (u64, u64);
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct State {
+    pub outcome: Outcome,
+    options: Options,
+    good: bool,
+    published: Stamp,
+    sources: Vec<(PathBuf, Stamp)>,
+    tried: Option<String>,
+}
+
+struct Job<'a> {
+    latexmk: &'a Path,
+    folder: PathBuf,
+    source: PathBuf,
+    out: PathBuf,
+    home: PathBuf,
+    stem: String,
+    engine: u8,
+    options: &'a Options,
+    force: bool,
+    transcript: PathBuf,
+}
+
+fn nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(0)
+}
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::metadata(path)
+        .and_then(|data| Ok((nanos(data.modified()?), data.len())))
+        .unwrap_or((0, 0))
+}
+
+fn stem(target: &Target) -> String {
+    let path = target.figure.as_ref().unwrap_or(&target.root);
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn state_path(target: &Target) -> PathBuf {
+    target.folder().join(format!("{}.json", stem(target)))
+}
+
+pub fn load(target: &Target) -> Option<State> {
+    let mut state: State = serde_json::from_slice(&std::fs::read(state_path(target)).ok()?).ok()?;
+    let old = state.outcome.root.parent()?.to_path_buf();
+    let new = target.root.parent()?.to_path_buf();
+    if old != new {
+        let moved = |path: &mut PathBuf| {
+            if let Ok(rest) = path.strip_prefix(&old) {
+                *path = new.join(rest);
+            }
+        };
+        moved(&mut state.outcome.root);
+        state.outcome.findings.iter_mut().for_each(|finding| moved(&mut finding.file));
+        state.sources.iter_mut().for_each(|(path, _)| moved(path));
+    }
+    state.outcome.pdf = state.outcome.pdf.filter(|path| path.is_file());
+    state.outcome.synctex = state.outcome.synctex.filter(|path| path.is_file());
+    Some(state)
+}
+
+pub fn stale(target: &Target) -> bool {
+    let Some(state) = load(target) else { return true };
+    state.sources.iter().any(|(path, old)| stamp(path) != *old)
+}
+
+fn lock_path(target: &Target) -> PathBuf {
+    target.folder().join("lock")
+}
+
+pub fn building(target: &Target) -> bool {
+    let Ok(file) = File::open(lock_path(target)) else { return false };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+fn lock(target: &Target, cancel: &Cancel) -> Result<File, Error> {
+    let file = File::options().create(true).truncate(false).write(true).open(lock_path(target))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if cancel.cancelled() => return Err(Error::Cancelled),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+fn find_latexmk() -> Option<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain([
+            PathBuf::from("/Library/TeX/texbin"),
+            home.join("Library/TinyTeX/bin/universal-darwin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .map(|folder| folder.join("latexmk"))
+        .find(|path| path.is_file())
+}
+
+fn engine(target: &Target, members: &[PathBuf]) -> u8 {
+    let main = read(&target.root).unwrap_or_default();
+    for line in main.lines().take(20).filter(|line| line.trim_start().starts_with('%')) {
+        let line = line.to_ascii_lowercase();
+        if !line.contains("program") {
+            continue;
+        }
+        let Some((_, name)) = line.split_once('=') else { continue };
+        match name.trim() {
+            "lualatex" => return 4,
+            "xelatex" => return 5,
+            "pdflatex" => return 1,
+            _ => {}
+        }
+    }
+    let mut lua = false;
+    for path in members {
+        let extension = path.extension().unwrap_or_default();
+        if extension != "tex" && extension != "sty" && extension != "cls" {
+            continue;
+        }
+        let text = code(&read(path).unwrap_or_default());
+        for command in commands(&text, &["usepackage", "RequirePackage", "documentclass"]) {
+            for name in command.args.first().map(String::as_str).unwrap_or("").split(',') {
+                match name.trim() {
+                    "xltxtra" | "mathspec" | "xeCJK" | "ctexart" => return 5,
+                    "fontspec" | "unicode-math" | "luacode" | "polyglossia" => lua = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if lua { 4 } else { 1 }
+}
+
+fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
+    let bin = job.latexmk.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+    let folders = std::iter::once(bin).chain(std::env::split_paths(&path)).chain(system);
+    let mut seen = HashSet::new();
+    let path = std::env::join_paths(folders.filter(|folder| seen.insert(folder.clone()))).unwrap_or(path);
+    let rc = job.home.join("latexmkrc");
+    std::fs::write(&rc, RC)?;
+    let transcript = File::create(&job.transcript)?;
+
+    let mut command = Command::new(job.latexmk);
+    command
+        .current_dir(&job.folder)
+        .env("PATH", path)
+        .env("LATEXMKRCSYS", &rc)
+        .env("UNDERLEAF_ENGINE", job.engine.to_string())
+        .env("UNDERLEAF_OUT", &job.out)
+        .env_remove("UNDERLEAF_DEPTH")
+        .envs(WIDE.iter().copied())
+        .arg(format!("-outdir={}", job.out.display()))
+        .arg(format!("-auxdir={}", job.out.display()))
+        .args(["-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-pvc-", "-pv-"])
+        .stdin(Stdio::null())
+        .stdout(transcript.try_clone()?)
+        .stderr(transcript)
+        .process_group(0);
+    if root::latexmkrc(&job.folder).is_none() {
+        let above = root::ancestors(&job.folder).into_iter().find_map(|folder| root::latexmkrc(&folder));
+        if let Some(rc) = above {
+            command.arg("-r").arg(rc);
+        }
+    }
+    if job.options.stop_at_first_error {
+        command.arg("-halt-on-error");
+    }
+    if job.options.draft {
+        command.arg(format!("-usepretex={DRAFT}"));
+    }
+    if job.force {
+        command.arg("-g");
+    }
+    command.arg(&job.source);
+    let mut child = command.spawn()?;
+    let group = -(child.id() as i32);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if cancel.cancelled() {
+            unsafe { libc::kill(group, libc::SIGTERM) };
+            let asked = Instant::now();
+            while child.try_wait()?.is_none() && asked.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            child.wait()?;
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wrapper(target: &Target, figure: &Path, home: &Path) -> std::io::Result<Option<Wrapper>> {
+    let text = read(figure).unwrap_or_default();
+    if root::class(&text).is_some() {
+        return Ok(None);
+    }
+    let main = read(&target.root).unwrap_or_default();
+    let plain = code(&main);
+    let preamble: Vec<&str> = main.lines().take(plain.lines().take_while(|line| !line.contains("\\begin{document}")).count()).collect();
+    let folder = target.root.parent().unwrap_or(Path::new("/"));
+    let input = figure.strip_prefix(folder).unwrap_or(figure).with_extension("");
+    let body = format!(
+        r"\usepackage[active,tightpage]{{preview}}
+\makeatletter
+\def\underleaf@float#1{{\renewenvironment{{#1}}[1][]{{\begin{{minipage}}{{\linewidth}}\def\@captype{{#1}}}}{{\end{{minipage}}}}}}
+\AtBeginDocument{{\underleaf@float{{figure}}\underleaf@float{{table}}\@namedef{{figure*}}{{\figure}}\@namedef{{endfigure*}}{{\endfigure}}}}
+\makeatother
+\begin{{document}}
+\begin{{preview}}
+\input{{{}}}
+\end{{preview}}
+\end{{document}}
+",
+        input.display()
+    );
+    let path = home.join(format!("{}.tex", stem(target)));
+    let text = format!("{}\n{body}", preamble.join("\n"));
+    if read(&path).as_ref() != Some(&text) {
+        std::fs::write(&path, text)?;
+    }
+    Ok(Some(Wrapper { path, preamble: preamble.len() as u32, figure: figure.to_path_buf() }))
+}
+
+fn listed(place: &Place, stem: &str) -> Vec<PathBuf> {
+    let mut names = Vec::new();
+    if let Some(text) = read(&place.work.join(format!("{stem}.fls"))) {
+        names.extend(text.lines().filter_map(|line| line.strip_prefix("INPUT ")).map(str::to_string));
+    }
+    if let Some(text) = read(&place.work.join(format!("{stem}.fdb_latexmk"))) {
+        names.extend(text.lines().filter_map(|line| line.strip_prefix("  \"")?.split_once('"')).map(|(name, _)| name.to_string()));
+    }
+    let mut seen = HashSet::new();
+    let wrapper = place.wrapper.as_ref().map(|wrapper| wrapper.path.clone());
+    names
+        .iter()
+        .map(|name| place.given(Path::new(name)))
+        .filter(|path| !path.to_string_lossy().contains("/texmf"))
+        .filter(|path| place.work == place.folder || !path.starts_with(&place.work))
+        .filter(|path| Some(path) != wrapper.as_ref() && path.is_file())
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+fn is_output(path: &Path, folder: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.parent() == Some(folder) && GENERATED.iter().any(|extension| name.ends_with(&format!(".{extension}")))
+        || path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("_minted"))
+}
+
+fn sweep(out: &Path, stem: &str, all: bool) {
+    let Ok(entries) = std::fs::read_dir(out) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(extension) = name.strip_prefix(stem).and_then(|rest| rest.strip_prefix('.')) else { continue };
+        let stays = ["pdf", "synctex.gz", "log", "tex", "bib"].contains(&extension);
+        if extension == "fdb_latexmk" || (all && !stays && GENERATED.contains(&extension)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct Attempt {
+    ok: bool,
+    report: Report,
+    bibliography: bool,
+    log: PathBuf,
+    sources: Vec<PathBuf>,
+}
+
+fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Error> {
+    let start = SystemTime::now();
+    let passed = run(job, cancel)?;
+    let pdf = job.out.join(format!("{}.pdf", job.stem));
+    let ok = passed && pdf.is_file();
+    let mut sources = place.sources.clone();
+    for path in listed(place, &job.stem) {
+        if !sources.contains(&path) {
+            sources.push(path);
+        }
+    }
+    place.sources = sources.clone();
+    place.passed = ok;
+    let log = job.out.join(format!("{}.log", job.stem));
+    let mut report = read(&log).map(|text| read_log(&text, place)).unwrap_or_default();
+    let blg = job.out.join(format!("{}.blg", job.stem));
+    let mut bibliography = false;
+    let mut shown = log.clone();
+    if !ok {
+        if let Some(text) = read(&blg) {
+            let mut found = read_blg(&text, place);
+            bibliography = found.errors > 0;
+            report.findings.append(&mut found.findings);
+        }
+        if report.errors == 0 {
+            shown = if bibliography { blg } else { job.transcript.clone() };
+        }
+        let written = std::fs::metadata(&log).and_then(|data| data.modified()).is_ok_and(|time| time >= start);
+        if report.errors > 0 || (written && !bibliography) {
+            shown = log;
+        }
+    }
+    Ok(Attempt { ok, report, bibliography, log: shown, sources })
+}
+
+fn attempts(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Error> {
+    let result = attempt(job, place, cancel)?;
+    let clean = !result.ok && result.report.errors == 0 && !result.bibliography;
+    if result.ok || !(clean || result.report.generated) {
+        return Ok(result);
+    }
+    sweep(&job.out, &job.stem, result.report.generated);
+    attempt(job, place, cancel)
+}
+
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to)?;
+    let mut command = Command::new("/bin/cp");
+    command.arg("-cR");
+    for entry in std::fs::read_dir(from)?.flatten() {
+        if entry.file_name() != ".git" {
+            command.arg(entry.path());
+        }
+    }
+    command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    Ok(())
+}
+
+fn works_in_place(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
+    let copy = job.home.join("copy");
+    copy_folder(&job.folder, &copy)?;
+    let source = match job.source.strip_prefix(&job.folder) {
+        Ok(rest) => copy.join(rest),
+        Err(_) => job.source.clone(),
+    };
+    let copy = real(&copy);
+    let trial = Job {
+        latexmk: job.latexmk,
+        folder: copy.clone(),
+        source: source.file_name().map(PathBuf::from).unwrap_or(source),
+        out: copy.clone(),
+        home: job.home.clone(),
+        stem: job.stem.clone(),
+        engine: job.engine,
+        options: job.options,
+        force: false,
+        transcript: job.home.join("copy.txt"),
+    };
+    let passed = run(&trial, cancel);
+    let made = copy.join(format!("{}.pdf", job.stem)).is_file();
+    let _ = std::fs::remove_dir_all(&copy);
+    let _ = std::fs::remove_file(&trial.transcript);
+    Ok(passed? && made)
+}
+
+fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
+    let part = to.with_extension("part");
+    std::fs::copy(from, &part)?;
+    std::fs::rename(&part, to)
+}
+
+fn save(path: &Path, state: &State) -> std::io::Result<()> {
+    let part = path.with_extension("json.part");
+    std::fs::write(&part, serde_json::to_vec_pretty(state)?)?;
+    std::fs::rename(&part, path)
+}
+
+pub fn build(target: &Target, options: &Options, cancel: &Cancel) -> Result<Outcome, Error> {
+    let latexmk = find_latexmk().ok_or(Error::NoLatexmk)?;
+    let home = target.folder();
+    let work = home.join("work");
+    std::fs::create_dir_all(&work)?;
+    let _lock = lock(target, cancel)?;
+    if cancel.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let (home, work) = (real(&home), real(&work));
+    let begun = Instant::now();
+    let began = nanos(SystemTime::now());
+    let old = load(target);
+    let stem = stem(target);
+    let folder = target.root.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let wrapper = match &target.figure {
+        Some(figure) => wrapper(target, figure, &home)?,
+        None => None,
+    };
+    let source = match (&wrapper, &target.figure) {
+        (Some(wrapper), _) => wrapper.path.clone(),
+        (None, Some(figure)) => figure.clone(),
+        (None, None) => target.root.clone(),
+    };
+    let marker = home.join(format!("{stem}.in-place"));
+    let mut in_place = target.figure.is_none() && marker.exists();
+    let members = root::members(&target.root);
+    let mut job = Job {
+        latexmk: &latexmk,
+        source: source.strip_prefix(&folder).map(Path::to_path_buf).unwrap_or(source),
+        folder: folder.clone(),
+        out: if in_place { real(&folder) } else { work.clone() },
+        home: home.clone(),
+        stem: stem.clone(),
+        engine: engine(target, &members),
+        options,
+        force: old.as_ref().is_some_and(|old| old.options.draft != options.draft),
+        transcript: home.join(format!("{stem}.txt")),
+    };
+    let mut place = Place {
+        root: target.root.clone(),
+        real_folder: real(&folder),
+        folder: folder.clone(),
+        work: if in_place { folder.clone() } else { work.clone() },
+        sources: members,
+        wrapper,
+        passed: false,
+    };
+    let mut result = attempts(&job, &mut place, cancel)?;
+    let mut tried = old.as_ref().and_then(|old| old.tried.clone());
+    let hopeful = !result.report.missing.is_empty() || !work.join(format!("{stem}.log")).is_file();
+    if !result.ok && !in_place && target.figure.is_none() && hopeful {
+        let reason = format!("{:?}", result.report.missing);
+        if tried.as_ref() != Some(&reason) {
+            in_place = works_in_place(&job, cancel)?;
+            tried = Some(reason);
+        }
+        if in_place {
+            std::fs::write(&marker, "")?;
+            job.out = real(&folder);
+            place.work = folder.clone();
+            result = attempts(&job, &mut place, cancel)?;
+        }
+    }
+    if result.ok {
+        tried = None;
+    }
+
+    let made = job.out.join(format!("{stem}.pdf"));
+    let map = job.out.join(format!("{stem}.synctex.gz"));
+    let (pdf, synctex) = (home.join(format!("{stem}.pdf")), home.join(format!("{stem}.synctex.gz")));
+    let mut good = old.as_ref().is_some_and(|old| old.good) && pdf.is_file();
+    let mut published = old.as_ref().map(|old| old.published).unwrap_or_default();
+    if made.is_file() && (result.ok || !good) {
+        let now = stamp(&made);
+        if now != published || !pdf.is_file() {
+            if map.is_file() {
+                publish(&map, &synctex)?;
+            }
+            publish(&made, &pdf)?;
+            published = now;
+        }
+        good = result.ok;
+    }
+
+    let before: Vec<PathBuf> = old
+        .iter()
+        .flat_map(|old| old.sources.iter().filter(|(_, stamp)| *stamp == (0, 0)).map(|(path, _)| path.clone()))
+        .collect();
+    let mut sources: Vec<(PathBuf, Stamp)> = result
+        .sources
+        .iter()
+        .chain(root::latexmkrc(&folder).iter())
+        .filter(|path| !(in_place && is_output(path, &folder)))
+        .map(|path| {
+            let now = stamp(path);
+            let raced = now.0 >= began && !before.contains(path);
+            (path.clone(), if raced { (0, 0) } else { now })
+        })
+        .collect();
+    for name in &result.report.missing {
+        for extension in PROBES {
+            let path = clean(&folder.join(format!("{name}{extension}")));
+            if !path.exists() {
+                sources.push((path, (0, 0)));
+            }
+        }
+    }
+    let outcome = Outcome {
+        ok: result.ok,
+        root: target.root.clone(),
+        pdf: pdf.is_file().then_some(pdf),
+        synctex: synctex.is_file().then_some(synctex),
+        log: result.log,
+        findings: result.report.findings,
+        in_place,
+        seconds: begun.elapsed().as_secs_f32(),
+    };
+    let state = State { outcome: outcome.clone(), options: *options, good, published, sources, tried };
+    save(&state_path(target), &state)?;
+    Ok(outcome)
+}
