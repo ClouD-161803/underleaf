@@ -117,7 +117,7 @@ fn count_remaining_ends(lines: &[(&str, &str)]) -> HashMap<String, usize> {
             match bytes[i] {
                 b'%' => break,
                 b'\\' => {
-                    let (name, mut after) = read_command_name(bytes, i);
+                    let (name, after) = read_command_name(bytes, i);
                     if let Some(end) = inline_verbatim(line, name, after) {
                         i = end;
                         continue;

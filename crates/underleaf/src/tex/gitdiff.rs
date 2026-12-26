@@ -26,9 +26,9 @@ const UNFINISHED: [&str; 7] = [
 
 fn git(folder: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
-    INHERITED.iter().for_each(|name| {
+    for name in INHERITED {
         command.env_remove(name);
-    });
+    }
     let output = command
         .args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-C"])
         .arg(folder)
