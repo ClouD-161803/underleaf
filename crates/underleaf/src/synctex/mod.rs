@@ -25,7 +25,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Io(error) => error.fmt(f),
-            Error::Invalid => f.write_str("invalid SyncTeX file"),
+            Error::Invalid => f.write_str("The SyncTeX file could not be parsed."),
         }
     }
 }

@@ -39,8 +39,8 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Error::Cancelled => write!(f, "cancelled"),
-            Error::NoLatexmk => write!(f, "latexmk not found"),
+            Error::Cancelled => write!(f, "The build was cancelled."),
+            Error::NoLatexmk => write!(f, "latexmk was not found. Install a TeX distribution (such as MacTeX or TinyTeX) and try again."),
             Error::Io(error) => write!(f, "{error}"),
         }
     }
