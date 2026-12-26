@@ -1,0 +1,813 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claudio Vestini <cvestini@gmail.com>
+Date: Sat, 26 Dec 2026 12:15:32 -0500
+Subject: [PATCH] Add Underleaf pane
+
+---
+ Cargo.lock                                 | 416 +++++++++++++++++++--
+ Cargo.toml                                 |  14 +
+ crates/editor/src/selections_collection.rs |   2 +-
+ crates/zed/Cargo.toml                      |   1 +
+ crates/zed/src/main.rs                     |   1 +
+ crates/zed/src/zed.rs                      |   2 +
+ 6 files changed, 409 insertions(+), 27 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b7fbdc6..779e7e5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,12 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "ab_glyph_rasterizer"
++version = "0.1.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
++
+ [[package]]
+ name = "accesskit"
+ version = "0.24.1"
+@@ -353,7 +359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e94c1b11750453da20741440877511fb4e12d1e6c6102b0542d27ba2eca86949"
+ dependencies = [
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -663,6 +669,21 @@ dependencies = [
+  "equator",
+ ]
+ 
++[[package]]
++name = "alloc-no-stdlib"
++version = "2.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
++
++[[package]]
++name = "alloc-stdlib"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
++dependencies = [
++ "alloc-no-stdlib",
++]
++
+ [[package]]
+ name = "alloca"
+ version = "0.4.0"
+@@ -2241,7 +2262,7 @@ version = "0.1.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5f89b0929539eaee70109704ae4e345df438be6ab02e4dc8ac060e05098ad1b7"
+ dependencies = [
+- "fearless_simd",
++ "fearless_simd 0.4.1",
+ ]
+ 
+ [[package]]
+@@ -2470,7 +2491,7 @@ dependencies = [
+  "proc-macro-crate",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -2482,6 +2503,27 @@ dependencies = [
+  "workspace",
+ ]
+ 
++[[package]]
++name = "brotli"
++version = "8.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
++dependencies = [
++ "alloc-no-stdlib",
++ "alloc-stdlib",
++ "brotli-decompressor",
++]
++
++[[package]]
++name = "brotli-decompressor"
++version = "5.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
++dependencies = [
++ "alloc-no-stdlib",
++ "alloc-stdlib",
++]
++
+ [[package]]
+ name = "brush-parser"
+ version = "0.3.0"
+@@ -2569,9 +2611,9 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
+ 
+ [[package]]
+ name = "bytemuck"
+-version = "1.24.0"
++version = "1.25.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1fbdf580320f38b612e485521afda1ee26d10cc9884efaaa750d383e13e3c5f4"
++checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+ dependencies = [
+  "bytemuck_derive",
+ ]
+@@ -3408,6 +3450,15 @@ dependencies = [
+  "rustc-hash 2.1.3",
+ ]
+ 
++[[package]]
++name = "color"
++version = "0.3.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
++dependencies = [
++ "bytemuck",
++]
++
+ [[package]]
+ name = "color_quant"
+ version = "1.1.0"
+@@ -4402,7 +4453,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
+ dependencies = [
+  "quote",
+- "syn 3.0.3",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -4469,7 +4520,7 @@ dependencies = [
+  "proc-macro2",
+  "quote",
+  "scratch",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -4483,7 +4534,7 @@ dependencies = [
+  "indexmap 2.14.2",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -4501,7 +4552,7 @@ dependencies = [
+  "indexmap 2.14.2",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -6286,6 +6337,23 @@ version = "0.4.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
+ 
++[[package]]
++name = "fearless_simd"
++version = "1.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
++
++[[package]]
++name = "fearless_simd_macros"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
+ [[package]]
+ name = "feature_flags"
+ version = "0.1.0"
+@@ -6430,7 +6498,7 @@ checksum = "b375d6465b98090a5f25b1c7703f3859783755aa9a80433b36e0379a3ec2f369"
+ dependencies = [
+  "crc32fast",
+  "miniz_oxide",
+- "zlib-rs",
++ "zlib-rs 0.5.5",
+ ]
+ 
+ [[package]]
+@@ -6825,7 +6893,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -7301,6 +7369,23 @@ dependencies = [
+  "system-deps",
+ ]
+ 
++[[package]]
++name = "glifo"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa"
++dependencies = [
++ "bytemuck",
++ "foldhash 0.2.0",
++ "hashbrown 0.17.1",
++ "log",
++ "peniko",
++ "png",
++ "skrifa 0.49.0",
++ "smallvec",
++ "vello_common",
++]
++
+ [[package]]
+ name = "glob"
+ version = "0.3.3"
+@@ -7850,6 +7935,15 @@ dependencies = [
+  "subtle",
+ ]
+ 
++[[package]]
++name = "guillotiere"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
++dependencies = [
++ "euclid",
++]
++
+ [[package]]
+ name = "guppy"
+ version = "0.18.0"
+@@ -8076,6 +8170,114 @@ dependencies = [
+  "hashbrown 0.15.5",
+ ]
+ 
++[[package]]
++name = "hayro"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6bedb47ffdb2c83fcd15defb207cec51560fdc3bb00a69b971d367bb0756a4c5"
++dependencies = [
++ "ab_glyph_rasterizer",
++ "bytemuck",
++ "fearless_simd 1.4.0",
++ "hayro-interpret",
++ "kurbo",
++ "pic-scale",
++ "rustc-hash 2.1.3",
++ "vello_cpu",
++]
++
++[[package]]
++name = "hayro-ccitt"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
++
++[[package]]
++name = "hayro-cmap"
++version = "0.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
++dependencies = [
++ "brotli",
++ "hayro-postscript",
++]
++
++[[package]]
++name = "hayro-font"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
++dependencies = [
++ "bitflags 2.13.2",
++ "hayro-cmap",
++ "hayro-syntax",
++ "kurbo",
++ "phf 0.13.1",
++ "rustc-hash 2.1.3",
++ "siphasher 1.0.1",
++ "skrifa 0.50.0",
++]
++
++[[package]]
++name = "hayro-interpret"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
++dependencies = [
++ "bitflags 2.13.2",
++ "hayro-cmap",
++ "hayro-font",
++ "hayro-postscript",
++ "hayro-syntax",
++ "kurbo",
++ "moxcms",
++ "rustc-hash 2.1.3",
++ "siphasher 1.0.1",
++ "smallvec",
++]
++
++[[package]]
++name = "hayro-jbig2"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
++dependencies = [
++ "fearless_simd 1.4.0",
++ "hayro-ccitt",
++]
++
++[[package]]
++name = "hayro-jpeg2000"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
++dependencies = [
++ "fearless_simd 1.4.0",
++]
++
++[[package]]
++name = "hayro-postscript"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
++
++[[package]]
++name = "hayro-syntax"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
++dependencies = [
++ "hayro-ccitt",
++ "hayro-jbig2",
++ "hayro-jpeg2000",
++ "memchr",
++ "miniz_oxide",
++ "rustc-hash 2.1.3",
++ "smallvec",
++ "zlib-rs 0.6.10",
++ "zune-jpeg",
++]
++
+ [[package]]
+ name = "hdrhistogram"
+ version = "7.5.4"
+@@ -11549,7 +11751,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
+ dependencies = [
+  "num-traits",
+- "pxfm",
++ "pxfm 0.1.25",
+ ]
+ 
+ [[package]]
+@@ -13204,6 +13406,19 @@ dependencies = [
+  "base64ct",
+ ]
+ 
++[[package]]
++name = "peniko"
++version = "0.6.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "839c8299360d2e998bdb106dc0a6cd71dcc5f4df51df1b620361bf50e283cca6"
++dependencies = [
++ "bytemuck",
++ "color",
++ "kurbo",
++ "linebender_resource_handle",
++ "smallvec",
++]
++
+ [[package]]
+ name = "percent-encoding"
+ version = "2.3.2"
+@@ -13892,6 +14107,16 @@ dependencies = [
+  "siphasher 1.0.1",
+ ]
+ 
++[[package]]
++name = "pic-scale"
++version = "0.7.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "08309d4344bcf569476558c93dd1f8dce76f40e597f0d0e38b436f5c698b7d70"
++dependencies = [
++ "num-traits",
++ "pxfm 0.2.4",
++]
++
+ [[package]]
+ name = "picker"
+ version = "0.1.0"
+@@ -14096,9 +14321,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "png"
+-version = "0.18.0"
++version = "0.18.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "97baced388464909d42d89643fe4361939af9b7ce7a31ee32a168f832a70f2a0"
++checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+ dependencies = [
+  "bitflags 2.13.2",
+  "crc32fast",
+@@ -14351,7 +14576,7 @@ dependencies = [
+  "proc-macro-error-attr3",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -14713,7 +14938,7 @@ dependencies = [
+  "convert_case 0.11.0",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -14933,6 +15158,12 @@ dependencies = [
+  "num-traits",
+ ]
+ 
++[[package]]
++name = "pxfm"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
++
+ [[package]]
+ name = "qoi"
+ version = "0.4.1"
+@@ -15361,6 +15592,34 @@ dependencies = [
+  "once_cell",
+ ]
+ 
++[[package]]
++name = "read-fonts"
++version = "0.46.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
++dependencies = [
++ "bytemuck",
++ "foldhash 0.2.0",
++ "font-types 0.12.7",
++ "once_cell",
++ "smallvec",
++ "yoke",
++]
++
++[[package]]
++name = "read-fonts"
++version = "0.47.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
++dependencies = [
++ "bytemuck",
++ "foldhash 0.2.0",
++ "font-types 0.12.7",
++ "once_cell",
++ "smallvec",
++ "yoke",
++]
++
+ [[package]]
+ name = "recent_projects"
+ version = "0.1.0"
+@@ -16715,7 +16974,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -17358,6 +17617,32 @@ dependencies = [
+  "read-fonts 0.41.0",
+ ]
+ 
++[[package]]
++name = "skrifa"
++version = "0.49.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
++dependencies = [
++ "bytemuck",
++ "once_cell",
++ "read-fonts 0.46.0",
++ "smallvec",
++ "yoke",
++]
++
++[[package]]
++name = "skrifa"
++version = "0.50.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
++dependencies = [
++ "bytemuck",
++ "once_cell",
++ "read-fonts 0.47.0",
++ "smallvec",
++ "yoke",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.11"
+@@ -17839,7 +18124,7 @@ checksum = "6feeae42a2d6b0dcb8aeb2f08d9e48cdac600239cf8a20fc59f9e252e86bdfe1"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -18197,9 +18482,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "syn"
+-version = "3.0.3"
++version = "3.0.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "53e9bae58849f64dfa4f5d5ae372c8341f7305f82a3868709269343628b659a3"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -18787,7 +19072,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -19842,6 +20127,46 @@ version = "0.1.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+ 
++[[package]]
++name = "underleaf"
++version = "0.1.0"
++dependencies = [
++ "flate2",
++ "hayro",
++ "libc",
++ "serde",
++ "serde_json",
++ "unicode-normalization",
++]
++
++[[package]]
++name = "underleaf_pane"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "assets",
++ "db",
++ "editor",
++ "futures 0.3.34",
++ "gpui",
++ "gpui_platform",
++ "image",
++ "language",
++ "log",
++ "lsp",
++ "project",
++ "serde",
++ "serde_json",
++ "settings",
++ "smallvec",
++ "theme",
++ "ui",
++ "underleaf",
++ "util",
++ "workspace",
++ "worktree",
++]
++
+ [[package]]
+ name = "unicase"
+ version = "2.8.1"
+@@ -20157,6 +20482,38 @@ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
++[[package]]
++name = "vello_common"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166"
++dependencies = [
++ "bytemuck",
++ "fearless_simd 1.4.0",
++ "fearless_simd_macros",
++ "guillotiere",
++ "log",
++ "peniko",
++ "png",
++ "smallvec",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "vello_cpu"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
++dependencies = [
++ "bytemuck",
++ "fearless_simd 1.4.0",
++ "fearless_simd_macros",
++ "glifo",
++ "hashbrown 0.17.1",
++ "png",
++ "vello_common",
++]
++
+ [[package]]
+ name = "version-compare"
+ version = "0.2.0"
+@@ -20387,7 +20744,7 @@ dependencies = [
+  "bumpalo",
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+  "wasm-bindgen-shared",
+ ]
+ 
+@@ -23022,7 +23379,7 @@ checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+  "zbus_utils",
+ ]
+ 
+@@ -23046,7 +23403,7 @@ dependencies = [
+  "proc-macro2",
+  "quote",
+  "serde",
+- "syn 3.0.3",
++ "syn 3.0.10",
+  "winnow 1.0.2",
+ ]
+ 
+@@ -23229,6 +23586,7 @@ dependencies = [
+  "tracing",
+  "ui",
+  "ui_prompt",
++ "underleaf_pane",
+  "url",
+  "urlencoding",
+  "util",
+@@ -23564,7 +23922,7 @@ checksum = "9f212a141d820099d57ffafb9569be9617a6f27d3dc881fbee8fb56642f917a9"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -23601,7 +23959,7 @@ checksum = "bd6ca94bb7097734710aa30f08cc9979045b220e743ca3a5d6cda1bed58396e9"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+  "zbus_utils",
+ ]
+ 
+@@ -23627,6 +23985,12 @@ version = "0.5.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "40990edd51aae2c2b6907af74ffb635029d5788228222c4bb811e9351c0caad3"
+ 
++[[package]]
++name = "zlib-rs"
++version = "0.6.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
++
+ [[package]]
+ name = "zlog"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 93ac320..626b9a3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -216,6 +216,7 @@ members = [
+     "crates/ui_input",
+     "crates/ui_macros",
+     "crates/ui_prompt",
++    "../../crates/underleaf_pane",
+     "crates/util",
+     "crates/util_macros",
+     "crates/vim",
+@@ -484,6 +485,7 @@ ui = { path = "crates/ui" }
+ ui_input = { path = "crates/ui_input" }
+ ui_macros = { path = "crates/ui_macros" }
+ ui_prompt = { path = "crates/ui_prompt" }
++underleaf_pane = { path = "../../crates/underleaf_pane" }
+ util = { path = "crates/util" }
+ util_macros = { path = "crates/util_macros" }
+ vim = { path = "crates/vim" }
+@@ -933,6 +935,18 @@ quote = { opt-level = 3 }
+ syn = { opt-level = 3 }
+ proc-macro2 = { opt-level = 3 }
+ # proc-macros end
++glifo = { opt-level = 3 }
++hayro = { opt-level = 3 }
++hayro-ccitt = { opt-level = 3 }
++hayro-font = { opt-level = 3 }
++hayro-interpret = { opt-level = 3 }
++hayro-jbig2 = { opt-level = 3 }
++hayro-jpeg2000 = { opt-level = 3 }
++hayro-syntax = { opt-level = 3 }
++pic-scale = { opt-level = 3 }
++skrifa = { opt-level = 3 }
++vello_common = { opt-level = 3 }
++vello_cpu = { opt-level = 3 }
+ 
+ tree-sitter = { opt-level = 3 }
+ taffy = { opt-level = 3 }
+diff --git a/crates/editor/src/selections_collection.rs b/crates/editor/src/selections_collection.rs
+index 2c1b0ad..baee642 100644
+--- a/crates/editor/src/selections_collection.rs
++++ b/crates/editor/src/selections_collection.rs
+@@ -124,7 +124,7 @@ impl SelectionsCollection {
+         self.all_iter(snapshot, false).collect()
+     }
+ 
+-    pub(crate) fn pending_mode(&self) -> Option<SelectMode> {
++    pub fn pending_mode(&self) -> Option<SelectMode> {
+         self.pending.as_ref().map(|pending| pending.mode.clone())
+     }
+ 
+diff --git a/crates/zed/Cargo.toml b/crates/zed/Cargo.toml
+index ba87694..0da1043 100644
+--- a/crates/zed/Cargo.toml
++++ b/crates/zed/Cargo.toml
+@@ -217,6 +217,7 @@ toolchain_selector.workspace = true
+ tracing.workspace = true
+ ui.workspace = true
+ ui_prompt.workspace = true
++underleaf_pane.workspace = true
+ url.workspace = true
+ urlencoding.workspace = true
+ util.workspace = true
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index e9ae583..92a5ad4 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -769,6 +769,7 @@ fn main() {
+         markdown_preview::init(cx);
+         tabular_data_preview::init(cx);
+         svg_preview::init(cx);
++        underleaf_pane::init(cx);
+         onboarding::init(cx);
+         settings_ui::init(cx);
+         keymap_editor::init(cx);
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index 944a11c..805eea9 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -2404,6 +2404,7 @@ pub fn load_default_keymap(cx: &mut App) {
+         )
+         .unwrap(),
+     );
++    underleaf_pane::bind_default_keys(cx);
+ }
+ 
+ /// Namespaces of actions that are part of an AI feature. When the user opts out
+@@ -6404,6 +6405,7 @@ mod tests {
+                 "theme_selector",
+                 "toast",
+                 "toolchain",
++                "underleaf",
+                 "variable_list",
+                 "vim",
+                 "which_key",

@@ -1,0 +1,404 @@
+mod diagnostics;
+mod paper;
+mod pdf_view;
+mod persistence;
+#[cfg(test)]
+mod tests;
+mod text;
+mod viewport;
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result};
+use editor::{Editor, EditorEvent, MultiBufferOffsetUtf16, SelectMode, ToPoint as _};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, KeyBinding, Task, TaskExt as _,
+    Window, actions,
+};
+use language::{Bias, OffsetUtf16, Point};
+use underleaf::{
+    build,
+    synctex::{Origin, Position},
+};
+use util::ResultExt as _;
+use workspace::{Pane, SaveIntent, SplitDirection, Workspace, register_serializable_item};
+
+use crate::{paper::Paper, pdf_view::PdfView};
+
+actions!(underleaf, [OpenPdf, Jump, Recompile, FitText, FitPage]);
+
+const SETTLE: Duration = Duration::from_millis(100);
+const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
+const PAPERS: &str = "git/overleaf";
+const TEX: &str = "Editor && extension == tex";
+const PDF: &str = "UnderleafPdf";
+
+pub fn init(cx: &mut App) {
+    register_serializable_item::<PdfView>(cx);
+    cx.observe_new(watch_workspace).detach();
+    cx.observe_new(watch_double_clicks).detach();
+}
+
+pub fn bind_default_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", Jump, Some(SOURCE)),
+        KeyBinding::new("enter", Jump, Some(PDF)),
+        KeyBinding::new("cmd-r", Recompile, Some(TEX)),
+        KeyBinding::new("cmd-r", Recompile, Some(PDF)),
+    ]);
+}
+
+fn watch_workspace(
+    workspace: &mut Workspace,
+    window: Option<&mut Window>,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(window) = window else {
+        return;
+    };
+    workspace.register_action(open_pdf);
+    workspace.register_action(jump);
+    workspace.register_action(recompile);
+    let project = workspace.project().clone();
+    cx.subscribe_in(&project, window, |_, _, event, window, cx| {
+        if let project::Event::WorktreeAdded(_) = event {
+            open_paper_folder(window, cx);
+        }
+    })
+    .detach();
+    cx.subscribe_in(&cx.entity(), window, |workspace, _, event, window, cx| {
+        if let workspace::Event::ActiveItemChanged = event {
+            follow_active_paper(workspace, window, cx);
+        }
+    })
+    .detach();
+    open_paper_folder(window, cx);
+}
+
+fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Editor>) {
+    let Some(window) = window else {
+        return;
+    };
+    let mut reported = None;
+    cx.subscribe_in(
+        &cx.entity(),
+        window,
+        move |editor, this, event: &EditorEvent, window, cx| {
+            if !matches!(event, EditorEvent::SelectionsChanged { local: true }) {
+                return;
+            }
+            let word = match editor.selections.pending_mode() {
+                Some(SelectMode::Word(word)) => Some(word),
+                _ => None,
+            };
+            if word == reported {
+                return;
+            }
+            reported = word.clone();
+            let Some(word) = word else {
+                return;
+            };
+            if tex_path(editor, cx).is_none() {
+                return;
+            }
+            let Some(workspace) = editor.workspace() else {
+                return;
+            };
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let point = editor
+                .character_index_for_point(window.mouse_position(), window, cx)
+                .map(|offset| {
+                    let offset = snapshot
+                        .offset_utf16_to_offset(MultiBufferOffsetUtf16(OffsetUtf16(offset)));
+                    snapshot.offset_to_point(offset)
+                })
+                .unwrap_or_else(|| word.start.to_point(&snapshot));
+            let editor = this.clone();
+            window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    jump_to_pdf(workspace, editor, point, window, cx)
+                });
+            });
+        },
+    )
+    .detach();
+}
+
+fn tex_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
+    let buffer = editor.buffer().read(cx).as_singleton()?;
+    let path = buffer.read(cx).file()?.as_local()?.abs_path(cx);
+    (path.extension()? == "tex").then_some(path)
+}
+
+fn active_tex(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    tex_path(workspace.active_item_as::<Editor>(cx)?.read(cx), cx)
+}
+
+fn find_root(workspace: &Workspace, path: PathBuf, cx: &App) -> Task<Option<PathBuf>> {
+    let shown = workspace
+        .item_of_type::<PdfView>(cx)
+        .map(|view| view.read(cx).paper().read(cx).root().to_path_buf());
+    cx.background_spawn(async move { build::find_root(&path, shown.as_deref()) })
+}
+
+fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(window, async move |workspace, cx| {
+        loop {
+            cx.background_executor().timer(SETTLE).await;
+            if !workspace.read_with(cx, |workspace, _| workspace.is_restoring())? {
+                break;
+            }
+        }
+        let (folders, source) = workspace.read_with(cx, |workspace, cx| {
+            let folders: Vec<PathBuf> = workspace
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .collect();
+            let source = workspace
+                .items_of_type::<Editor>(cx)
+                .find_map(|editor| tex_path(editor.read(cx), cx));
+            (folders, source)
+        })?;
+        let home = util::paths::home_dir().join(PAPERS);
+        let opened = source.clone();
+        let root = cx
+            .background_spawn(async move {
+                let home = home.canonicalize().ok()?;
+                let folder = folders.into_iter().find(|folder| {
+                    folder
+                        .canonicalize()
+                        .is_ok_and(|folder| folder != home && folder.starts_with(&home))
+                })?;
+                build::find_root(&opened.unwrap_or(folder), None)
+            })
+            .await;
+        let Some(root) = root else {
+            return Ok(());
+        };
+        if source.is_none() {
+            let open = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(root.clone(), Default::default(), window, cx)
+            })?;
+            open.await?;
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            if workspace.item_of_type::<PdfView>(cx).is_none() {
+                show_paper(workspace, root, window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn follow_active_paper(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(path) = active_tex(workspace, cx) else {
+        return;
+    };
+    if workspace.item_of_type::<PdfView>(cx).is_none() {
+        return;
+    }
+    let root = find_root(workspace, path, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let Some(root) = root.await else {
+            return Ok(());
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            if workspace.item_of_type::<PdfView>(cx).is_some() {
+                show_paper(workspace, root, window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn show_paper(
+    workspace: &mut Workspace,
+    root: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<PdfView> {
+    let views: Vec<_> = workspace.items_of_type::<PdfView>(cx).collect();
+    let same = views
+        .iter()
+        .find(|view| view.read(cx).paper().read(cx).root() == root);
+    if let Some(view) = same {
+        return view.clone();
+    }
+    let paper = Paper::open(root, workspace.project(), cx);
+    if let Some(view) = views.first() {
+        view.update(cx, |view, cx| view.set_paper(paper, window, cx));
+        return view.clone();
+    }
+    let source = workspace
+        .items_of_type::<Editor>(cx)
+        .filter(|editor| tex_path(editor.read(cx), cx).is_some())
+        .find_map(|editor| workspace.pane_for(&editor))
+        .filter(|_| active_tex(workspace, cx).is_none())
+        .unwrap_or_else(|| workspace.active_pane().clone());
+    let pane = workspace.adjacent_pane_of(&source, window, cx);
+    let weak = cx.weak_entity();
+    let view = cx.new(|cx| PdfView::new(paper, None, weak, window, cx));
+    workspace.add_item(pane, Box::new(view.clone()), None, false, false, window, cx);
+    view
+}
+
+fn open_pdf(
+    workspace: &mut Workspace,
+    _: &OpenPdf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some(view) = workspace.item_of_type::<PdfView>(cx) {
+        workspace.activate_item(&view, true, true, window, cx);
+        return;
+    }
+    let path = active_tex(workspace, cx).or_else(|| {
+        let worktree = workspace.visible_worktrees(cx).next()?;
+        Some(worktree.read(cx).abs_path().to_path_buf())
+    });
+    let Some(path) = path else {
+        return;
+    };
+    let root = find_root(workspace, path, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let Some(root) = root.await else {
+            return Ok(());
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            let view = show_paper(workspace, root, window, cx);
+            workspace.activate_item(&view, true, true, window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn recompile(
+    workspace: &mut Workspace,
+    _: &Recompile,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
+        open_pdf(workspace, &OpenPdf, window, cx);
+        return;
+    };
+    let save = workspace.save_active_item(SaveIntent::Save, window, cx);
+    cx.spawn(async move |_, cx| {
+        save.await.log_err();
+        let paper = view.read_with(cx, |view, _| view.paper().clone());
+        paper.update(cx, |paper, cx| paper.build(cx));
+    })
+    .detach();
+}
+
+fn jump(workspace: &mut Workspace, _: &Jump, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+        return;
+    };
+    let cursor = editor.update(cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        editor.selections.newest::<Point>(&snapshot).head()
+    });
+    jump_to_pdf(workspace, editor, cursor, window, cx);
+}
+
+fn jump_to_pdf(
+    workspace: &mut Workspace,
+    editor: Entity<Editor>,
+    point: Point,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(path) = tex_path(editor.read(cx), cx) else {
+        return;
+    };
+    let text = editor.read(cx).text(cx);
+    let opened = workspace.item_of_type::<PdfView>(cx).is_some();
+    let position = Position {
+        line: point.row,
+        column: point.column,
+    };
+    let root = find_root(workspace, path.clone(), cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let Some(root) = root.await else {
+            return Ok(());
+        };
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            show_paper(workspace, root, window, cx)
+        })?;
+        let paper = view.read_with(cx, |view, _| view.paper().clone());
+        if !opened {
+            paper.update(cx, |paper, _| paper.loaded()).await.ok();
+        }
+        let spot = view
+            .read_with(cx, |view, cx| {
+                let page = view.current_page();
+                paper.read(cx).forward(path, position, Some(text), page, cx)
+            })
+            .await;
+        let Some(spot) = spot else {
+            return Ok(());
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            view.update(cx, |view, cx| view.show(spot, cx));
+            workspace.activate_item(&view, true, true, window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_origin(
+    workspace: &mut Workspace,
+    view: &Entity<PdfView>,
+    origin: Origin,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Result<()>> {
+    let paper = view.read(cx).paper().clone();
+    let pane = pane_with(workspace, &origin.path, cx)
+        .or_else(|| workspace.find_pane_in_direction(SplitDirection::Left, cx))
+        .or_else(|| {
+            let own = workspace.pane_for(view)?;
+            Some(workspace.split_pane(own, SplitDirection::Left, window, cx))
+        });
+    let project_path =
+        Workspace::project_path_for_path(workspace.project().clone(), &origin.path, false, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let (_, project_path) = project_path.await?;
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let pane = pane.map(|pane| pane.downgrade());
+                workspace.open_path(project_path, pane, true, window, cx)
+            })?
+            .await?;
+        let editor = item
+            .downcast::<Editor>()
+            .context("the source is not open in an editor")?;
+        let text = editor.read_with(cx, |editor, cx| editor.text(cx));
+        let position = paper
+            .read_with(cx, |paper, cx| paper.track(origin, text, cx))
+            .await;
+        editor.update_in(cx, |editor, window, cx| {
+            let point = editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .clip_point(Point::new(position.line, position.column), Bias::Left);
+            editor.go_to_singleton_buffer_point(point, window, cx);
+        })
+    })
+}
+
+fn pane_with(workspace: &Workspace, path: &Path, cx: &App) -> Option<Entity<Pane>> {
+    workspace
+        .items_of_type::<Editor>(cx)
+        .filter(|editor| tex_path(editor.read(cx), cx).as_deref() == Some(path))
+        .find_map(|editor| workspace.pane_for(&editor))
+}

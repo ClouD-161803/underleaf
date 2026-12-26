@@ -1,0 +1,749 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use gpui::{
+    App, Bounds, ContentMask, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    MouseButton, MouseDownEvent, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas, fill,
+    point, px, size,
+};
+use image::{Frame, RgbaImage};
+use ui::{ButtonLike, ButtonStyle, CommonAnimationExt as _, TintColor, Tooltip, prelude::*};
+use underleaf::{
+    page::{PageText, Rect},
+    pdf::{Bitmap, RenderRequest},
+    synctex::{At, Spot},
+};
+use util::ResultExt as _;
+use workspace::{
+    Workspace,
+    item::{Item, ItemEvent},
+};
+
+use crate::{
+    FitPage, FitText, Jump, Recompile, open_origin,
+    paper::{BuildState, Paper, PaperEvent},
+    text,
+    viewport::{Mode, Place, Viewport},
+};
+
+const SETTLE: Duration = Duration::from_millis(150);
+const SAVE_PLACE: Duration = Duration::from_millis(500);
+const LINE: Pixels = px(20.0);
+const MAX_SIDE: f32 = 3600.0;
+const WHEEL_ZOOM: f32 = 0.004;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Want {
+    revision: usize,
+    scale: f32,
+    clip: Option<Rect>,
+}
+
+struct Shown {
+    image: Arc<RenderImage>,
+    rect: Rect,
+    want: Want,
+}
+
+struct Rendering {
+    want: Want,
+    _task: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Slot {
+    page: usize,
+    detail: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Gesture {
+    Scroll,
+    Zoom,
+}
+
+struct Mark {
+    page: usize,
+    rect: Rect,
+    glyph: Option<usize>,
+}
+
+struct Frames {
+    pages: Vec<Bounds<Pixels>>,
+    images: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
+    marks: Vec<(Bounds<Pixels>, Hsla)>,
+}
+
+pub enum PdfViewEvent {
+    TitleChanged,
+    PlaceChanged,
+}
+
+pub struct PdfView {
+    paper: Entity<Paper>,
+    workspace: WeakEntity<Workspace>,
+    focus_handle: FocusHandle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    shown: HashMap<Slot, Shown>,
+    rendering: HashMap<Slot, Rendering>,
+    texts: HashMap<usize, Arc<PageText>>,
+    text_tasks: HashMap<usize, Task<()>>,
+    caret: Option<Mark>,
+    gesture: Option<Gesture>,
+    settle: Option<Task<()>>,
+    save_place: Option<Task<()>>,
+    _paper: Subscription,
+}
+
+impl PdfView {
+    pub fn new(
+        paper: Entity<Paper>,
+        place: Option<Place>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.subscribe_in(&paper, window, Self::paper_changed);
+        let mut this = Self {
+            paper,
+            workspace,
+            focus_handle: cx.focus_handle(),
+            viewport: Viewport::new(),
+            bounds: Bounds::default(),
+            shown: HashMap::new(),
+            rendering: HashMap::new(),
+            texts: HashMap::new(),
+            text_tasks: HashMap::new(),
+            caret: None,
+            gesture: None,
+            settle: None,
+            save_place: None,
+            _paper: subscription,
+        };
+        this.load(cx);
+        if let Some(place) = place {
+            this.viewport.restore(place);
+        }
+        this
+    }
+
+    pub fn paper(&self) -> &Entity<Paper> {
+        &self.paper
+    }
+
+    pub fn place(&self) -> Place {
+        self.viewport.place()
+    }
+
+    pub fn set_paper(&mut self, paper: Entity<Paper>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paper == paper {
+            return;
+        }
+        self._paper = cx.subscribe_in(&paper, window, Self::paper_changed);
+        self.paper = paper;
+        self.viewport = Viewport::new();
+        self.caret = None;
+        self.rendering.clear();
+        for (_, shown) in self.shown.drain() {
+            window.drop_image(shown.image).log_err();
+        }
+        self.load(cx);
+        cx.emit(PdfViewEvent::TitleChanged);
+        cx.notify();
+    }
+
+    pub fn show(&mut self, spot: Spot, cx: &mut Context<Self>) {
+        self.viewport.reveal(spot.page, spot.rect);
+        self.caret = Some(Mark {
+            page: spot.page,
+            rect: spot.rect,
+            glyph: spot.glyph,
+        });
+        self.place_changed(cx);
+        cx.notify();
+    }
+
+    pub fn current_page(&self) -> Option<usize> {
+        let (_, height) = self.viewport.window();
+        self.viewport.hit(0.0, height / 2.0).map(|hit| hit.0)
+    }
+
+    fn paper_changed(
+        &mut self,
+        _: &Entity<Paper>,
+        event: &PaperEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let PaperEvent::Loaded = event {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        self.texts.clear();
+        self.text_tasks.clear();
+        let Some(pdf) = self.paper.read(cx).pdf() else {
+            return;
+        };
+        self.viewport.set_text_box(pdf.text_box);
+        self.viewport.set_pages(
+            (0..pdf.document.page_count())
+                .map(|page| pdf.document.page_size(page))
+                .map(|size| (size.width, size.height))
+                .collect(),
+        );
+        if let Some(caret) = &mut self.caret {
+            caret.glyph = None;
+        }
+    }
+
+    fn want(
+        &self,
+        page: usize,
+        visible: bool,
+        scale_factor: f32,
+        revision: usize,
+    ) -> (Want, Option<Want>) {
+        let window = self.viewport.window();
+        let rect = self.viewport.page_rect(page);
+        let scale = self.viewport.scale();
+        let full = scale * scale_factor;
+        let side = (rect.x1 - rect.x0).max(rect.y1 - rect.y0) / scale;
+        let most = MAX_SIDE / side;
+        let base = Want {
+            revision,
+            scale: full.min(most),
+            clip: None,
+        };
+        if full <= most || !visible {
+            return (base, None);
+        }
+        let clip = Rect {
+            x0: ((-rect.x0).max(0.0)) / scale,
+            y0: ((-rect.y0).max(0.0)) / scale,
+            x1: (rect.x1.min(window.0) - rect.x0) / scale,
+            y1: (rect.y1.min(window.1) - rect.y0) / scale,
+        };
+        let detail = Want {
+            revision,
+            scale: full,
+            clip: Some(clip),
+        };
+        (base, Some(detail))
+    }
+
+    fn layout(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Frames {
+        self.bounds = bounds;
+        self.viewport
+            .set_window(bounds.size.width.into(), bounds.size.height.into());
+        let scale_factor = window.scale_factor();
+        let visible = self.viewport.visible();
+        let mut frames = Frames {
+            pages: Vec::new(),
+            images: Vec::new(),
+            marks: Vec::new(),
+        };
+        let Some(revision) = self.paper.read(cx).pdf().map(|pdf| pdf.revision) else {
+            return frames;
+        };
+        let last = self.viewport.page_count();
+        let mut pages: Vec<(usize, bool)> = visible.iter().map(|(page, _)| (*page, true)).collect();
+        if let Some((first, _)) = visible.first() {
+            pages.extend(first.checked_sub(1).map(|page| (page, false)));
+        }
+        if let Some((end, _)) = visible.last() {
+            pages.extend((end + 1 < last).then_some((end + 1, false)));
+        }
+        let mut wanted = HashSet::new();
+        for (page, visible) in pages {
+            let (base, detail) = self.want(page, visible, scale_factor, revision);
+            wanted.insert(Slot {
+                page,
+                detail: false,
+            });
+            self.request(
+                Slot {
+                    page,
+                    detail: false,
+                },
+                base,
+                cx,
+            );
+            if let Some(detail) = detail {
+                wanted.insert(Slot { page, detail: true });
+                self.request(Slot { page, detail: true }, detail, cx);
+            }
+            if visible {
+                self.request_text(page, cx);
+            }
+        }
+        self.rendering.retain(|slot, _| wanted.contains(slot));
+        let stale: Vec<Slot> = self
+            .shown
+            .keys()
+            .filter(|slot| !wanted.contains(slot))
+            .copied()
+            .collect();
+        for slot in stale {
+            if let Some(shown) = self.shown.remove(&slot) {
+                window.drop_image(shown.image).log_err();
+            }
+        }
+
+        let snap = |value: f32| px((value * scale_factor).round() / scale_factor);
+        let scale = self.viewport.scale();
+        let place = |origin: (f32, f32), rect: Rect| {
+            let start = point(
+                snap(f32::from(bounds.origin.x) + origin.0) + px(rect.x0 * scale),
+                snap(f32::from(bounds.origin.y) + origin.1) + px(rect.y0 * scale),
+            );
+            Bounds::new(
+                start,
+                size(
+                    px((rect.x1 - rect.x0) * scale),
+                    px((rect.y1 - rect.y0) * scale),
+                ),
+            )
+        };
+        for (page, rect) in &visible {
+            let origin = (rect.x0, rect.y0);
+            let whole = Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: (rect.x1 - rect.x0) / scale,
+                y1: (rect.y1 - rect.y0) / scale,
+            };
+            frames.pages.push(place(origin, whole));
+            for detail in [false, true] {
+                if let Some(shown) = self.shown.get(&Slot {
+                    page: *page,
+                    detail,
+                }) {
+                    frames
+                        .images
+                        .push((shown.image.clone(), place(origin, shown.rect)));
+                }
+            }
+            if let Some(caret) = self.caret.as_ref().filter(|caret| caret.page == *page) {
+                let color = cx.theme().players().local().cursor;
+                frames
+                    .marks
+                    .push((place(origin, caret.rect), color.opacity(0.45)));
+            }
+        }
+        frames
+    }
+
+    fn request(&mut self, slot: Slot, want: Want, cx: &mut Context<Self>) {
+        let satisfied = |have: &Want| {
+            have.revision == want.revision
+                && have.scale == want.scale
+                && match (have.clip, want.clip) {
+                    (Some(have), Some(want)) => contains(have, want),
+                    (have, want) => have.is_none() && want.is_none(),
+                }
+        };
+        if self
+            .shown
+            .get(&slot)
+            .is_some_and(|shown| satisfied(&shown.want))
+            || self
+                .rendering
+                .get(&slot)
+                .is_some_and(|rendering| satisfied(&rendering.want))
+        {
+            return;
+        }
+        if self.settle.is_some()
+            && (self.shown.contains_key(&slot) || self.rendering.contains_key(&slot) || slot.detail)
+        {
+            return;
+        }
+        let Some(document) = self.paper.read(cx).pdf().map(|pdf| pdf.document.clone()) else {
+            return;
+        };
+        let want = Want {
+            clip: want.clip.map(|clip| {
+                let size = document.page_size(slot.page);
+                let (x, y) = ((clip.x1 - clip.x0) / 4.0, (clip.y1 - clip.y0) / 4.0);
+                Rect {
+                    x0: (clip.x0 - x).max(0.0),
+                    y0: (clip.y0 - y).max(0.0),
+                    x1: (clip.x1 + x).min(size.width),
+                    y1: (clip.y1 + y).min(size.height),
+                }
+            }),
+            ..want
+        };
+        let pending = document.render(RenderRequest {
+            page: slot.page,
+            scale: want.scale,
+            clip: want.clip,
+            ..Default::default()
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let bitmap = pending.await;
+            this.update(cx, |this, cx| {
+                if this
+                    .rendering
+                    .get(&slot)
+                    .is_some_and(|rendering| rendering.want == want)
+                {
+                    this.rendering.remove(&slot);
+                }
+                if let Some(bitmap) = bitmap.log_err()
+                    && let Some((image, rect)) = to_image(bitmap)
+                {
+                    let old = this.shown.insert(slot, Shown { image, rect, want });
+                    if let Some(old) = old {
+                        cx.defer(move |cx| cx.drop_image(old.image, None));
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.rendering.insert(slot, Rendering { want, _task: task });
+    }
+
+    fn request_text(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.texts.contains_key(&page) || self.text_tasks.contains_key(&page) {
+            return;
+        }
+        let Some(document) = self.paper.read(cx).pdf().map(|pdf| pdf.document.clone()) else {
+            return;
+        };
+        let pending = document.text(page);
+        let task = cx.spawn(async move |this, cx| {
+            let text = pending.await.log_err();
+            this.update(cx, |this, cx| {
+                if let Some(text) = text {
+                    this.texts.insert(page, text);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.text_tasks.insert(page, task);
+    }
+
+    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+        let local = position - self.bounds.origin;
+        (local.x.into(), local.y.into())
+    }
+
+    fn zoom(&mut self, factor: f32, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (x, y) = self.local(position);
+        self.viewport.zoom_at(factor, x, y);
+        self.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                this.settle = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        self.place_changed(cx);
+        cx.notify();
+    }
+
+    fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom(1.0 + event.delta, event.position, cx);
+        cx.stop_propagation();
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let precise = matches!(event.delta, ScrollDelta::Pixels(_));
+        let wanted = if event.modifiers.platform {
+            Gesture::Zoom
+        } else {
+            Gesture::Scroll
+        };
+        let gesture = match self.gesture {
+            Some(gesture) if precise && event.touch_phase != TouchPhase::Started => gesture,
+            _ => wanted,
+        };
+        self.gesture = Some(gesture);
+        let delta = event.delta.pixel_delta(LINE);
+        match gesture {
+            Gesture::Zoom => {
+                let factor = (f32::from(delta.y) * WHEEL_ZOOM).exp();
+                self.zoom(factor, event.position, cx);
+            }
+            Gesture::Scroll => {
+                let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                let sideways = self.viewport.mode() == Mode::Free && x.abs() > y.abs() * 0.5;
+                self.viewport.scroll_by(if sideways { -x } else { 0.0 }, -y);
+                self.place_changed(cx);
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let (x, y) = self.local(event.position);
+        let Some((page, x, y)) = self.viewport.hit(x, y) else {
+            return;
+        };
+        if let Some((glyph, rect)) = self.texts.get(&page).and_then(|text| nearest(text, x, y)) {
+            self.caret = Some(Mark {
+                page,
+                rect,
+                glyph: Some(glyph),
+            });
+        }
+        if event.click_count == 2 {
+            self.jump_from(page, At::Point { x, y }, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn jump(&mut self, _: &Jump, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(caret) = &self.caret else {
+            return;
+        };
+        let at = match caret.glyph {
+            Some(glyph) => At::Glyph(glyph),
+            None => At::Point {
+                x: (caret.rect.x0 + caret.rect.x1) / 2.0,
+                y: (caret.rect.y0 + caret.rect.y1) / 2.0,
+            },
+        };
+        self.jump_from(caret.page, at, window, cx);
+    }
+
+    fn jump_from(&mut self, page: usize, at: At, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let origin = self.paper.read(cx).inverse(page, at, cx);
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Some(origin) = origin.await {
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open_origin(workspace, &view, origin, window, cx)
+                    })?
+                    .await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn recompile(&mut self, _: &Recompile, _: &mut Window, cx: &mut Context<Self>) {
+        self.paper.update(cx, |paper, cx| paper.build(cx));
+    }
+
+    fn fit_text(&mut self, _: &FitText, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(Mode::FitText, cx);
+    }
+
+    fn fit_page(&mut self, _: &FitPage, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(Mode::FitPage, cx);
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.viewport.set_mode(mode);
+        self.place_changed(cx);
+        cx.notify();
+    }
+
+    fn place_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_place = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_PLACE).await;
+            this.update(cx, |_, cx| cx.emit(PdfViewEvent::PlaceChanged))
+                .ok();
+        }));
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let paper = self.paper.read(cx);
+        let state = paper.state();
+        let mode = self.viewport.mode();
+        let arrows = Icon::new(IconName::ArrowCircle).size(IconSize::Small);
+        let arrows = if state == BuildState::Building {
+            arrows.with_rotate_animation(1).into_any_element()
+        } else {
+            arrows.into_any_element()
+        };
+        let recompile = ButtonLike::new("recompile")
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(arrows)
+                    .child(Label::new(text::RECOMPILE)),
+            )
+            .tooltip(|_, cx| Tooltip::for_action(text::RECOMPILE, &Recompile, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.recompile(&Recompile, window, cx)))
+            .when(state == BuildState::Failed, |button| {
+                button.style(ButtonStyle::Tinted(TintColor::Error))
+            });
+        h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().toolbar_background)
+            .child(recompile)
+            .child(div().flex_1())
+            .child(
+                IconButton::new("fit-text", IconName::ArrowRightLeft)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(mode == Mode::FitText)
+                    .tooltip(|_, cx| Tooltip::for_action(text::FIT_TEXT, &FitText, cx))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.fit_text(&FitText, window, cx)),
+                    ),
+            )
+            .child(
+                IconButton::new("fit-page", IconName::Maximize)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(mode == Mode::FitPage)
+                    .tooltip(|_, cx| Tooltip::for_action(text::FIT_PAGE, &FitPage, cx))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.fit_page(&FitPage, window, cx)),
+                    ),
+            )
+    }
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    const SLACK: f32 = 0.01;
+    outer.x0 <= inner.x0 + SLACK
+        && outer.y0 <= inner.y0 + SLACK
+        && outer.x1 >= inner.x1 - SLACK
+        && outer.y1 >= inner.y1 - SLACK
+}
+
+fn nearest(text: &PageText, x: f32, y: f32) -> Option<(usize, Rect)> {
+    let distance = |rect: &Rect| {
+        let dx = (rect.x0 - x).max(x - rect.x1).max(0.0);
+        let dy = (rect.y0 - y).max(y - rect.y1).max(0.0);
+        dx + dy * 4.0
+    };
+    text.glyphs
+        .iter()
+        .enumerate()
+        .map(|(index, glyph)| (index, glyph.rect))
+        .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+}
+
+fn to_image(bitmap: Bitmap) -> Option<(Arc<RenderImage>, Rect)> {
+    let pixels = RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
+    let image = RenderImage::new(vec![Frame::new(pixels)]);
+    Some((Arc::new(image), bitmap.rect))
+}
+
+fn paint(bounds: Bounds<Pixels>, frames: Frames, window: &mut Window, _: &mut App) {
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for page in frames.pages {
+            window.paint_quad(fill(page, gpui::white()));
+        }
+        for (image, bounds) in frames.images {
+            window
+                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                .log_err();
+        }
+        for (bounds, color) in frames.marks {
+            window.paint_quad(fill(bounds, color));
+        }
+    });
+}
+
+impl Render for PdfView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let paper = self.paper.read(cx);
+        let message = match (paper.pdf(), paper.state()) {
+            (Some(_), _) => None,
+            (None, BuildState::Failed) => Some(text::NO_PDF),
+            (None, _) => Some(text::BUILDING),
+        };
+        v_flex()
+            .key_context("UnderleafPdf")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::jump))
+            .on_action(cx.listener(Self::recompile))
+            .on_action(cx.listener(Self::fit_text))
+            .on_action(cx.listener(Self::fit_page))
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .id("pdf")
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(Self::scroll))
+                    .on_pinch(cx.listener(Self::pinch))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .map(|this| match message {
+                        Some(message) => this.child(
+                            h_flex()
+                                .size_full()
+                                .justify_center()
+                                .child(Label::new(message).color(Color::Muted)),
+                        ),
+                        None => this.child(
+                            canvas(
+                                move |bounds, window, cx| {
+                                    view.update(cx, |view, cx| view.layout(bounds, window, cx))
+                                },
+                                paint,
+                            )
+                            .size_full(),
+                        ),
+                    }),
+            )
+    }
+}
+
+impl Focusable for PdfView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PdfViewEvent> for PdfView {}
+
+impl Item for PdfView {
+    type Event = PdfViewEvent;
+
+    fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
+        self.paper
+            .read(cx)
+            .root()
+            .file_stem()
+            .map_or(text::TAB.into(), |stem| {
+                format!("{}.pdf", stem.to_string_lossy()).into()
+            })
+    }
+
+    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::FileTextOutlined))
+    }
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        if let PdfViewEvent::TitleChanged = event {
+            f(ItemEvent::UpdateTab);
+        }
+    }
+}
