@@ -2,7 +2,7 @@ use crate::page::{Glyph, PageText, Rect};
 
 use super::{
     Caret, Command, CommandOutcome, Mode, PageSource, Size, View, Viewport, caret_at,
-    compute_text_box,
+    compute_text_box, selection_rects, selection_text,
 };
 
 struct LineSpec<'a> {
@@ -931,4 +931,91 @@ fn follow_source_respects_toggle_and_resolves_rect_without_glyph() {
 
     view.set_follow_cursor(false);
     assert!(!view.follow_cursor());
+}
+
+#[test]
+fn visual_selection_rects_and_yank_across_pages_and_paragraphs() {
+    let doc = multi_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+
+    view.run(Command::DocStart, &doc);
+    assert!(!view.is_selecting());
+    assert_eq!(view.run(Command::Yank, &doc), CommandOutcome::Done);
+
+    view.run(Command::ToggleVisual, &doc);
+    assert!(view.is_selecting());
+    view.run(Command::WordEnd, &doc);
+    view.run(Command::WordEnd, &doc);
+    let rects = view.selection_rects(&doc).unwrap();
+    assert_eq!(rects.len(), 1);
+    assert_eq!(rects[0].0, 0);
+    assert_eq!(
+        view.run(Command::Yank, &doc),
+        CommandOutcome::Yank("alpha beta".to_string())
+    );
+    assert!(!view.is_selecting());
+
+    view.set_caret(Caret { page: 0, glyph: doc[0].paragraphs[1].start }, &doc);
+    view.run(Command::ToggleVisual, &doc);
+    view.run(Command::DocEnd, &doc);
+    view.run(Command::LineEnd, &doc);
+
+    let multi_rects = view.selection_rects(&doc).unwrap();
+    assert_eq!(multi_rects.len(), 5);
+    assert_eq!(multi_rects[0].0, 0);
+    assert_eq!(multi_rects[1].0, 0);
+    assert_eq!(multi_rects[2].0, 2);
+    assert_eq!(multi_rects[3].0, 2);
+    assert_eq!(multi_rects[4].0, 2);
+
+    let yanked = view.selection_text(&doc).unwrap();
+    assert_eq!(
+        yanked,
+        "Second paragraph starts here and continues onto the next page cleanly. still same paragraph.\n\nThird paragraph after break."
+    );
+
+    let from = Caret { page: 2, glyph: 0 };
+    let to = Caret { page: 0, glyph: doc[0].paragraphs[1].start };
+    assert_eq!(
+        selection_rects(from, to, &doc).unwrap(),
+        selection_rects(to, from, &doc).unwrap()
+    );
+    assert_eq!(
+        selection_text(from, to, &doc).unwrap(),
+        selection_text(to, from, &doc).unwrap()
+    );
+
+    view.run(Command::Escape, &doc);
+    assert!(!view.is_selecting());
+}
+
+#[test]
+fn selection_text_expands_ligatures_and_joins_line_end_hyphens() {
+    let p0 = build_page(
+        612.0,
+        792.0,
+        &[&[
+            line(90.0, 100.0, &["\u{FB01}rst", "algo-"]),
+            line(90.0, 120.0, &["rithm", "and", "\u{FB02}ow", "-"]),
+            line(90.0, 140.0, &["next", "cross-"]),
+        ]],
+    );
+    let p1 = build_page(
+        612.0,
+        792.0,
+        &[&[line(90.0, 100.0, &["page", "figure."])]],
+    );
+    let doc = vec![p0, p1];
+    let from = Caret { page: 0, glyph: 0 };
+    let to = Caret {
+        page: 1,
+        glyph: doc[1].glyphs.len() - 1,
+    };
+    let text = selection_text(from, to, &doc).unwrap();
+    assert_eq!(text, "first algorithm and flow - next crosspage figure.");
+
+    let partial: Vec<Option<PageText>> = vec![Some(doc[0].clone()), None];
+    assert_eq!(selection_rects(from, to, &partial), Err(1));
+    assert_eq!(selection_text(from, to, &partial), Err(1));
 }

@@ -1,4 +1,5 @@
 mod motion;
+mod selection;
 mod viewport;
 
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod tests;
 use crate::page::{PageText, Rect};
 
 pub use motion::caret_at;
+pub use selection::{selection_rects, selection_text};
 pub use viewport::{Mode, PagePoint, Place, Size, Viewport, VisiblePage, compute_text_box};
 
 const MAX_COUNT: usize = 100_000;
@@ -115,11 +117,14 @@ pub enum Command {
     HalfPageUp,
     ParagraphBackward,
     ParagraphForward,
+    ToggleVisual,
+    Yank,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Done,
+    Yank(String),
     NeedPage(usize),
 }
 
@@ -129,6 +134,7 @@ pub struct View {
     caret: Option<Caret>,
     desired_x: Option<f32>,
     pending_count: Option<usize>,
+    selection_anchor: Option<Caret>,
     follow_cursor: bool,
     jump_list: Vec<JumpEntry>,
 }
@@ -140,6 +146,7 @@ impl View {
             caret: None,
             desired_x: None,
             pending_count: None,
+            selection_anchor: None,
             follow_cursor: false,
             jump_list: Vec::new(),
         }
@@ -156,6 +163,7 @@ impl View {
     pub fn set_pages(&mut self, sizes: Vec<Size>) {
         let count = sizes.len();
         self.viewport.set_pages(sizes);
+        self.selection_anchor = None;
         if count == 0 {
             self.caret = None;
             self.desired_x = None;
@@ -259,6 +267,7 @@ impl View {
     ) -> CommandOutcome {
         if matches!(command, Command::Escape) {
             self.pending_count = None;
+            self.selection_anchor = None;
             return CommandOutcome::Done;
         }
         if let Command::Digit(d) = command {
@@ -275,6 +284,8 @@ impl View {
         match command {
             Command::DocStart => return self.run_goto_start(count, source),
             Command::DocEnd => return self.run_goto_end(count, source),
+            Command::ToggleVisual => return self.run_toggle_visual(source),
+            Command::Yank => return self.run_yank(source),
             _ => {}
         }
 
@@ -314,7 +325,12 @@ impl View {
                     Err(p) => Err(p),
                 }
             }
-            Command::Digit(_) | Command::Escape | Command::DocStart | Command::DocEnd => {
+            Command::Digit(_)
+            | Command::Escape
+            | Command::DocStart
+            | Command::DocEnd
+            | Command::ToggleVisual
+            | Command::Yank => {
                 unreachable!()
             }
         };
@@ -354,9 +370,41 @@ impl View {
     ) -> Result<Option<Caret>, usize> {
         let hit = self.hit_glyph(x, y, source)?;
         if let Some(c) = hit {
+            self.selection_anchor = None;
             self.set_caret(c, source);
         }
         Ok(hit)
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.selection_anchor.is_some()
+    }
+
+    pub fn selection(&self) -> Option<(Caret, Caret)> {
+        let anchor = self.selection_anchor?;
+        let caret = self.caret?;
+        if anchor <= caret {
+            Some((anchor, caret))
+        } else {
+            Some((caret, anchor))
+        }
+    }
+
+    pub fn selection_rects(
+        &self,
+        source: &impl PageSource,
+    ) -> Result<Vec<(usize, Rect)>, usize> {
+        let Some((from, to)) = self.selection() else {
+            return Ok(Vec::new());
+        };
+        selection_rects(from, to, source)
+    }
+
+    pub fn selection_text(&self, source: &impl PageSource) -> Result<String, usize> {
+        let Some((from, to)) = self.selection() else {
+            return Ok(String::new());
+        };
+        selection_text(from, to, source)
     }
 
     pub fn follow_cursor(&self) -> bool {
@@ -431,6 +479,9 @@ impl View {
         if record_jump && new_caret != self.caret {
             self.push_jump();
         }
+        if record_jump {
+            self.selection_anchor = None;
+        }
         self.caret = new_caret;
         self.desired_x = new_desired_x;
         self.pending_count = None;
@@ -467,6 +518,35 @@ impl View {
             self.jump_list.remove(0);
         }
         self.jump_list.push(entry);
+    }
+
+    fn run_toggle_visual(&mut self, source: &impl PageSource) -> CommandOutcome {
+        if self.selection_anchor.is_some() {
+            self.selection_anchor = None;
+            return CommandOutcome::Done;
+        }
+        match motion::ensure_caret(self.caret, source) {
+            Ok(Some(c)) => {
+                self.caret = Some(c);
+                self.selection_anchor = Some(c);
+                CommandOutcome::Done
+            }
+            Ok(None) => CommandOutcome::Done,
+            Err(missing) => CommandOutcome::NeedPage(missing),
+        }
+    }
+
+    fn run_yank(&mut self, source: &impl PageSource) -> CommandOutcome {
+        let Some((from, to)) = self.selection() else {
+            return CommandOutcome::Done;
+        };
+        match selection_text(from, to, source) {
+            Ok(text) => {
+                self.selection_anchor = None;
+                CommandOutcome::Yank(text)
+            }
+            Err(missing) => CommandOutcome::NeedPage(missing),
+        }
     }
 
     fn run_goto_start(
