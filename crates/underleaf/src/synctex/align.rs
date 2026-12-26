@@ -1009,14 +1009,5 @@ fn prints_bibliography(hint: &Hint, context: &Context<'_>) -> bool {
     let Some(File::Source(index)) = context.files.get(&hint.file) else {
         return false;
     };
-    let source = &context.sources[*index];
-    (0..(hint.high as usize).min(source.lines.len()))
-        .rev()
-        .map(|line| {
-            source.text
-                [source.offset(line, 0) as usize..source.offset(line, usize::MAX / 2) as usize]
-                .trim()
-        })
-        .find(|line| !line.is_empty() && *line != "\\end{document}")
-        .is_some_and(|line| line.contains("\\printbibliography"))
+    context.sources[*index].prints_bibliography(hint.high as usize)
 }

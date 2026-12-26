@@ -394,6 +394,46 @@ fn a_page_without_text_has_no_origin() {
 }
 
 #[test]
+fn a_space_leads_to_the_word_after_it() {
+    for ordered in [true, false] {
+        let mut made = made(&format!("order-{ordered}"), TEX, &PRINTED);
+        if !ordered {
+            for glyph in &mut Arc::make_mut(&mut made.page).glyphs {
+                glyph.order = 0;
+            }
+        }
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(4), &[]).unwrap();
+        assert_eq!(origin.position, Position { line: 0, column: 5 });
+        assert_eq!(origin.precision, Precision::Word);
+    }
+}
+
+#[test]
+fn a_point_on_an_accent_finds_its_letter() {
+    let mut made = made("accent", "Some \\'elan here.\n", &[(1, "Some elan here.")]);
+    let page = Arc::make_mut(&mut made.page);
+    let letter = page.glyphs[5].clone();
+    let rect = Rect {
+        y1: letter.rect.y0 + 4.0,
+        ..letter.rect
+    };
+    page.glyphs.push(Glyph {
+        text: "\u{b4}".into(),
+        rect,
+        ..letter
+    });
+    let at = At::Point {
+        x: (rect.x0 + rect.x1) / 2.0,
+        y: (rect.y0 + rect.y1) / 2.0,
+    };
+    let origin = made.sync.inverse(0, &made.page, at, &[]).unwrap();
+    assert_eq!(origin.position.line, 0);
+    assert_eq!(origin.precision, Precision::Character);
+    let spot = made.forward(0, origin.position.column, None).unwrap();
+    assert_eq!(spot.glyph, Some(5));
+}
+
+#[test]
 fn a_letter_beyond_the_basic_plane_is_one_character() {
     let made = made("plane", TEX, &PRINTED);
     let first = PRINTED[0].1.chars().count();

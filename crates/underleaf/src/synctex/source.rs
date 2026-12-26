@@ -103,6 +103,20 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
+    fn line(&self, line: usize) -> &str {
+        let (start, end) = (self.offset(line, 0), self.offset(line, usize::MAX / 2));
+        self.text[start as usize..end as usize].trim()
+    }
+
+    pub fn prints_bibliography(&self, line: usize) -> bool {
+        let command = "\\printbibliography";
+        let before = (0..line.min(self.lines.len()))
+            .rev()
+            .map(|line| self.line(line))
+            .find(|line| !line.is_empty() && *line != "\\end{document}");
+        self.line(line).contains(command) || before.is_some_and(|line| line.contains(command))
+    }
+
     pub fn band(&self, low: usize, high: usize, slack: usize) -> (u32, u32) {
         let count = self.lines.len();
         let low = low.min(count - 1);
@@ -1374,6 +1388,23 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn both_kinds_of_line_ends_print_the_same() {
+        let text = "a % no\nb\n\n\\emph{c\nd}\\\\\n$x$ e";
+        assert_eq!(scan(text).1, scan(&text.replace('\n', "\r\n")).1);
+    }
+
+    #[test]
+    fn the_bibliography_is_printed_by_its_own_line_or_the_next() {
+        let text = "a\n\\printbibliography\n\n\\appendix\nb\n\\end{document}\n";
+        let source = scan(text).0;
+        let found: Vec<bool> = (0..9)
+            .map(|line| source.prints_bibliography(line))
+            .collect();
+        let (yes, no) = (true, false);
+        assert_eq!(found, [no, yes, yes, yes, no, no, no, no, no]);
     }
 
     #[test]

@@ -273,16 +273,16 @@ impl SyncTex {
         let map = self.map(page, text);
         let (glyph, share) = match at {
             At::Glyph(glyph) => (glyph, 0.0),
-            At::Point { x, y } => under(text, x, y)?,
+            At::Point { x, y } => under(text, &map, x, y)?,
         };
         let (first, count) = *map.parts.get(glyph)?;
         let ink = if count > 0 {
             first as usize + ((share * count as f32) as usize).min(count as usize - 1)
         } else {
-            let order = text.glyphs[glyph].order;
+            let order = |glyph: usize| (text.glyphs[glyph].order, glyph);
             map.inks
                 .iter()
-                .position(|ink| text.glyphs[ink.glyph as usize].order > order)
+                .position(|ink| order(ink.glyph as usize) > order(glyph))
                 .unwrap_or(map.inks.len().checked_sub(1)?)
         };
         if let Some(hit) = map.inks[ink].hit {
@@ -564,14 +564,15 @@ fn is_alone(map: &PageMap, ink: usize) -> bool {
     !near(ink.checked_sub(1)) && !near(Some(ink + 1))
 }
 
-fn under(text: &PageText, x: f32, y: f32) -> Option<(usize, f32)> {
+fn under(text: &PageText, map: &PageMap, x: f32, y: f32) -> Option<(usize, f32)> {
     let mut best: Option<(f32, usize)> = None;
     for (index, glyph) in text.glyphs.iter().enumerate() {
         let rect = &glyph.rect;
         let dx = (rect.x0 - x).max(x - rect.x1).max(0.0);
         let dy = (rect.y0 - y).max(y - rect.y1).max(0.0);
         let center = (y - (rect.y0 + rect.y1) / 2.0).abs() * 0.001;
-        let distance = dx + 3.0 * dy + center;
+        let empty = map.parts.get(index).is_none_or(|part| part.1 == 0);
+        let distance = dx + 3.0 * dy + center + if empty { 0.1 } else { 0.0 };
         if best.is_none_or(|(other, _)| distance < other) {
             best = Some((distance, index));
         }

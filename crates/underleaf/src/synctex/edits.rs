@@ -6,8 +6,9 @@ pub(super) fn follow(from: &str, to: &str, position: Position) -> Position {
     if from == to {
         return position;
     }
-    let old: Vec<&str> = from.split('\n').collect();
-    let new: Vec<&str> = to.split('\n').collect();
+    let split = |text| str::split(text, '\n').map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let old: Vec<&str> = split(from).collect();
+    let new: Vec<&str> = split(to).collect();
     let line = (position.line as usize).min(old.len() - 1);
     let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     if line < head {
@@ -42,7 +43,7 @@ pub(super) fn follow(from: &str, to: &str, position: Position) -> Position {
         Err((start, end)) => {
             let candidates = &b[start..end.max(start)];
             let best = candidates.iter().enumerate().max_by_key(|(at, text)| {
-                let near = at.abs_diff(line - head);
+                let near = (start + at).abs_diff(line - head);
                 (shared(old[line], text), std::cmp::Reverse(near))
             });
             match best {
@@ -159,6 +160,23 @@ mod tests {
         assert_eq!(follow(old, "a\nb\nc one two\nd\ne", at(2, 6)), at(2, 6));
         assert_eq!(follow(old, "a\nd\ne", at(2, 3)), at(1, 0));
         assert_eq!(follow(old, "", at(2, 3)), at(0, 0));
+    }
+
+    #[test]
+    fn follows_between_two_kinds_of_line_ends() {
+        let old = "a\n\nb\n\nc\n\nd";
+        let new = "new\na\n\nb\n\nc\n\nd".replace('\n', "\r\n");
+        for line in 0..7 {
+            assert_eq!(follow(old, &new, at(line, 1)), at(line + 1, 1));
+            assert_eq!(follow(&new, old, at(line + 1, 1)), at(line, 1));
+        }
+    }
+
+    #[test]
+    fn takes_the_nearest_of_equal_lines() {
+        let old = "a\nkeep\n1\nb";
+        let new = "c\nd\ne\nf\nkeep\n2\n3\n4\n5\n6";
+        assert_eq!(follow(old, new, at(2, 0)), at(5, 0));
     }
 
     #[test]
