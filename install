@@ -27,10 +27,21 @@ backup=$applications/Zed.app.stock
 
 mkdir -p $root/build
 work=$(mktemp -d $root/build/install.XXXXXX)
-zed_pid=
+home=
+stop_test() {
+  [[ -n $home ]] || return 0
+  local attempt signal=TERM tested="${home:t}|${work:t}/"
+  for attempt in {1..100}; do
+    pgrep -f $tested >/dev/null || return 0
+    (( attempt < 50 )) || signal=KILL
+    pkill -$signal -f $tested || true
+    sleep 0.1
+  done
+  return 1
+}
 cleanup() {
-  [[ -z $zed_pid ]] || kill $zed_pid 2>/dev/null || true
-  rm -rf $work
+  stop_test || true
+  rm -rf $work ${home:+$home}
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM HUP
@@ -57,25 +68,24 @@ swap() {
 }
 
 check_start() {
-  local data=$work/data
+  home=$(mktemp -d /tmp/underleaf.XXXXXX)
+  local data=$home/data log=$home/Library/Logs/Zed/Zed.log second zed_pid
   mkdir -p $data/config
   print '{ "auto_update": false, "disable_ai": true, "telemetry": { "diagnostics": false, "metrics": false }, "auto_install_extensions": { "html": false } }' > $data/config/settings.json
-  ZED_STATELESS=1 $1/Contents/MacOS/zed --user-data-dir $data > $work/start.log 2>&1 &
+  HOME=$home CFFIXED_USER_HOME=$home ZED_LOG=info ZED_STATELESS=1 ZED_IMPERSONATE=underleaf \
+    $1/Contents/MacOS/zed --user-data-dir $data > $home/start.log 2>&1 &
   zed_pid=$!
-  local second
   for second in {1..120}; do
-    if grep -qs 'Rendered first frame' $data/logs/Zed.log; then
+    if grep -qs 'Rendered first frame' $log; then
       sleep 2
       kill -0 $zed_pid 2>/dev/null || break
-      kill $zed_pid
-      wait $zed_pid 2>/dev/null || true
-      zed_pid=
+      stop_test || break
       return
     fi
     kill -0 $zed_pid 2>/dev/null || break
     sleep 1
   done
-  grep -hsE -A3 "panicked|ERROR" $work/start.log $data/logs/Zed.log | head -20 >&2 || true
+  grep -hsE -A3 "panicked|ERROR" $home/start.log $log | head -20 >&2 || true
   fail "The new Zed did not start during the test. $app was not changed."
 }
 
