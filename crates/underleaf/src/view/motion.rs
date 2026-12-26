@@ -706,11 +706,9 @@ fn logical_paragraph_start(
             return Ok((page, glyph));
         }
         let prev_paras = page_paragraphs(prev_pt);
-        let Some(prev_idx) = last_body_para_index(prev_pt, &prev_paras) else {
-            return Ok((page, glyph));
-        };
+        let prev_text = text_paragraphs(prev_pt, &prev_paras);
         page = prev_p;
-        glyph = prev_paras[prev_idx].start;
+        glyph = prev_paras[prev_text.end - 1].start;
     }
 }
 
@@ -824,25 +822,126 @@ pub(crate) fn is_page_number_paragraph(pt: &PageText, para: &Range<usize>) -> bo
     has_digit
 }
 
-pub(crate) fn last_body_para_index(pt: &PageText, paras: &[Range<usize>]) -> Option<usize> {
-    let last = paras.len().checked_sub(1)?;
-    if is_page_number_paragraph(pt, &paras[last]) {
-        last.checked_sub(1)
-    } else {
-        Some(last)
+fn is_single_line(pt: &PageText, para: &Range<usize>) -> bool {
+    page_lines(pt)
+        .iter()
+        .filter(|l| l.start < para.end && l.end > para.start)
+        .count()
+        == 1
+}
+
+fn largest_size(pt: &PageText, para: &Range<usize>) -> f32 {
+    pt.glyphs[para.clone()]
+        .iter()
+        .map(|g| g.size)
+        .fold(0.0, f32::max)
+}
+
+fn has_number_at_an_end(pt: &PageText, para: &Range<usize>) -> bool {
+    let text: String = page_space_words(pt)
+        .iter()
+        .filter(|w| w.start >= para.start && w.end <= para.end)
+        .flat_map(|w| {
+            pt.glyphs[w.clone()]
+                .iter()
+                .map(|g| g.text.as_str())
+                .chain([" "])
+        })
+        .collect();
+    let mut words = text.split_whitespace();
+    let number = |word: Option<&str>| word.is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()));
+    number(words.next()) || number(words.next_back())
+}
+
+fn ends_a_sentence(pt: &PageText, para: &Range<usize>) -> bool {
+    pt.glyphs[para.clone()]
+        .iter()
+        .rev()
+        .find_map(|g| g.text.trim_end().chars().next_back())
+        .is_some_and(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?'))
+}
+
+fn running_head_len(pt: &PageText, paras: &[Range<usize>]) -> usize {
+    let Some(mut row) = paras.first().and_then(|p| range_rect(pt, p)) else {
+        return 0;
+    };
+    let mut size = 0.0f32;
+    let mut numbered = false;
+    let mut sentence = false;
+    let mut len = 0;
+    for para in paras {
+        let Some(r) = range_rect(pt, para) else {
+            return 0;
+        };
+        if r.y0 >= row.y1 || r.y1 <= row.y0 || !is_single_line(pt, para) {
+            break;
+        }
+        row.y1 = row.y1.max(r.y1);
+        size = size.max(largest_size(pt, para));
+        numbered |= has_number_at_an_end(pt, para);
+        sentence |= ends_a_sentence(pt, para);
+        len += 1;
     }
+    let Some(next) = paras.get(len) else {
+        return 0;
+    };
+    let Some(below) = range_rect(pt, next) else {
+        return 0;
+    };
+    let gap = below.y0 - row.y1;
+    let apart = (numbered && gap >= 1.4 * size) || (!sentence && gap >= 2.0 * size);
+    let is_head =
+        size > 0.0 && size <= 1.1 * largest_size(pt, next) && row.y1 <= 0.2 * pt.height && apart;
+    if is_head { len } else { 0 }
+}
+
+pub(crate) fn text_paragraphs(pt: &PageText, paras: &[Range<usize>]) -> Range<usize> {
+    let end = match paras.last() {
+        Some(last) if is_page_number_paragraph(pt, last) => paras.len() - 1,
+        _ => paras.len(),
+    };
+    running_head_len(pt, &paras[..end])..end
 }
 
 pub(crate) fn continues_onto_next_page(prev_pt: &PageText, next_pt: &PageText) -> bool {
     let prev_paras = page_paragraphs(prev_pt);
     let next_paras = page_paragraphs(next_pt);
-    let (Some(last_idx), Some(first_para)) = (
-        last_body_para_index(prev_pt, &prev_paras),
-        next_paras.first(),
-    ) else {
+    let prev_text = text_paragraphs(prev_pt, &prev_paras);
+    let next_text = text_paragraphs(next_pt, &next_paras);
+    if prev_text.is_empty() || next_text.is_empty() {
+        return false;
+    }
+    continues(
+        prev_pt,
+        &prev_paras[prev_text.end - 1],
+        next_pt,
+        &next_paras[next_text.start],
+    )
+}
+
+pub(crate) fn continues_in_next_column(
+    pt: &PageText,
+    last_para: &Range<usize>,
+    first_para: &Range<usize>,
+) -> bool {
+    let (Some(last), Some(first)) = (range_rect(pt, last_para), range_rect(pt, first_para)) else {
         return false;
     };
-    let last_para = &prev_paras[last_idx];
+    let last_line = page_lines(pt)
+        .into_iter()
+        .rfind(|l| l.start < last_para.end)
+        .and_then(|l| range_rect(pt, &l));
+    last_line.is_some_and(|l| first.y0 < l.y0)
+        && first.x0 > last.x0
+        && continues(pt, last_para, pt, first_para)
+}
+
+fn continues(
+    prev_pt: &PageText,
+    last_para: &Range<usize>,
+    next_pt: &PageText,
+    first_para: &Range<usize>,
+) -> bool {
     let prev_last = prev_pt.glyphs[last_para.clone()]
         .iter()
         .rev()

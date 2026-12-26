@@ -2200,6 +2200,116 @@ fn half_page_keeps_the_column_of_the_caret() {
     }
 }
 
+fn all_text(doc: &[PageText]) -> String {
+    let last = doc.len() - 1;
+    selection_text(
+        Caret { page: 0, glyph: 0 },
+        Caret {
+            page: last,
+            glyph: doc[last].glyphs.len() - 1,
+        },
+        &doc,
+    )
+    .unwrap()
+}
+
+fn letter_page(paragraphs: &[&[LineSpec<'_>]]) -> PageText {
+    build_page(612.0, 792.0, paragraphs)
+}
+
+#[test]
+fn yank_across_pages_leaves_out_page_numbers_and_running_heads() {
+    let number = |n: &'static [&'static str]| line(300.0, 750.0, n);
+    let doc = vec![
+        letter_page(&[
+            &[line(90.0, 700.0, &["The", "algorithm", "con-"])],
+            &[number(&["1"])],
+        ]),
+        letter_page(&[
+            &[line(90.0, 60.0, &["2", "SHORT", "TITLE"])],
+            &[
+                line(90.0, 100.0, &["verges", "after"]),
+                line(90.0, 114.0, &["ten"]),
+            ],
+            &[line(90.0, 140.0, &["We", "stop", "it", "once"])],
+        ]),
+        empty_page(612.0, 792.0),
+        letter_page(&[&[number(&["4"])]]),
+        letter_page(&[
+            &[line(90.0, 60.0, &["AN", "AUTHOR"])],
+            &[line(500.0, 60.0, &["5"])],
+            &[line(90.0, 100.0, &["the", "error", "is", "small."])],
+            &[number(&["5"])],
+        ]),
+    ];
+    assert_eq!(
+        all_text(&doc[..2]),
+        "The algorithm converges after ten\n\nWe stop it once"
+    );
+    assert_eq!(
+        all_text(&doc),
+        "The algorithm converges after ten\n\nWe stop it once the error is small.\n\n5"
+    );
+}
+
+#[test]
+fn yank_across_pages_keeps_headings_and_short_first_lines() {
+    let first = || letter_page(&[&[line(90.0, 700.0, &["The", "end", "of", "it."])]]);
+    let heading = LineSpec {
+        size: 14.0,
+        ..line(90.0, 60.0, &["2", "Results"])
+    };
+    let body = || {
+        [
+            line(90.0, 100.0, &["We", "show", "a"]),
+            line(90.0, 114.0, &["table."]),
+        ]
+    };
+    let doc = vec![first(), letter_page(&[&[heading], &body()])];
+    assert_eq!(
+        all_text(&doc),
+        "The end of it.\n\n2 Results\n\nWe show a table."
+    );
+    let close = line(90.0, 80.0, &["2", "Results"]);
+    let doc = vec![first(), letter_page(&[&[close], &body()])];
+    assert_eq!(
+        all_text(&doc),
+        "The end of it.\n\n2 Results\n\nWe show a table."
+    );
+    let sentence = line(90.0, 60.0, &["This", "holds", "for", "all", "cases."]);
+    let doc = vec![first(), letter_page(&[&[sentence], &body()])];
+    assert_eq!(
+        all_text(&doc),
+        "The end of it.\n\nThis holds for all cases.\n\nWe show a table."
+    );
+}
+
+#[test]
+fn yank_joins_a_paragraph_that_goes_on_in_the_next_column() {
+    let doc = vec![letter_page(&[
+        &[
+            line(54.0, 100.0, &["All", "runs", "of", "it"]),
+            line(54.0, 700.0, &["con-"]),
+        ],
+        &[line(318.0, 100.0, &["verge", "in", "the", "end."])],
+        &[line(330.0, 130.0, &["A", "new", "one."])],
+    ])];
+    assert_eq!(
+        all_text(&doc),
+        "All runs of it converge in the end.\n\nA new one."
+    );
+    let doc = vec![letter_page(&[
+        &[line(54.0, 700.0, &["All", "runs", "stop."])],
+        &[line(318.0, 100.0, &["A", "new", "one."])],
+    ])];
+    assert_eq!(all_text(&doc), "All runs stop.\n\nA new one.");
+    let doc = vec![letter_page(&[
+        &[line(54.0, 100.0, &["A", "title"])],
+        &[line(54.0, 130.0, &["and", "a", "text"])],
+    ])];
+    assert_eq!(all_text(&doc), "A title\n\nand a text");
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,

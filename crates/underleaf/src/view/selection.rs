@@ -61,8 +61,7 @@ pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Resul
     let end_page = end.page.min(source.page_count() - 1);
 
     let mut out = String::new();
-    let mut prev_page: Option<usize> = None;
-    let mut prev_para: Option<usize> = None;
+    let mut prev: Option<(usize, usize)> = None;
 
     for page in start_page..=end_page {
         let pt = source.page_text(page).ok_or(page)?;
@@ -85,6 +84,7 @@ pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Resul
         let words = motion::page_space_words(pt);
         let lines = motion::page_lines(pt);
         let paras = motion::page_paragraphs(pt);
+        let text = motion::text_paragraphs(pt, &paras);
 
         for line in lines {
             let s = line.start.max(g0);
@@ -93,6 +93,11 @@ pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Resul
                 continue;
             }
             let cur_para = motion::find_range_index(&paras, s).unwrap_or(0);
+            if (page > start.page && cur_para < text.start)
+                || (page < end.page && cur_para >= text.end)
+            {
+                continue;
+            }
             let line_str = extract_line_text(pt, &words, s..e);
             if line_str.is_empty() {
                 continue;
@@ -100,20 +105,25 @@ pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Resul
             if out.is_empty() {
                 out.push_str(&line_str);
             } else {
-                let same_paragraph = match (prev_page, prev_para) {
-                    (Some(pp), Some(p_idx)) if pp == page => p_idx == cur_para,
-                    (Some(pp), Some(p_idx)) => {
-                        if let Some(prev_pt) = source.page_text(pp) {
-                            let prev_paras = motion::page_paragraphs(prev_pt);
-                            let last_para = motion::last_body_para_index(prev_pt, &prev_paras);
-                            Some(p_idx) == last_para
-                                && cur_para == 0
-                                && motion::continues_onto_next_page(prev_pt, pt)
-                        } else {
-                            false
-                        }
+                let same_paragraph = match prev {
+                    Some((prev_page, prev_para)) if prev_page == page => {
+                        prev_para == cur_para
+                            || (prev_para + 1 == cur_para
+                                && motion::continues_in_next_column(
+                                    pt,
+                                    &paras[prev_para],
+                                    &paras[cur_para],
+                                ))
                     }
-                    _ => false,
+                    Some((prev_page, prev_para)) => {
+                        cur_para == text.start
+                            && source.page_text(prev_page).is_some_and(|prev_pt| {
+                                let prev_paras = motion::page_paragraphs(prev_pt);
+                                motion::text_paragraphs(prev_pt, &prev_paras).end == prev_para + 1
+                                    && motion::continues_onto_next_page(prev_pt, pt)
+                            })
+                    }
+                    None => false,
                 };
                 if !same_paragraph {
                     out.push_str("\n\n");
@@ -128,8 +138,7 @@ pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Resul
                 }
                 out.push_str(&line_str);
             }
-            prev_page = Some(page);
-            prev_para = Some(cur_para);
+            prev = Some((page, cur_para));
         }
     }
     Ok(out)
