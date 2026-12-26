@@ -24,12 +24,6 @@ pub enum Motion {
     HalfPageUp,
     ParagraphBackward,
     ParagraphForward,
-    ToggleVisual,
-    Yank,
-    NextMatch,
-    PreviousMatch,
-    FollowLink,
-    JumpBack,
 }
 
 pub const KEYS: &[(&str, Motion)] = &[
