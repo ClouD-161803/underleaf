@@ -84,3 +84,42 @@ fn help_is_printed_on_stdout() {
         assert_eq!(help.stdout, wrong.stderr);
     }
 }
+
+#[test]
+fn a_git_that_hangs_or_fails_leaves_the_buffer_unchanged() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let folder = std::env::temp_dir().join(format!("underleaf-git-{}", std::process::id()));
+    let buffer = "Low ..., high   \n";
+    let run = |name: &str, script: Option<&str>| {
+        let bin = folder.join(name);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(folder.join("tide.tex"), "One\n").unwrap();
+        if let Some(script) = script {
+            std::fs::write(bin.join("git"), script).unwrap();
+            std::fs::set_permissions(bin.join("git"), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_underleaf"))
+            .args(["fix", "--file", "tide.tex"])
+            .current_dir(&folder)
+            .env("PATH", &bin)
+            .env("UNDERLEAF_CACHE", folder.join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(buffer.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(0), buffer.as_bytes()), "{name}");
+        start.elapsed()
+    };
+    run("missing", None);
+    run("failing", Some("#!/bin/sh\nexit 1\n"));
+    let time = run("hanging", Some("#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 12\n"));
+    let pid = std::fs::read_to_string(folder.join("hanging/git.pid")).unwrap();
+    let alive = Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(time.as_secs() < 8 && !alive, "{time:?}");
+}

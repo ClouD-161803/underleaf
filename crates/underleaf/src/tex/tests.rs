@@ -627,6 +627,7 @@ fn may_fail(dir: &Path, args: &[&str]) -> bool {
 
 fn commit(dir: &Path, files: &[(&str, &str)]) {
     for (name, text) in files {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
         run_git(dir, &["add", name]);
     }
@@ -765,9 +766,9 @@ fn dots_keep_the_space_after_them() {
         ("wait ...\nthen\n", "wait \\dots{}\nthen\n"),
         ("wait ...\n\nThen\n", "wait \\dots\n\nThen\n"),
         ("wait ..., then ...; so\n", "wait \\dots, then \\dots; so\n"),
-        ("$a + ... + b$ or ... so\n", "$a + \\dots + b$ or \\dots{} so\n"),
-        ("\\[ a + ... + b\n + ... \\] ... c\n", "\\[ a + \\dots + b\n + \\dots \\] \\dots{} c\n"),
-        ("\\begin{align}\na ... b\n\\end{align}\nc ... d\n", "\\begin{align}\na \\dots b\n\\end{align}\nc \\dots{} d\n"),
+        ("$a + ... + b$ or ... so\n", "$a + ... + b$ or \\dots{} so\n"),
+        ("\\[ a + ... + b\n + ... \\] ... c\n", "\\[ a + ... + b\n + ... \\] \\dots{} c\n"),
+        ("\\begin{align}\na ... b\n\\end{align}\nc ... d\n", "\\begin{align}\na ... b\n\\end{align}\nc \\dots{} d\n"),
         ("so on ... \\ref{a}\n", "so on \\dots{}~\\ref{a}\n"),
         ("key=... \\label{a...b} \\cite{a...b}\n", "key=... \\label{a...b} \\cite{a...b}\n"),
     ];
@@ -828,6 +829,7 @@ fn random_text_never_panics_and_is_fixed_once() {
         "e.g. ", "i.e. ", "...", " ", "\t", "\\ref{a}", "\\cite[b]{c}", "\\verb§", "§", "\\verb|", "|", "\\lstinline",
         "\\mintinline{c}", "{", "}", "[", "]", "$", "%", "\\", "\u{e9}", "=", "\\url", "\\foreach \\k", " in ", "\n",
         "\r\n", "ab", "a", "/", ",", "\\begin{verbatim}", "\\end{verbatim}", "\\dots", "\\(", "\\]", "\\label", "\u{1f30a}",
+        "\\Verb", "\\mint{c}", "\\iffalse", "\\fi", "\\newcommand{\\x}", "\\begin{a}", "\\end{a}", "\\'", "\\typeout", "3.1",
     ];
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |limit: usize| {
@@ -850,4 +852,227 @@ fn random_text_never_panics_and_is_fixed_once() {
         count_words_str(&text);
         find_key_column(&text, KeyKind::Citation, "c");
     }
+}
+
+#[test]
+fn nothing_is_rewritten_in_math() {
+    let text = concat!(
+        "\\[ x = 0 \\quad \\text{wait ... then, e.g. \\ref{a} or \\ref{b}} \\]\n",
+        "$a_1 + a_2 + ...$ and $f(x) \\eqref{e}$, $a = 1 ...$\n",
+        "\\begin{equation}\n  e.g. x \\ref{a} ... y\n\\end{equation}\n",
+        "\\begin{IEEEeqnarray}{rCl}\na ... b\n\\end{IEEEeqnarray}\n",
+        "\\newcommand{\\all}{\\ensuremath{1, ... , n}}\n",
+    );
+    assert_eq!(fix_all(text).text, text);
+}
+
+#[test]
+fn only_tex_files_are_fixed() {
+    let repo = TempDir::new("extension");
+    run_git(repo.path(), &["init"]);
+    let names = ["refs.bib", "tide.sty", "tide.cls", "tide", "tide.ltx", "tide.tex"];
+    commit(repo.path(), &names.map(|name| (name, "One\n")));
+    let buffer = format!("One\n{TIDE}");
+    for name in names {
+        let fixes = if name.ends_with("tex") || name.ends_with("ltx") { 3 } else { 0 };
+        let fixed = fix_buffer_for_file(&repo.path().join(name), &buffer);
+        assert_eq!((fixed.fixes, fixed.text == buffer), (fixes, fixes == 0), "{name}");
+    }
+}
+
+#[test]
+fn messages_of_packages_are_left_alone() {
+    let text = concat!(
+        "\\PackageWarning{tide}{Option ... ignored}\n",
+        "\\PackageError{tide}{Wait ... then}%\n",
+        "  {Try ... again, e.g. \\ref{a}}\n",
+        "\\ClassWarning{tide}{a ... b}\n",
+        "\\ClassError{tide}{a ... b}{c ... d}\n",
+        "\\typeout{a ... b}\n",
+        "\\message{a ... b}\n",
+    );
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("\\typeout{a} b ... c\n").text, "\\typeout{a} b \\dots{} c\n");
+}
+
+#[test]
+fn dots_between_numbers_stay() {
+    let text = "\\includepdf[pages=1...5]{a.pdf} or 1...5\n";
+    assert_eq!(fix_all(text).text, text);
+}
+
+#[test]
+fn every_inline_verbatim_command_is_left_alone() {
+    let text = concat!(
+        "Use \\Verb|Section \\ref{a}, e.g. x, ... {| and \\Verb*|e.g. a {| or ",
+        "\\Verb[fontsize=\\small]|e.g. a ... {|, \\mint[x=1]{c}|e.g. a {| here.\n",
+    );
+    assert_eq!(fix_all(text).text, text);
+    assert!(check_file(Path::new("a.tex"), text).is_empty());
+    assert_eq!(count_words_str(text).body, 4);
+}
+
+#[test]
+fn a_backslash_in_inline_code_does_not_hide_the_line() {
+    for code in ["\\mintinline{python}{r'\\'}", "\\lstinline{a{b}\\}"] {
+        let findings = check_file(Path::new("a.tex"), &format!("{code} \\begin{{itemize}}\n"));
+        assert_eq!(findings.len(), 1, "{code}");
+        assert_eq!(findings[0].start as usize, code.len() + 1);
+    }
+}
+
+#[test]
+fn blanks_around_a_tie_and_an_abbreviation() {
+    let cases = [
+        ("Results, e.g. \tfirst\n", "Results, e.g.\\ first\n"),
+        ("\\color{red} \\cite{a}\n", "\\color{red} \\cite{a}\n"),
+        ("\\section {Intro} \\cite{a}\n", "\\section {Intro} \\cite{a}\n"),
+        ("\\emph {Tide} \\cite{a}\n", "\\emph {Tide}~\\cite{a}\n"),
+    ];
+    for (text, fixed) in cases {
+        assert_eq!(fix_all(text).text, fixed);
+    }
+}
+
+#[test]
+fn a_long_line_is_fixed_in_time() {
+    let start = std::time::Instant::now();
+    assert_eq!(fix_all(&"a/b $c$ ... ".repeat(20_000)).fixes, 20_001);
+    assert!(start.elapsed().as_secs() < 4, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_file_in_a_folder_with_a_space_and_an_accent_is_fixed() {
+    let repo = TempDir::new("names");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("sections/mar\u{e9}e 1.tex", TIDE), ("tide.tex", "One\n")]);
+    let file = repo.path().join("sections/mar\u{e9}e 1.tex");
+    untouched(&file, TIDE);
+    let fixed = fix_buffer_for_file(&file, &format!("{TIDE}Low, e.g. now\n"));
+    assert_eq!((fixed.text, fixed.fixes), (format!("{TIDE}Low, e.g.\\ now\n"), 1));
+}
+
+#[test]
+fn an_input_is_found_as_latex_finds_it() {
+    let folder = TempDir::new("input");
+    let write = |name: &str, text: &str| {
+        std::fs::create_dir_all(folder.path().join(name).parent().unwrap()).unwrap();
+        std::fs::write(folder.path().join(name), text).unwrap();
+    };
+    write("paper/main.tex", "\\label{a}\\input{sec2.1}\\input{tide}\\input{../shared/moon}\\input{surge.txt}\n");
+    write("paper/sec2.1.tex", "\\label{a} One\n");
+    write("paper/tide", "Two words\n");
+    write("paper/tide.tex", "One\n");
+    write("shared/moon.tex", "\\label{a} One\n");
+    write("paper/surge.txt", "\\label{a} One\n");
+    let main = folder.path().join("paper/main.tex");
+    assert_eq!(check_document(&main).unwrap().len(), 4);
+    let words = count_words(&main).unwrap();
+    assert_eq!((words.files.len(), words.body), (5, 4));
+}
+
+fn findings(text: &str) -> Vec<(u32, String)> {
+    check_file(Path::new("a.tex"), text).into_iter().map(|finding| (finding.line, finding.message)).collect()
+}
+
+#[test]
+fn environments_and_labels_in_definitions_are_not_checked() {
+    let clean = [
+        "\\newcommand{\\bitem}{\\begin{itemize}}\n\\begin{document}\n\\bitem\n\\item First\n\\end{itemize}\n\\end{document}\n",
+        concat!(
+            "\\newcommand{\\bproof}{\\begin{proof}}\n\\newcommand{\\bproofof}[1]{\\begin{proof}[Proof of #1]}\n",
+            "\\newcommand{\\eproof}{\\end{proof}}\n\\begin{document}\n\\bproof a \\eproof\n",
+            "\\begin{proof} b \\end{proof}\n\\bproofof{c} \\end{proof}\n\\end{document}\n",
+        ),
+        "\\newcommand{\\finish}{\\end{document}}\n\\begin{document}\nTide\n\\finish\n",
+        concat!(
+            "\\def\\be#1{\\begin{equation}\\label{a}}\n\\def\\ee{\\end{equation}}\n",
+            "\\newcommand\\bi{\\begin{itemize}}\\newcommand*{\\ei}{\\end{itemize}}\n",
+            "\\newenvironment{tide}[1][x]{\\begin{proof}\\label{a}}{\\end{proof}}\n\\label{a}\n",
+        ),
+    ];
+    for text in clean {
+        assert_eq!(findings(text), [], "{text}");
+    }
+    let text = "\\newcommand{\\finish}{\\end{document}}\n\\begin{document}\nExtra }\n\\finish\n";
+    assert_eq!(findings(text), [(3, "Unmatched }".to_string())]);
+    let text = "\\newenvironment{tide}{\\begin{proof}}{\\end{proof}}\n\\begin{proof}\n";
+    assert_eq!(findings(text), [(2, "Unclosed \\begin{proof}".to_string())]);
+    let text = "\\newcommand{\\x}{\\textbf{a}\n\\begin{document}\n\\end{document}\n";
+    assert_eq!(findings(text), [(1, "Unclosed {".to_string())]);
+}
+
+#[test]
+fn a_definition_in_another_file_is_known() {
+    let folder = TempDir::new("definition");
+    let main = folder.path().join("main.tex");
+    std::fs::write(folder.path().join("macros.tex"), "\\newcommand{\\bitem}{\\begin{itemize}}\n").unwrap();
+    std::fs::write(&main, "\\input{macros}\n\\begin{document}\n\\bitem\n\\end{itemize}\n\\end{document}\n").unwrap();
+    assert_eq!(check_document(&main).unwrap(), []);
+}
+
+#[test]
+fn text_that_is_switched_off_is_skipped() {
+    let clean = [
+        "\\begin{document}\n\\label{a}\n\\iffalse\n\\label{a}\n\\begin{itemize}\n\\fi\n\\end{document}\n",
+        "\\iffalse \\ifnum1=1 { \\else \\fi \\begin{a} % \\fi\n } \\fi\n",
+        "\\iffalse \\begin{a}\\else\\begin{itemize}\\fi\\end{itemize}\n",
+        "\\begin{document}\n\\iffalse\n\\end{document}\n",
+    ];
+    for text in clean {
+        assert_eq!(findings(text), [], "{text}");
+    }
+    assert_eq!(count_words_str("Low \\iffalse high tide \\fi surge \\iffalse\n").body, 2);
+}
+
+#[test]
+fn labels_with_options_and_all_keys_are_found() {
+    let twice = check_file(Path::new("a.tex"), "\\label[theorem]{thm:1}\n\\label[theorem]{thm:1}\n");
+    assert_eq!(twice.iter().map(|finding| (finding.start, finding.end)).collect::<Vec<_>>(), [(16, 21), (16, 21)]);
+    let line = "\\parencites{a}{b} \\cites[p.~1]{c}[see][]{d,e}";
+    assert_eq!(find_key_column(line, KeyKind::Citation, "b"), Some((15, 16)));
+    assert_eq!(find_key_column(line, KeyKind::Citation, "e"), Some((43, 44)));
+    assert_eq!(find_key_column("\\cite{a}{b}", KeyKind::Citation, "b"), None);
+    assert_eq!(find_key_column("\\hyperref[sec:1] [note]", KeyKind::Reference, "sec:1"), Some((10, 15)));
+    assert_eq!(find_key_column("\\crefrange{a}{b}", KeyKind::Reference, "b"), Some((14, 15)));
+}
+
+#[test]
+fn a_comment_in_an_argument_does_not_end_the_count() {
+    let cases = [
+        ("See \\cite[ % see [1]\n  p.~2\n]{smith2020}.\nOne two three four five.\n", 6),
+        ("\\cite% note {\n{smith2020} One two.\n", 2),
+        ("\\textcolor{red % {\n}{high tide} and \\label{a % }\n} low\n", 4),
+        ("\\url{https://example.org/%20x} next one\n", 2),
+        ("\\href{https://example.org/%20x}{next one}\n", 2),
+        ("\\item [a one two\n", 3),
+    ];
+    for (text, words) in cases {
+        assert_eq!(count_words_str(text).body, words, "{text}");
+    }
+}
+
+#[test]
+fn accents_and_decimals_do_not_split_a_word() {
+    let cases = [
+        ("Poincar\\'e and Schr\\\"odinger measured 3.14 and 1,000.\n", 7),
+        ("Erd\\H{o}s, Stra\\ss e, {\\'E}tude, na\\\"{\\i}ve, G{\\\"o}del, \\AA ngstr\\\"om, tra\\-jectory\n", 7),
+        ("\\'Etude \\o re \\c{c}a\n", 3),
+        ("In 2020, 3 tides.\n", 4),
+    ];
+    for (text, words) in cases {
+        assert_eq!(count_words_str(text).body, words, "{text}");
+    }
+}
+
+#[test]
+fn arguments_that_are_not_printed_are_not_counted() {
+    let text = concat!(
+        "\\begin{minipage}[t]{0.48\\textwidth}\nHello world.\n\\end{minipage}\n",
+        "\\begin{multicols}{2}\n\\end{multicols}\n",
+        "\\begin{wrapfigure}{r}{0.4\\textwidth}\\caption{Low tide}\\end{wrapfigure}\n",
+        "See \\crefrange{eq:one}{eq:two} and \\cites[p.~1]{a}[x]{b} and \\index{tidal wave}.\n",
+    );
+    let words = count_words_str(text);
+    assert_eq!((words.body, words.captions), (5, 2));
 }
