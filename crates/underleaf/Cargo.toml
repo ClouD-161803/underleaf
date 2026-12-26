@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 flate2 = "1.1"
+hayro = "0.10.0"
 unicode-normalization = "0.1.25"

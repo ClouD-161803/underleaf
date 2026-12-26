@@ -928,16 +928,17 @@ fn find_run(
         .iter()
         .find_map(|ink| hints[ink.glyph as usize])
         .and_then(|hint| bands(&hint, context));
-    votes.sort_by_cached_key(|(at, source, atom)| match anchor {
-        Some((home, band, _)) if home == *source as usize => (*at, 0, atom.abs_diff(band.0)),
-        Some(_) => (*at, 1, 0),
-        None => {
-            let source = &context.sources[*source as usize];
-            let line = source.line_of(source.atoms[*atom as usize].start);
-            let text = &source.text[source.offset(line, 0) as usize..];
-            (*at, !is_heading(text) as u32, 0)
-        }
+    votes.sort_by_cached_key(|(at, index, atom)| {
+        let source = &context.sources[*index as usize];
+        let line = source.line_of(source.atoms[*atom as usize].start);
+        let heading = is_heading(&source.text[source.offset(line, 0) as usize..]);
+        let distance = match anchor {
+            Some((home, band, _)) if home == *index as usize => atom.abs_diff(band.0),
+            _ => u32::MAX,
+        };
+        (*at, !heading, distance)
     });
+    let mut groups: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
     let mut at = 0;
     while at < votes.len() {
         let (ink, source, atom) = votes[at];
@@ -956,27 +957,32 @@ fn find_run(
             .iter()
             .filter(|vote| vote.0 == ink && vote.1 != source)
             .count();
-        if size >= 3 || (size >= 1 && rivals == 0 && votes.len() == size) {
-            let from = ink.saturating_sub(30);
-            let to = (last.0 + GRAM + 30).min(end - start);
-            let atoms = context.sources[source as usize].atoms.len() as u32;
-            let band = (atom.saturating_sub(120), (last.1 + 160).min(atoms));
-            let free: Vec<u32> = (start + from..start + to)
-                .filter(|index| inks[*index].hit.is_none())
-                .map(|index| index as u32)
-                .collect();
-            if !free.is_empty() {
-                let task = Task {
-                    source: source as usize,
-                    bands: vec![band; free.len()],
-                    inks: free,
-                    direct: false,
-                };
-                solve(&task, inks, matched, context.sources);
-            }
+        if size >= 3 || (rivals == 0 && votes.len() == size) {
+            groups.push((ink, last.0 + GRAM, source, atom, last.1));
             at += votes[at..].partition_point(|vote| vote.0 <= last.0);
         } else {
             at += 1;
+        }
+    }
+    for (index, &(first, last, source, low, high)) in groups.iter().enumerate() {
+        let before = index.checked_sub(1).map_or(0, |index| groups[index].1);
+        let after = groups.get(index + 1).map_or(end - start, |group| group.0);
+        let from = first.saturating_sub(30).max(before.min(first));
+        let to = (last + 30).min(after.max(last)).min(end - start);
+        let atoms = context.sources[source as usize].atoms.len() as u32;
+        let band = (low.saturating_sub(120), (high + 160).min(atoms));
+        let free: Vec<u32> = (start + from..start + to)
+            .filter(|index| inks[*index].hit.is_none())
+            .map(|index| index as u32)
+            .collect();
+        if !free.is_empty() {
+            let task = Task {
+                source: source as usize,
+                bands: vec![band; free.len()],
+                inks: free,
+                direct: false,
+            };
+            solve(&task, inks, matched, context.sources);
         }
     }
 }
