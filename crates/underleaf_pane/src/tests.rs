@@ -16,14 +16,14 @@ use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
-    build::{Finding, Kind},
+    build::{self, Finding, Kind},
     page::{Glyph, PageText},
     synctex::Position,
 };
 use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::{
-    FitPage, FitText, Jump, ToggleFollow,
+    FitPage, FitText, Jump, ShowPaper, ToggleFollow,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
@@ -242,7 +242,7 @@ fn a_page_is_drawn_in_the_pane() {
         settings::init(cx);
         theme_settings::init(theme::LoadThemes::JustBase, cx);
     });
-    let paper = cx.update(|cx| Paper::open(folder.root(), cx));
+    let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
     let window = cx
         .open_window(size(px(700.0), px(900.0)), |window, cx| {
             cx.new(|cx| {
@@ -519,6 +519,44 @@ async fn the_pdf_follows_the_cursor_until_it_is_switched_off(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, _) = jump_in_the_first_build(&workspace, &editor, cx);
+    let figure = folder.root().with_file_name("figures/diagram.tex");
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            let paper = view.paper().read(cx);
+            let ready = paper.state() == BuildState::Ready;
+            (paper.target().figure.is_some(), ready)
+        })
+    };
+    let rest = |cx: &mut VisualTestContext| {
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let editor = open(&workspace, &figure, cx).await;
+    rest(cx);
+    assert!(!shown(cx).0);
+    let edit = |cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| editor.insert(" ", window, cx));
+    };
+    edit(cx);
+    wait(cx, |cx| shown(cx) == (true, true)).await;
+    view.read_with(cx, |view, _| assert_eq!(view.viewport().page_count(), 1));
+    cx.dispatch_action(ShowPaper);
+    rest(cx);
+    assert!(!shown(cx).0);
+    edit(cx);
+    rest(cx);
+    assert!(!shown(cx).0);
+}
+
+#[gpui::test]
 async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) {
     let (_, workspace, cx) = open_folder(serde_json::json!({"a.tex": ""}), cx).await;
     let editor = workspace
@@ -530,7 +568,7 @@ async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) 
     let _folder = Folder::new();
     cx.executor().allow_parking();
     let view = workspace.update_in(cx, |workspace, window, cx| {
-        crate::show_paper(workspace, "/dir/a.tex".into(), window, cx)
+        crate::show_paper(workspace, build::paper(Path::new("/dir/a.tex")), window, cx)
     });
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, _| {
@@ -554,7 +592,7 @@ fn show(
     project: &Entity<Project>,
     cx: &mut TestAppContext,
 ) -> (Entity<Paper>, Entity<PdfView>, VisualTestContext) {
-    let paper = cx.update(|cx| Paper::open(folder.root(), cx));
+    let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
     paper.update(cx, |paper, cx| paper.attach(project, cx));
     let window = cx.add_window(|window, cx| {
         PdfView::new(

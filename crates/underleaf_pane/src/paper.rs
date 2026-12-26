@@ -33,8 +33,10 @@ const STOP: Duration = Duration::from_millis(100);
 const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
 const POLL: Duration = Duration::from_secs(2);
 
+pub type Key = (PathBuf, Option<PathBuf>);
+
 #[derive(Default)]
-struct Papers(HashMap<PathBuf, WeakEntity<Paper>>);
+struct Papers(HashMap<Key, WeakEntity<Paper>>);
 
 impl Global for Papers {}
 
@@ -87,25 +89,25 @@ pub struct Paper {
 impl EventEmitter<PaperEvent> for Paper {}
 
 impl Paper {
-    pub fn open(root: PathBuf, cx: &mut App) -> Entity<Self> {
+    pub fn open(target: Target, cx: &mut App) -> Entity<Self> {
+        let key = (target.root.clone(), target.figure.clone());
         let known = cx
             .default_global::<Papers>()
             .0
-            .get(&root)
+            .get(&key)
             .and_then(WeakEntity::upgrade);
         known.unwrap_or_else(|| {
-            let paper = cx.new(|cx| Self::new(root.clone(), cx));
+            let paper = cx.new(|cx| Self::new(target, cx));
             let papers = &mut cx.default_global::<Papers>().0;
             papers.retain(|_, paper| paper.upgrade().is_some());
-            papers.insert(root, paper.downgrade());
+            papers.insert(key, paper.downgrade());
             paper
         })
     }
 
-    fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let target = build::paper(&root);
+    fn new(target: Target, cx: &mut Context<Self>) -> Self {
         let dark = KeyValueStore::global(cx)
-            .read_kvp(&dark_key(&root))
+            .read_kvp(&dark_key(&target.root))
             .log_err()
             .flatten()
             .and_then(|dark| dark.parse().ok());
@@ -205,6 +207,14 @@ impl Paper {
                 attached.panel.publish(&project, findings, cx);
             }
         }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn key(&self) -> Key {
+        (self.target.root.clone(), self.target.figure.clone())
     }
 
     pub fn root(&self) -> &Path {

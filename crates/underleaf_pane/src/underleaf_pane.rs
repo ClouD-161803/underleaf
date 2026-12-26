@@ -21,7 +21,8 @@ use gpui::{
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
 use underleaf::{
-    build, shield,
+    build::{self, Target},
+    shield,
     synctex::{Origin, Position},
 };
 use util::ResultExt as _;
@@ -52,6 +53,7 @@ actions!(
         ToggleStopAtFirstError,
         OpenLog,
         SaveCopy,
+        ShowPaper,
     ]
 );
 
@@ -75,6 +77,8 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
         KeyBinding::new("cmd-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
+        KeyBinding::new("cmd-alt-p", ShowPaper, Some(PDF)),
+        KeyBinding::new("cmd-alt-p", ShowPaper, Some("Editor && extension == tex")),
     ]);
     cx.bind_keys(
         motion::KEYS
@@ -96,6 +100,7 @@ fn watch_workspace(
     workspace.register_action(recompile);
     workspace.register_action(open_log);
     workspace.register_action(save_copy);
+    workspace.register_action(whole_paper);
     workspace.register_action(|workspace, _: &ToggleDraft, _, cx| {
         change_options(workspace, |options| options.draft = !options.draft, cx)
     });
@@ -141,6 +146,11 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
         &cx.entity(),
         window,
         move |editor, this, event: &EditorEvent, window, cx| {
+            if let EditorEvent::Edited { .. } = event
+                && let Some(path) = tex_path(editor, cx)
+            {
+                focus_figure(path, window, cx);
+            }
             if !matches!(event, EditorEvent::SelectionsChanged { local: true }) {
                 return;
             }
@@ -226,11 +236,62 @@ fn active_tex(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
     tex_path(workspace.active_item_as::<Editor>(cx)?.read(cx), cx)
 }
 
-fn find_root(workspace: &Workspace, path: PathBuf, cx: &App) -> Task<Option<PathBuf>> {
-    let shown = workspace
-        .item_of_type::<PdfView>(cx)
-        .map(|view| view.read(cx).paper().read(cx).root().to_path_buf());
-    guarded(cx, move || build::find_root(&path, shown.as_deref()))
+fn shown_target(workspace: &Workspace, cx: &App) -> Option<Target> {
+    Some(shown_paper(workspace, cx)?.read(cx).target().clone())
+}
+
+fn find_target(workspace: &Workspace, path: PathBuf, cx: &App) -> Task<Option<Target>> {
+    let shown = shown_target(workspace, cx);
+    guarded(cx, move || {
+        let root = build::find_root(&path, shown.as_ref().map(|shown| shown.root.as_path()))?;
+        let figure = shown
+            .filter(|shown| shown.figure.is_some())
+            .filter(|shown| build::figure(&path, &root).as_ref() == Some(shown));
+        Some(figure.unwrap_or_else(|| build::paper(&root)))
+    })
+}
+
+fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
+    cx.spawn_in(window, async move |editor, cx| {
+        let Some(workspace) = editor.read_with(cx, |editor, _| editor.workspace())? else {
+            return Ok(());
+        };
+        let target = workspace.update(cx, |workspace, cx| {
+            let view = workspace.item_of_type::<PdfView>(cx)?;
+            if !view.update(cx, |view, _| view.first_edit(&path)) {
+                return None;
+            }
+            let shown = shown_target(workspace, cx)?;
+            let path = path.clone();
+            Some(guarded(cx, move || {
+                let root = build::find_root(&path, Some(&shown.root))?;
+                build::figure(&path, &root)
+            }))
+        });
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let Some(target) = target.await else {
+            return Ok(());
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            if active_tex(workspace, cx).as_ref() == Some(&path) {
+                show_paper(workspace, target, window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn whole_paper(
+    workspace: &mut Workspace,
+    _: &ShowPaper,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some(shown) = shown_target(workspace, cx) {
+        show_paper(workspace, build::paper(&shown.root), window, cx);
+    }
 }
 
 fn guarded<T: Send + 'static>(
@@ -291,7 +352,7 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
         }
         workspace.update_in(cx, |workspace, window, cx| {
             if workspace.item_of_type::<PdfView>(cx).is_none() {
-                show_paper(workspace, root, window, cx);
+                show_paper(workspace, build::paper(&root), window, cx);
             }
         })
     })
@@ -306,17 +367,18 @@ fn follow_active_paper(
     let Some(path) = active_tex(workspace, cx) else {
         return;
     };
-    if workspace.item_of_type::<PdfView>(cx).is_none() {
+    let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
         return;
-    }
-    let root = find_root(workspace, path, cx);
+    };
+    view.update(cx, |view, _| view.activated(&path));
+    let target = find_target(workspace, path, cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let Some(root) = root.await else {
+        let Some(target) = target.await else {
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
             if workspace.item_of_type::<PdfView>(cx).is_some() {
-                show_paper(workspace, root, window, cx);
+                show_paper(workspace, target, window, cx);
             }
         })
     })
@@ -325,18 +387,18 @@ fn follow_active_paper(
 
 fn show_paper(
     workspace: &mut Workspace,
-    root: PathBuf,
+    target: Target,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Entity<PdfView> {
     let views: Vec<_> = workspace.items_of_type::<PdfView>(cx).collect();
     let same = views
         .iter()
-        .find(|view| view.read(cx).paper().read(cx).root() == root);
+        .find(|view| *view.read(cx).paper().read(cx).target() == target);
     if let Some(view) = same {
         return view.clone();
     }
-    let paper = Paper::open(root, cx);
+    let paper = Paper::open(target, cx);
     paper.update(cx, |paper, cx| paper.attach(workspace.project(), cx));
     if let Some(view) = views.first() {
         view.update(cx, |view, cx| view.set_paper(paper, window, cx));
@@ -375,13 +437,13 @@ fn open_pdf(
     let Some(path) = path else {
         return;
     };
-    let root = find_root(workspace, path, cx);
+    let target = find_target(workspace, path, cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let Some(root) = root.await else {
+        let Some(target) = target.await else {
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
-            let view = show_paper(workspace, root, window, cx);
+            let view = show_paper(workspace, target, window, cx);
             workspace.activate_item(&view, true, true, window, cx);
         })
     })
@@ -468,13 +530,13 @@ fn jump_to_pdf(
         line: point.row,
         column: point.column,
     };
-    let root = find_root(workspace, path.clone(), cx);
+    let target = find_target(workspace, path.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let Some(root) = root.await else {
+        let Some(target) = target.await else {
             return anyhow::Ok(());
         };
         let view = workspace.update_in(cx, |workspace, window, cx| {
-            show_paper(workspace, root, window, cx)
+            show_paper(workspace, target, window, cx)
         })?;
         let paper = view.read_with(cx, |view, _| view.paper().clone());
         paper.update(cx, |paper, _| paper.loaded()).await.ok();

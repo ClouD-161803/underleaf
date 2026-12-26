@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,11 +33,11 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark, ToggleDraft,
+    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ShowPaper, ToggleDark, ToggleDraft,
     ToggleFollow, ToggleStopAtFirstError,
     motion::follow,
     open_origin,
-    paper::{BuildState, Paper, PaperEvent, follows, set_follows},
+    paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
     save_and_build, tell, text,
 };
 
@@ -148,7 +148,8 @@ pub struct PdfView {
     text_tasks: HashMap<usize, Task<()>>,
     waiting: Option<(usize, Waiting)>,
     unseen: Option<Spot>,
-    places: HashMap<PathBuf, Place>,
+    places: HashMap<Key, Place>,
+    edited: Option<PathBuf>,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
     follows: bool,
@@ -182,6 +183,7 @@ impl PdfView {
             waiting: None,
             unseen: None,
             places: HashMap::new(),
+            edited: None,
             gesture: None,
             pressed: false,
             follows: follows(cx),
@@ -228,8 +230,8 @@ impl PdfView {
             return;
         }
         if self.view.viewport().page_count() > 0 {
-            let root = self.paper.read(cx).root().to_path_buf();
-            self.places.insert(root, self.place());
+            let key = self.paper.read(cx).key();
+            self.places.insert(key, self.place());
         }
         self._paper = cx.subscribe_in(&paper, window, Self::paper_changed);
         self.paper = paper;
@@ -244,7 +246,7 @@ impl PdfView {
             window.drop_image(shown.image).log_err();
         }
         self.load(cx);
-        if let Some(place) = self.places.get(self.paper.read(cx).root()).copied() {
+        if let Some(place) = self.places.get(&self.paper.read(cx).key()).copied() {
             self.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         cx.emit(PdfViewEvent::TitleChanged);
@@ -266,6 +268,16 @@ impl PdfView {
         }
         self.arrive(spot, cx);
         true
+    }
+
+    pub fn first_edit(&mut self, path: &Path) -> bool {
+        let first = self.edited.as_deref() != Some(path);
+        self.edited = Some(path.to_path_buf());
+        first
+    }
+
+    pub fn activated(&mut self, path: &Path) {
+        self.edited.take_if(|edited| edited != path);
     }
 
     pub fn sent(&mut self, path: PathBuf, position: Position) {
@@ -1103,6 +1115,13 @@ impl PdfView {
             .bg(cx.theme().colors().toolbar_background)
             .child(recompile)
             .child(self.menu(cx))
+            .when(paper.target().figure.is_some(), |bar| {
+                bar.child(
+                    Button::new("paper", text::PAPER)
+                        .tooltip(|_, cx| Tooltip::for_action(text::PAPER, &ShowPaper, cx))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowPaper), cx)),
+                )
+            })
             .child(div().flex_1())
             .when(RECOLOR, |bar| {
                 bar.child(
@@ -1286,9 +1305,11 @@ impl Item for PdfView {
     type Event = PdfViewEvent;
 
     fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
-        self.paper
-            .read(cx)
-            .root()
+        let target = self.paper.read(cx).target();
+        target
+            .figure
+            .as_ref()
+            .unwrap_or(&target.root)
             .file_stem()
             .map_or(text::TAB.into(), |stem| {
                 format!("{}.pdf", stem.to_string_lossy()).into()

@@ -5,6 +5,7 @@ pub const FIT_PAGE: &str = "Fit page to window";
 pub const BUILDING: &str = "The first build is running.";
 pub const NO_PDF: &str = "There is no PDF yet. The build failed.";
 pub const FAULT: &str = "The build stopped on an internal error.";
+pub const PAPER: &str = "Show the paper";
 pub const DARK: &str = "Switch dark mode";
 pub const DRAFT: &str = "Draft without images";
 pub const STOP: &str = "Stop at the first error";
