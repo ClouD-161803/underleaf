@@ -34,13 +34,16 @@ offline latexmk -norc -cd -pdf -synctex=1 -interaction=nonstopmode -halt-on-erro
 [[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "no PDF of $document"
 
 step "no HTTP client"
-clients='(reqwest([-_]client)?|http[-_]client|hyper([-_]util)?|h2|h3|quinn|ureq|curl([-_]sys)?|isahc|attohttpc|minreq|surf|awc|((tokio|async)[-_])?tungstenite)'
-cargo tree --workspace --locked --target all --all-features -e all --prefix none > $work/tree
+clients='(reqwest([-_]client)?|http[-_]client|http[-_]req|hyper([-_]util)?|h2|h3|quinn|ureq|curl([-_]sys)?|isahc|attohttpc|minreq|tinyget|nyquest|cyper|wreq|rquest|oxhttp|async[-_]h1|surf|awc|((tokio|async)[-_])?tungstenite)'
+quote="[\"']"
+cargo tree --workspace --locked --offline --target all --all-features -e all --prefix none > $work/tree
 [[ -s $work/tree ]] || fail "no dependency tree"
 absent "an HTTP client is a dependency" -E "^$clients v" $work/tree
 absent "an HTTP client is a dependency" -nE \
-  "^ *\"?$clients\"?(\.| *=)|package *= *\"$clients\"|^ *\[.*dependencies\.\"?$clients\"?\]" Cargo.toml crates/*/Cargo.toml
-absent "a network API is used" -rnE 'http_client|std::net|(Tcp|Udp)(Stream|Socket|Listener)' crates --include='*.rs'
+  "^ *$quote?$clients$quote?(\.| *=)|package *= *$quote$clients$quote|^ *\[.*dependencies\.$quote?$clients$quote?\]" Cargo.toml crates/*/Cargo.toml
+absent "a network API is used" -rnE \
+  'http_client|(std|tokio|smol|async_std)::net|std::\{([^}]*[^[:alnum:]_])?net[^[:alnum:]_]|(^|[^[:alnum:]_])net::|async_net|socket2|SocketAddr|(Tcp|Udp)(Stream|Socket|Listener)|libc::(socket|connect)' \
+  crates --include='*.rs'
 
 step "patches"
 if [[ ! -e $zed/.git ]]; then
