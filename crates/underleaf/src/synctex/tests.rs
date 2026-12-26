@@ -954,10 +954,13 @@ fn papers_return_to_the_same_letter() {
                 };
                 let spot = sync.forward(source, Some(page), |page| pages.get(page).cloned());
                 exact += 1;
-                back += spot.is_some_and(|spot| (spot.page, spot.glyph) == (page, Some(glyph)))
-                    as usize;
+                let again = spot.and_then(|spot| {
+                    let at = At::Glyph(spot.glyph?);
+                    sync.inverse(spot.page, pages.get(spot.page)?, at, &[])
+                });
+                back += (again.as_ref() == Some(&origin)) as usize;
             }
         }
-        assert!(back * 100 >= exact * 98, "{name}: {back} of {exact}");
+        assert!(back * 100 >= exact * 99, "{name}: {back} of {exact}");
     }
 }
