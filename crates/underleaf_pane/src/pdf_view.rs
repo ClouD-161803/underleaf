@@ -6,9 +6,9 @@ use std::{
 };
 
 use gpui::{
-    App, BorderStyle, Bounds, ClickEvent, ContentMask, Context, Corners, Entity, EventEmitter,
-    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PaintQuad, PinchEvent, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
+    App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PaintQuad, PinchEvent,
+    Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
     TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
@@ -286,6 +286,7 @@ impl PdfView {
         self.waiting = None;
         match outcome {
             CommandOutcome::Done => {}
+            CommandOutcome::Yank(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CommandOutcome::NeedPage(page) => {
                 self.waiting = Some(waiting);
                 self.request_text(page, cx);
