@@ -322,6 +322,15 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub fn drawn_scale(&self, page: usize) -> Option<f32> {
+        let slot = Slot {
+            page,
+            detail: false,
+        };
+        Some(self.shown.get(&slot)?.want.scale)
+    }
+
+    #[cfg(test)]
     pub fn viewport(&self) -> &underleaf::view::Viewport {
         self.view.viewport()
     }
@@ -793,7 +802,7 @@ impl PdfView {
         self.text_tasks.insert(page, task);
     }
 
-    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+    pub fn local(&self, position: Point<Pixels>) -> (f32, f32) {
         let local = position - self.bounds.origin;
         (local.x.into(), local.y.into())
     }

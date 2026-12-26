@@ -8,9 +8,9 @@ use std::{
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, MouseButton, NoopTextSystem,
-    Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
-    canvas, div, point, prelude::*, px, size,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
+    NoopTextSystem, Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, Window, canvas, div, point, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
@@ -598,6 +598,44 @@ async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
     cx.simulate_keystrokes("v l l cmd-c");
     assert_eq!(copied(cx), &word[..3]);
+}
+
+#[gpui::test]
+async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let at = point(px(300.0), px(400.0));
+    let under = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (x, y) = view.local(at);
+            let viewport = view.viewport();
+            (viewport.hit(x, y).unwrap(), viewport.scale())
+        })
+    };
+    let (before, scale) = under(cx);
+    for step in 1..=10 {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(10.0))),
+            modifiers: Modifiers::command(),
+            ..Default::default()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (now, larger) = under(cx);
+        assert!(larger > scale, "{step}");
+        assert_eq!(now.page, before.page);
+        assert!((now.x - before.x).abs() < 0.1 && (now.y - before.y).abs() < 0.1);
+        assert!(view.read_with(cx, |view, _| view.is_sharp()), "{step}");
+    }
+    let (_, larger) = under(cx);
+    let drawn = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.drawn_scale(0));
+    let old = drawn(cx).unwrap();
+    wait(cx, |cx| drawn(cx).unwrap() != old).await;
+    assert!((drawn(cx).unwrap() / old - larger / scale).abs() < 0.01);
 }
 
 #[gpui::test]
