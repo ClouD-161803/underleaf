@@ -8,9 +8,9 @@ use std::{
 use gpui::{
     AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context,
     Corners, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas,
-    ease_out_quint, fill, outline, point, px, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window,
+    canvas, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use ui::{
@@ -88,15 +88,19 @@ struct Text {
 }
 
 #[derive(Default)]
-struct Texts(Vec<Option<Text>>);
+struct Texts {
+    pages: Vec<Option<Text>>,
+    revision: usize,
+}
 
 impl PageSource for Texts {
     fn page_count(&self) -> usize {
-        self.0.len()
+        self.pages.len()
     }
 
     fn page_text(&self, page: usize) -> Option<&PageText> {
-        Some(&self.0.get(page)?.as_ref()?.text)
+        let text = self.pages.get(page)?.as_ref()?;
+        (text.revision == self.revision).then_some(&*text.text)
     }
 }
 
@@ -266,7 +270,7 @@ impl PdfView {
         if self.paper.read(cx).revision() != Some(revision) {
             return false;
         }
-        if let Some(slot) = self.texts.0.get_mut(spot.page) {
+        if let Some(slot) = self.texts.pages.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
         self.arrive(spot, cx);
@@ -316,7 +320,7 @@ impl PdfView {
         if self.paper.read(cx).revision() != Some(revision) {
             return;
         }
-        if let Some(slot) = self.texts.0.get_mut(spot.page) {
+        if let Some(slot) = self.texts.pages.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
         self.guard(cx, |this, _| {
@@ -328,7 +332,7 @@ impl PdfView {
         cx.notify();
     }
 
-    fn toggle_follow(&mut self, _: &ToggleFollow, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_follow(&mut self, _: &ToggleFollow, _: &mut Window, cx: &mut Context<Self>) {
         self.follows = !self.follows;
         set_follows(self.follows, cx);
         cx.notify();
@@ -473,10 +477,12 @@ impl PdfView {
                 .map(|size| (size.width, size.height).into())
                 .collect(),
         );
-        if let Some((left, right)) = pdf.text_box {
+        let whole = self.paper.read(cx).target().figure.is_none();
+        if let Some((left, right)) = pdf.text_box.filter(|_| whole) {
             self.view.viewport_mut().set_text_box(left, right);
         }
-        self.texts.0.resize_with(pages, || None);
+        self.texts.pages.resize_with(pages, || None);
+        self.texts.revision = pdf.revision;
     }
 
     fn theme(&self, cx: &App) -> Theme {
@@ -626,7 +632,7 @@ impl PdfView {
             visible.last().map(|page| page.page + 1),
         ];
         for page in around.into_iter().flatten() {
-            if page < self.texts.0.len() {
+            if page < self.texts.pages.len() {
                 let slot = Slot {
                     page,
                     detail: false,
@@ -843,7 +849,7 @@ impl PdfView {
         let Some(pdf) = self.paper.read(cx).pdf().cloned() else {
             return;
         };
-        let known = self.texts.0.get(page).and_then(Option::as_ref);
+        let known = self.texts.pages.get(page).and_then(Option::as_ref);
         if known.is_some_and(|text| text.revision == pdf.revision)
             || self.text_tasks.contains_key(&page)
         {
@@ -858,7 +864,7 @@ impl PdfView {
                     return;
                 };
                 this.text_tasks.remove(&page);
-                if let Some(slot) = this.texts.0.get_mut(page) {
+                if let Some(slot) = this.texts.pages.get_mut(page) {
                     let old = slot.replace(Text {
                         revision: pdf.revision,
                         text: text.clone(),
@@ -900,7 +906,7 @@ impl PdfView {
     }
 
     fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom(1.0 + event.delta, event.position, cx);
+        self.zoom(event.delta.exp(), event.position, cx);
         cx.stop_propagation();
     }
 
@@ -959,9 +965,13 @@ impl PdfView {
         if event.click_count == 2
             && let Some(hit) = hit
         {
-            self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, window, cx);
+            self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, cx);
         }
         cx.notify();
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.pressed = false;
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -989,7 +999,7 @@ impl PdfView {
         let Some(caret) = self.view.caret() else {
             return;
         };
-        let known = self.texts.0.get(caret.page).and_then(Option::as_ref);
+        let known = self.texts.pages.get(caret.page).and_then(Option::as_ref);
         let at = match known {
             Some(known) if self.paper.read(cx).revision() != Some(known.revision) => {
                 let Some(glyph) = known.text.glyphs.get(caret.glyph) else {
@@ -1269,7 +1279,13 @@ impl Render for PdfView {
         let message = match (paper.pdf(), paper.state()) {
             (Some(_), _) => None,
             (None, BuildState::Building) => Some(text::BUILDING.to_string()),
-            (None, _) => Some(paper.fault().unwrap_or(text::NO_PDF).to_string()),
+            (None, state) => {
+                let known = match state {
+                    BuildState::Ready => text::UNREADABLE,
+                    _ => text::NO_PDF,
+                };
+                Some(paper.fault().unwrap_or(known).to_string())
+            }
         };
         v_flex()
             .key_context("UnderleafPdf")
@@ -1295,6 +1311,8 @@ impl Render for PdfView {
                     .on_scroll(cx.listener(Self::scroll))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .map(|this| match message {
                         Some(message) => this.child(

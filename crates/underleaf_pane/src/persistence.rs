@@ -29,7 +29,7 @@ impl Domain for PdfViewDb {
     const MIGRATIONS: &[&str] = &[sql!(
         CREATE TABLE underleaf_pdfs (
             workspace_id INTEGER,
-            item_id INTEGER UNIQUE,
+            item_id INTEGER,
             root BLOB,
             place TEXT,
             PRIMARY KEY(workspace_id, item_id),

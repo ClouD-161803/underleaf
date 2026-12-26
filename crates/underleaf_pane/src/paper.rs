@@ -84,7 +84,7 @@ pub struct Paper {
     state: BuildState,
     options: Options,
     dark: Option<bool>,
-    running: bool,
+    started: Option<SystemTime>,
     told_in_place: bool,
     revision: usize,
     cancel: Cancel,
@@ -174,7 +174,7 @@ impl Paper {
             state: BuildState::Building,
             options: Options::default(),
             dark,
-            running: false,
+            started: None,
             told_in_place: false,
             revision: 0,
             cancel: Cancel::default(),
@@ -280,7 +280,7 @@ impl Paper {
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
-        self.running = true;
+        self.started = Some(SystemTime::now());
         self.fault = None;
         self.cancel.cancel();
         self.cancel = Cancel::default();
@@ -312,6 +312,22 @@ impl Paper {
             })
             .ok();
         }));
+    }
+
+    pub fn build_saved(&mut self, saved: &[PathBuf], cx: &mut Context<Self>) {
+        let runs = self.state == BuildState::Building && self.started.is_some();
+        if !runs || self.misses(saved) {
+            self.build(cx);
+        }
+    }
+
+    fn misses<'a>(&self, sources: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        self.started.is_some_and(|started| {
+            sources.into_iter().any(|path| {
+                let written = path.metadata().and_then(|data| data.modified());
+                written.map_or(true, |written| written > started)
+            })
+        })
     }
 
     fn finish(&mut self, outcome: Outcome, pdf: Option<Pdf>, cx: &mut Context<Self>) {
@@ -406,11 +422,12 @@ impl Paper {
             .filter(|path| path.starts_with(folder))
             .collect();
         let edited = paths.iter().any(|path| is_source(path));
+        let sources = paths.iter().filter(|path| is_source(path));
         if self.state != BuildState::Building && !paths.is_empty() {
             if edited || self.fault.is_none() {
                 self.check(cx);
             }
-        } else if self.state == BuildState::Building && edited && self.running {
+        } else if self.state == BuildState::Building && self.misses(sources) {
             self.build(cx);
         }
     }

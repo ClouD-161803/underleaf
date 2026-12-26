@@ -4,6 +4,7 @@ pub const FIT_TEXT: &str = "Fit text to width";
 pub const FIT_PAGE: &str = "Fit page to window";
 pub const BUILDING: &str = "Building the PDF.";
 pub const NO_PDF: &str = "The build failed and did not produce a PDF. Press g l to open the log.";
+pub const UNREADABLE: &str = "The build has ended, but its PDF could not be read.";
 pub const FAULT: &str =
     "The build stopped after an internal error. Check Zed's log and try recompiling.";
 pub const PAPER: &str = "Show full paper";

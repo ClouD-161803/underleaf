@@ -15,7 +15,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use editor::{Editor, EditorEvent, MultiBufferOffsetUtf16, SelectMode, ToPoint as _};
+use editor::{
+    AnchorRangeExt as _, Editor, EditorEvent, MultiBufferOffsetUtf16, SelectMode,
+    SelectionEffects, ToPoint as _,
+};
 use gpui::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
     Task, TaskExt as _, Window, actions,
@@ -118,8 +121,8 @@ fn watch_workspace(
     .detach();
     let project = workspace.project().clone();
     cx.subscribe_in(&project, window, |_, project, event, window, cx| {
-        if adds_folder(project.read(cx), event, cx) {
-            open_paper_folder(window, cx);
+        if let Some(folder) = added_folder(project.read(cx), event, cx) {
+            open_paper_folder(Some(folder), window, cx);
         }
     })
     .detach();
@@ -129,23 +132,25 @@ fn watch_workspace(
         }
     })
     .detach();
-    open_paper_folder(window, cx);
+    open_paper_folder(None, window, cx);
 }
 
-fn adds_folder(project: &Project, event: &project::Event, cx: &App) -> bool {
+fn added_folder(project: &Project, event: &project::Event, cx: &App) -> Option<PathBuf> {
     let project::Event::WorktreeAdded(worktree) = event else {
-        return false;
+        return None;
     };
-    project
-        .worktree_for_id(*worktree, cx)
-        .is_some_and(|worktree| worktree.read(cx).is_visible())
+    let worktree = project.worktree_for_id(*worktree, cx)?;
+    let worktree = worktree.read(cx);
+    worktree
+        .is_visible()
+        .then(|| worktree.abs_path().to_path_buf())
 }
 
 fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Editor>) {
     let Some(window) = window else {
         return;
     };
-    let mut reported = None;
+    let mut pressed = None;
     let mut _following = None;
     cx.subscribe_in(
         &cx.entity(),
@@ -164,20 +169,20 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                 Some(SelectMode::Word(word)) => Some(word),
                 _ => None,
             };
-            if word == reported {
-                return;
-            }
-            reported = word.clone();
-            let Some(word) = word else {
+            let released = std::mem::replace(&mut pressed, word);
+            let (None, Some(word)) = (&pressed, released) else {
                 return;
             };
-            if tex_path(editor, cx).is_none() {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let selected = editor.selections.newest_anchor().range();
+            if selected.to_offset(&snapshot) != word.to_offset(&snapshot)
+                || tex_path(editor, cx).is_none()
+            {
                 return;
             }
             let Some(workspace) = editor.workspace() else {
                 return;
             };
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
             let point = editor
                 .character_index_for_point(window.mouse_position(), window, cx)
                 .map(|offset| {
@@ -190,6 +195,12 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
                     if shown_view(workspace, cx).is_some() {
+                        editor.update(cx, |editor, cx| {
+                            let effects = SelectionEffects::no_scroll();
+                            editor.change_selections(effects, window, cx, |selections| {
+                                selections.select_ranges([point..point])
+                            });
+                        });
                         jump_to_pdf(workspace, editor, point, window, cx);
                     }
                 });
@@ -306,7 +317,26 @@ fn guarded<T: Send + 'static>(
     cx.background_spawn(async move { shield::run(work).flatten() })
 }
 
-fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
+fn find_paper(
+    folders: Vec<PathBuf>,
+    source: Option<&Path>,
+    home: &Path,
+) -> Option<(PathBuf, bool)> {
+    let home = home.canonicalize().ok()?;
+    let folder = folders
+        .into_iter()
+        .filter_map(|folder| folder.canonicalize().ok())
+        .find(|folder| *folder != home && folder.starts_with(&home))?;
+    let source = source.filter(|source| {
+        source
+            .canonicalize()
+            .is_ok_and(|source| source.starts_with(&folder))
+    });
+    let root = build::find_root(source.unwrap_or(&folder), None)?;
+    Some((root, source.is_some()))
+}
+
+fn open_paper_folder(added: Option<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) {
     cx.spawn_in(window, async move |workspace, cx| {
         loop {
             cx.background_executor().timer(SETTLE).await;
@@ -315,13 +345,17 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
             }
         }
         let home = util::paths::home_dir().join(PAPERS);
-        let mut known: Option<(Option<PathBuf>, PathBuf)> = None;
-        let (source, root) = loop {
+        let mut known: Option<(Option<PathBuf>, (PathBuf, bool))> = None;
+        let (root, has_source) = loop {
             let (folders, source, shown) = workspace.read_with(cx, |workspace, cx| {
-                let folders: Vec<PathBuf> = workspace
-                    .visible_worktrees(cx)
-                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                    .collect();
+                let folders: Vec<PathBuf> = match &added {
+                    _ if !workspace.project().read(cx).is_local() => Vec::new(),
+                    Some(added) => vec![added.clone()],
+                    None => workspace
+                        .visible_worktrees(cx)
+                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                        .collect(),
+                };
                 let source = workspace
                     .items_of_type::<Editor>(cx)
                     .find_map(|editor| tex_path(editor.read(cx), cx));
@@ -331,25 +365,19 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
             if shown {
                 return Ok(());
             }
-            if let Some(known) = known.take_if(|(at, _)| *at == source) {
-                break known;
+            if let Some((_, found)) = known.take_if(|(at, _)| *at == source) {
+                break found;
             }
             let (home, opened) = (home.clone(), source.clone());
-            let root = cx.background_spawn(async move {
-                let home = home.canonicalize().ok()?;
-                let folder = folders.into_iter().find(|folder| {
-                    folder
-                        .canonicalize()
-                        .is_ok_and(|folder| folder != home && folder.starts_with(&home))
-                })?;
-                shield::run(|| build::find_root(&opened.unwrap_or(folder), None)).flatten()
+            let found = cx.background_spawn(async move {
+                shield::run(|| find_paper(folders, opened.as_deref(), &home)).flatten()
             });
-            let Some(root) = root.await else {
+            let Some(found) = found.await else {
                 return Ok(());
             };
-            known = Some((source, root));
+            known = Some((source, found));
         };
-        if source.is_none() {
+        if !has_source {
             let open = workspace.update_in(cx, |workspace, window, cx| {
                 workspace.open_abs_path(root.clone(), Default::default(), window, cx)
             })?;
@@ -448,6 +476,9 @@ fn open_pdf(
         return;
     }
     let path = active_tex(workspace, cx).or_else(|| {
+        if !workspace.project().read(cx).is_local() {
+            return None;
+        }
         let worktree = workspace.visible_worktrees(cx).next()?;
         Some(worktree.read(cx).abs_path().to_path_buf())
     });
@@ -502,6 +533,10 @@ fn save_and_build(
                     .is_some_and(|path| path.starts_with(folder) && is_source(&path))
         })
         .collect();
+    let saved: Vec<_> = unsaved
+        .iter()
+        .filter_map(|editor| file_path(editor.read(cx), cx))
+        .collect();
     let saves: Vec<_> = unsaved
         .into_iter()
         .map(|editor| {
@@ -514,7 +549,7 @@ fn save_and_build(
         for save in saves {
             save.await.log_err();
         }
-        paper.update(cx, |paper, cx| paper.build(cx));
+        paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
     })
     .detach();
 }
@@ -534,6 +569,11 @@ fn cursor(editor: &Entity<Editor>, cx: &mut App) -> Point {
     })
 }
 
+fn version(editor: &Entity<Editor>, cx: &App) -> Option<impl PartialEq + use<>> {
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    Some(buffer.read(cx).version())
+}
+
 fn jump_to_pdf(
     workspace: &mut Workspace,
     editor: Entity<Editor>,
@@ -545,7 +585,7 @@ fn jump_to_pdf(
         return;
     };
     let text = editor.read(cx).text(cx);
-    let start = cursor(&editor, cx);
+    let start = (cursor(&editor, cx), version(&editor, cx));
     let position = Position {
         line: point.row,
         column: point.column,
@@ -571,8 +611,9 @@ fn jump_to_pdf(
             };
             let done = workspace.update_in(cx, |workspace, window, cx| {
                 if *view.read(cx).paper() != paper
-                    || workspace.active_item_as::<Editor>(cx).as_ref() != Some(&editor)
-                    || cursor(&editor, cx) != start
+                    || shown_view(workspace, cx).as_ref() != Some(&view)
+                    || !editor.focus_handle(cx).is_focused(window)
+                    || (cursor(&editor, cx), version(&editor, cx)) != start
                 {
                     return true;
                 }
@@ -715,7 +756,7 @@ fn open_beside(
     let project_path =
         Workspace::project_path_for_path(workspace.project().clone(), &path, false, cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let (_, project_path) = project_path.await?;
+        let (_worktree, project_path) = project_path.await?;
         workspace
             .update_in(cx, |workspace, window, cx| {
                 let pane = pane.map(|pane| pane.downgrade());
