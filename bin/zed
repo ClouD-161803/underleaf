@@ -1,0 +1,136 @@
+#!/bin/zsh
+emulate zsh
+setopt err_exit pipe_fail no_unset
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+tag=v1.33.0
+root=${0:A:h:h}
+zed=$root/build/zed
+target=${${CARGO_TARGET_DIR:-$zed/target}:a}
+work=$(mktemp -d)
+trap 'rm -rf $work' EXIT
+trap 'rm -rf $work; exit 130' INT TERM HUP
+
+fail() { print -ru2 -- $1; exit 1 }
+
+patched_tree() {
+  local -x GIT_INDEX_FILE=$work/index
+  git -C $1 read-tree $tag
+  local patch
+  for patch in $root/patches/zed/*.patch(N); do
+    git -C $1 apply --cached --whitespace=nowarn $patch
+  done
+  git -C $1 write-tree
+}
+
+prepare_source() {
+  [[ -e $zed/.git ]] || git -c advice.detachedHead=false clone --depth 1 --branch $tag \
+    ${UNDERLEAF_ZED_URL:-https://github.com/zed-industries/zed.git} $zed
+  local tree=$(patched_tree $zed) current=$(git -C $zed write-tree) clean=1
+  local changed=(${(0)"$(git -C $zed diff --name-only -z)"})
+  (( ! $#changed )) || git -C $zed diff --quiet $tree -- $changed || clean=0
+  if (( clean && ! $#changed )) && [[ $current == $tree ]]; then
+    git -C $zed update-ref refs/underleaf/tree $tree
+    return
+  fi
+  local applied=$(git -C $zed rev-parse -q --verify refs/underleaf/tree || git -C $zed rev-parse "$tag^{tree}")
+  if (( ! clean )) || [[ $current != $applied ]] || git -C $zed symbolic-ref -q HEAD >/dev/null; then
+    fail "$zed has changes not in patches/zed, so nothing was built. Save those changes or delete $zed, then run the command again."
+  fi
+  git -C $zed read-tree --reset -u $tree || exit
+  git -C $zed update-ref refs/underleaf/tree $tree
+}
+
+build() {
+  path+=(~/.cargo/bin)
+  (( $+commands[cargo] )) || fail "Rust (cargo) was not found. Install it from rustup.rs and run the command again."
+  (cd $zed && { unset -m 'ZED_*' || true } && CARGO_TARGET_DIR=$target CARGO_PROFILE_RELEASE_FAST_DEBUG=false \
+    ZED_UPDATE_EXPLANATION="This Zed is updated by building underleaf again." \
+    cargo build --locked --profile release-fast -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders) || exit
+}
+
+bundle() {
+  local app=$1/Zed.app resources=$zed/crates/zed/resources
+  rm -rf $app
+  mkdir -p $app/Contents/{MacOS,Resources} $work/Zed.iconset
+  cp $target/release-fast/{zed,cli} $app/Contents/MacOS/
+  cp $resources/Document.icns $app/Contents/Resources/
+  cp $resources/app-icon.png $work/Zed.iconset/icon_512x512.png
+  cp $resources/app-icon@2x.png $work/Zed.iconset/icon_512x512@2x.png
+  iconutil -c icns $work/Zed.iconset -o $app/Contents/Resources/Zed.icns
+  {
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleDevelopmentRegion</key>
+<string>English</string>
+<key>CFBundleDisplayName</key>
+<string>Zed</string>
+<key>CFBundleExecutable</key>
+<string>zed</string>
+<key>CFBundleIconFile</key>
+<string>Zed.icns</string>
+<key>CFBundleIdentifier</key>
+<string>dev.zed.Zed</string>
+<key>CFBundleInfoDictionaryVersion</key>
+<string>6.0</string>
+<key>CFBundleName</key>
+<string>Zed</string>
+<key>CFBundlePackageType</key>
+<string>APPL</string>
+<key>CFBundleShortVersionString</key>
+<string>${tag#v}</string>
+<key>CFBundleURLTypes</key>
+<array>
+<dict>
+<key>CFBundleTypeRole</key>
+<string>Viewer</string>
+<key>CFBundleURLName</key>
+<string>Zed</string>
+<key>CFBundleURLSchemes</key>
+<array>
+<string>zed</string>
+</array>
+</dict>
+</array>
+<key>CFBundleVersion</key>
+<string>$(date -u +%Y%m%d.%H%M%S)</string>
+<key>LSApplicationCategoryType</key>
+<string>public.app-category.developer-tools</string>
+<key>LSMinimumSystemVersion</key>
+<string>12.0</string>
+<key>NSHighResolutionCapable</key>
+<true/>
+<key>UnderleafCommit</key>
+<string>$(git -C $root rev-parse HEAD)</string>
+PLIST
+    cat $resources/info/*.plist
+    print '</dict>\n</plist>'
+  } > $app/Contents/Info.plist
+  plutil -lint -s $app/Contents/Info.plist
+  codesign --force --deep --sign - $app 2>$work/codesign.log || fail "$(<$work/codesign.log)"
+  codesign --verify --deep --strict $app
+}
+
+case ${1:-} in
+  tree)
+    source=${2:-${"$(git -C $root rev-parse --path-format=absolute --git-common-dir)":h}/build/zed}
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git -C $source rev-parse --path-format=absolute --git-path objects)
+    export GIT_OBJECT_DIRECTORY=$work/objects
+    mkdir $GIT_OBJECT_DIRECTORY
+    patched_tree $source
+    ;;
+  source)
+    prepare_source
+    ;;
+  app)
+    prepare_source
+    build
+    bundle ${2:-$root/build}
+    ;;
+  *)
+    print -u2 "usage: bin/zed tree [source] | source | app [folder]"
+    exit 64
+    ;;
+esac
