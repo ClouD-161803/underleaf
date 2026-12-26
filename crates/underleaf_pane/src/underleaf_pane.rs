@@ -21,7 +21,7 @@ use gpui::{
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
 use underleaf::{
-    build,
+    build, shield,
     synctex::{Origin, Position},
 };
 use util::ResultExt as _;
@@ -60,6 +60,7 @@ const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
 
 pub fn init(cx: &mut App) {
+    shield::install(|info| log::error!("{info}"));
     register_serializable_item::<PdfView>(cx);
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_double_clicks).detach();
@@ -197,7 +198,14 @@ fn find_root(workspace: &Workspace, path: PathBuf, cx: &App) -> Task<Option<Path
     let shown = workspace
         .item_of_type::<PdfView>(cx)
         .map(|view| view.read(cx).paper().read(cx).root().to_path_buf());
-    cx.background_spawn(async move { build::find_root(&path, shown.as_deref()) })
+    guarded(cx, move || build::find_root(&path, shown.as_deref()))
+}
+
+fn guarded<T: Send + 'static>(
+    cx: &App,
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Task<Option<T>> {
+    cx.background_spawn(async move { shield::run(work).flatten() })
 }
 
 fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
@@ -228,7 +236,7 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
                         .canonicalize()
                         .is_ok_and(|folder| folder != home && folder.starts_with(&home))
                 })?;
-                build::find_root(&opened.unwrap_or(folder), None)
+                shield::run(|| build::find_root(&opened.unwrap_or(folder), None)).flatten()
             })
             .await;
         let Some(root) = root else {

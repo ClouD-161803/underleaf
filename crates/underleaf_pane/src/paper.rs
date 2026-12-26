@@ -17,13 +17,14 @@ use underleaf::{
     build::{self, Cancel, Finding, Options, Outcome, Target},
     page::PageText,
     pdf::Document,
+    shield,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
     view::compute_text_box,
 };
 use util::ResultExt as _;
 use worktree::PathChange;
 
-use crate::diagnostics::Panel;
+use crate::{diagnostics::Panel, guarded, text};
 
 const TEXT_PAGES: usize = 8;
 const GENERATED: &[&str] = &["-blx.bib", "Notes.bib"];
@@ -107,11 +108,11 @@ impl Paper {
             .log_err()
             .flatten()
             .and_then(|dark| dark.parse().ok());
-        let first = cx.background_spawn({
+        let first = guarded(cx, {
             let target = target.clone();
-            async move {
+            move || {
                 let outcome = target.last()?;
-                let pdf = load(&outcome, None);
+                let pdf = shield::run(|| load(&outcome, None)).flatten();
                 Some((outcome, pdf, target.stale()))
             }
         });
@@ -267,18 +268,21 @@ impl Paper {
         let cancel = self.cancel.clone();
         let options = self.options.clone();
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
-        let build = cx.background_spawn(async move {
-            let outcome = target.build(&options, &cancel)?;
-            let pdf = load(&outcome, seen);
-            anyhow::Ok((outcome, pdf))
+        let build = guarded(cx, move || {
+            Some(target.build(&options, &cancel).map(|outcome| {
+                let pdf = shield::run(|| load(&outcome, seen)).flatten();
+                (outcome, pdf)
+            }))
         });
         self.work = Some(cx.spawn(async move |this, cx| {
             let result = build.await;
             this.update(cx, |this, cx| match result {
-                Ok((outcome, pdf)) => this.finish(outcome, pdf, cx),
-                Err(error) => {
-                    log::error!("{error:#}");
-                    let fault = error.to_string();
+                Some(Ok((outcome, pdf))) => this.finish(outcome, pdf, cx),
+                failed => {
+                    let fault = failed
+                        .and_then(Result::err)
+                        .map_or(text::FAULT.into(), |error| error.to_string());
+                    log::error!("{fault}");
                     this.fault = Some(fault.clone());
                     this.set_state(BuildState::Failed, cx);
                     cx.emit(PaperEvent::Broken(fault));
@@ -321,9 +325,9 @@ impl Paper {
             return;
         }
         let target = self.target.clone();
-        let stale = cx.background_spawn(async move { target.stale() });
+        let stale = guarded(cx, move || Some(target.stale()));
         self.check = Some(cx.spawn(async move |this, cx| {
-            let stale = stale.await;
+            let stale = stale.await.unwrap_or(false);
             this.update(cx, |this, cx| {
                 this.check = None;
                 if stale && this.state != BuildState::Building {
@@ -375,7 +379,7 @@ impl Paper {
         let Some(pdf) = self.pdf.clone() else {
             return Task::ready(None);
         };
-        cx.background_spawn(async move {
+        guarded(cx, move || {
             let source = Source {
                 path: &path,
                 position,
@@ -399,12 +403,11 @@ impl Paper {
 
     pub fn track(&self, origin: Origin, text: String, cx: &App) -> Task<Position> {
         let sync = self.pdf.as_ref().and_then(|pdf| pdf.sync.clone());
-        cx.background_spawn(async move {
-            match sync {
-                Some(sync) => sync.track(&origin.path, origin.position, &text),
-                None => origin.position,
-            }
-        })
+        let known = origin.position;
+        let tracked = guarded(cx, move || {
+            Some(sync?.track(&origin.path, origin.position, &text))
+        });
+        cx.background_spawn(async move { tracked.await.unwrap_or(known) })
     }
 
     pub fn inverse(&self, page: usize, at: At, cx: &App) -> Task<Option<Origin>> {
@@ -418,8 +421,8 @@ impl Paper {
                 roots.extend(worktrees.map(|worktree| worktree.read(cx).abs_path().to_path_buf()));
             }
         }
-        cx.background_spawn(async move {
-            let text = pdf.document.text(page).await.ok()?;
+        guarded(cx, move || {
+            let text = pdf.document.text(page).wait().ok()?;
             pdf.sync?.inverse(page, &text, at, &roots)
         })
     }

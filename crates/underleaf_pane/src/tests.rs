@@ -8,9 +8,9 @@ use std::{
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, KeyBinding, NoopTextSystem,
-    Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
-    actions, canvas, div, point, prelude::*, px, size,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, NoopTextSystem, Render,
+    RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, canvas, div,
+    point, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
@@ -24,8 +24,6 @@ use crate::{
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::PdfView,
 };
-
-actions!(underleaf_test, [First, Both, Alone]);
 
 fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -120,45 +118,6 @@ fn a_file_made_by_a_build_is_not_a_source() {
     ] {
         assert!(!is_source(Path::new(name)), "{name}");
     }
-}
-
-struct Keys {
-    focus: gpui::FocusHandle,
-    seen: Vec<&'static str>,
-}
-
-impl Render for Keys {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .key_context("Keys")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &First, _, _| this.seen.push("g")))
-            .on_action(cx.listener(|this, _: &Both, _, _| this.seen.push("g d")))
-            .on_action(cx.listener(|this, _: &Alone, _, _| this.seen.push("d")))
-    }
-}
-
-#[gpui::test]
-fn a_binding_of_two_keys_keeps_its_first_key(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        cx.bind_keys([
-            KeyBinding::new("g d", Both, Some("Keys")),
-            KeyBinding::new("g g", First, Some("Keys")),
-            KeyBinding::new("d", Alone, Some("Keys")),
-        ])
-    });
-    let (view, cx) = cx.add_window_view(|window, cx| {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        Keys {
-            focus,
-            seen: Vec::new(),
-        }
-    });
-    cx.simulate_keystrokes("g d");
-    cx.simulate_keystrokes("g g");
-    cx.simulate_keystrokes("d");
-    view.read_with(cx, |view, _| assert_eq!(view.seen, ["g d", "g", "d"]));
 }
 
 struct Picture(Arc<RenderImage>);

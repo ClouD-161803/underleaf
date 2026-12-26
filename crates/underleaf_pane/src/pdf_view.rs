@@ -19,6 +19,7 @@ use ui::{
 use underleaf::{
     page::{PageText, Rect},
     pdf::{Bitmap, Palette, RenderRequest, Theme},
+    shield,
     synctex::{At, Spot},
     view::{Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage},
 };
@@ -117,6 +118,7 @@ struct Circle {
     radius: Pixels,
 }
 
+#[derive(Default)]
 struct Frames {
     below: Layer,
     above: Option<(Layer, Circle)>,
@@ -180,9 +182,26 @@ impl PdfView {
         };
         this.load(cx);
         if let Some(place) = place {
-            this.view.viewport_mut().restore(place);
+            this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         this
+    }
+
+    fn guard<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) -> T,
+    ) -> Option<T> {
+        let result = shield::run(|| work(self, cx));
+        if result.is_none() {
+            self.view = View::new(Vec::new());
+            self.waiting = None;
+            self.unseen = None;
+            if shield::run(|| self.fill(cx)).is_none() {
+                self.view = View::new(Vec::new());
+            }
+        }
+        result
     }
 
     pub fn paper(&self) -> &Entity<Paper> {
@@ -190,7 +209,7 @@ impl PdfView {
     }
 
     pub fn place(&self) -> Place {
-        self.view.viewport().place()
+        shield::run(|| self.view.viewport().place()).unwrap_or_default()
     }
 
     pub fn set_paper(&mut self, paper: Entity<Paper>, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,8 +233,8 @@ impl PdfView {
             window.drop_image(shown.image).log_err();
         }
         self.load(cx);
-        if let Some(place) = self.places.get(self.paper.read(cx).root()) {
-            self.view.viewport_mut().restore(*place);
+        if let Some(place) = self.places.get(self.paper.read(cx).root()).copied() {
+            self.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         cx.emit(PdfViewEvent::TitleChanged);
         cx.notify();
@@ -235,18 +254,20 @@ impl PdfView {
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
-        if self.view.viewport().window_size().width > 0.0 {
-            self.view.viewport_mut().reveal(spot.page, spot.rect);
-        } else {
-            self.unseen = Some(spot);
-        }
-        if let Some(glyph) = spot.glyph {
-            let caret = Caret {
-                page: spot.page,
-                glyph,
-            };
-            self.view.set_caret(caret, &self.texts);
-        }
+        self.guard(cx, |this, _| {
+            if this.view.viewport().window_size().width > 0.0 {
+                this.view.viewport_mut().reveal(spot.page, spot.rect);
+            } else {
+                this.unseen = Some(spot);
+            }
+            if let Some(glyph) = spot.glyph {
+                let caret = Caret {
+                    page: spot.page,
+                    glyph,
+                };
+                this.view.set_caret(caret, &this.texts);
+            }
+        });
         self.finish(CommandOutcome::Done, Waiting::Arrive(spot), cx);
     }
 
@@ -255,8 +276,10 @@ impl PdfView {
     }
 
     fn run(&mut self, command: Command, cx: &mut Context<Self>) {
-        let outcome = self.view.run(command, &self.texts);
-        self.finish(outcome, Waiting::Command(command), cx);
+        let outcome = self.guard(cx, |this, _| this.view.run(command, &this.texts));
+        if let Some(outcome) = outcome {
+            self.finish(outcome, Waiting::Command(command), cx);
+        }
     }
 
     fn finish(&mut self, outcome: CommandOutcome, waiting: Waiting, cx: &mut Context<Self>) {
@@ -302,8 +325,8 @@ impl PdfView {
             return Some(caret.page);
         }
         let viewport = self.view.viewport();
-        viewport
-            .hit(0.0, viewport.window_size().height / 2.0)
+        shield::run(|| viewport.hit(0.0, viewport.window_size().height / 2.0))
+            .flatten()
             .map(|hit| hit.page)
     }
 
@@ -327,6 +350,10 @@ impl PdfView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.guard(cx, Self::fill);
+    }
+
+    fn fill(&mut self, cx: &mut Context<Self>) {
         self.text_tasks.clear();
         let Some(pdf) = self.paper.read(cx).pdf() else {
             return;
@@ -712,7 +739,7 @@ impl PdfView {
 
     fn zoom(&mut self, factor: f32, position: Point<Pixels>, cx: &mut Context<Self>) {
         let (x, y) = self.local(position);
-        self.view.viewport_mut().zoom_at(factor, x, y);
+        self.guard(cx, |this, _| this.view.viewport_mut().zoom_at(factor, x, y));
         self.settle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update(cx, |this, cx| {
@@ -756,9 +783,11 @@ impl PdfView {
             }
             Gesture::Scroll => {
                 let (x, y) = (f32::from(delta.x), f32::from(delta.y));
-                let viewport = self.view.viewport_mut();
-                let sideways = viewport.mode() == Mode::Free && x.abs() > y.abs() * 0.5;
-                viewport.scroll_by(if sideways { -x } else { 0.0 }, -y);
+                self.guard(cx, |this, _| {
+                    let viewport = this.view.viewport_mut();
+                    let sideways = viewport.mode() == Mode::Free && x.abs() > y.abs() * 0.5;
+                    viewport.scroll_by(if sideways { -x } else { 0.0 }, -y);
+                });
                 self.place_changed(cx);
                 cx.notify();
             }
@@ -769,11 +798,18 @@ impl PdfView {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local(event.position);
-        if let Err(page) = self.view.click(x, y, &self.texts) {
+        let clicked = self.guard(cx, |this, _| {
+            let clicked = this.view.click(x, y, &this.texts);
+            (clicked, this.view.viewport().hit(x, y))
+        });
+        let Some((clicked, hit)) = clicked else {
+            return;
+        };
+        if let Err(page) = clicked {
             self.request_text(page, cx);
         }
         if event.click_count == 2
-            && let Some(hit) = self.view.viewport().hit(x, y)
+            && let Some(hit) = hit
         {
             self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, window, cx);
         }
@@ -827,7 +863,7 @@ impl PdfView {
     }
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.view.viewport_mut().set_mode(mode);
+        self.guard(cx, |this, _| this.view.viewport_mut().set_mode(mode));
         self.place_changed(cx);
         cx.notify();
     }
@@ -1052,7 +1088,10 @@ impl Render for PdfView {
                         None => this.child(
                             canvas(
                                 move |bounds, window, cx| {
-                                    view.update(cx, |view, cx| view.layout(bounds, window, cx))
+                                    view.update(cx, |view, cx| {
+                                        view.guard(cx, |view, cx| view.layout(bounds, window, cx))
+                                            .unwrap_or_default()
+                                    })
                                 },
                                 paint,
                             )
