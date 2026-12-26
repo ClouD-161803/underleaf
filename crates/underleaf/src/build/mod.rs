@@ -94,9 +94,10 @@ pub struct Target {
 }
 
 pub fn paper(root: &Path) -> Target {
-    let cache = std::env::var_os("UNDERLEAF_CACHE").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::home_dir().unwrap_or_default().join("Library/Caches/underleaf")
-    });
+    let given = std::env::var_os("UNDERLEAF_CACHE").map(PathBuf::from).filter(|cache| cache.is_absolute());
+    let cache = given
+        .or_else(|| source::home().map(|home| home.join("Library/Caches/underleaf")))
+        .unwrap_or_else(|| std::env::temp_dir().join("underleaf"));
     Target { root: source::clean(root), figure: None, cache }
 }
 
@@ -131,7 +132,8 @@ impl Target {
 }
 
 pub fn save_copy(pdf: &Path, root: &Path) -> std::io::Result<PathBuf> {
-    save_copy_to(pdf, root, &std::env::home_dir().unwrap_or_default().join("Downloads"))
+    let home = source::home().ok_or(std::io::ErrorKind::NotFound)?;
+    save_copy_to(pdf, root, &home.join("Downloads"))
 }
 
 fn save_copy_to(pdf: &Path, root: &Path, folder: &Path) -> std::io::Result<PathBuf> {

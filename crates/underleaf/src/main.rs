@@ -39,7 +39,7 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
             arg => path = PathBuf::from(arg),
         }
     }
-    let Some(root) = build::find_root(&path, None) else { return fail("no root document") };
+    let Some(root) = build::find_root(&path, None) else { return fail("no root document", json) };
     let target = build::paper(&root);
     let result = if run {
         LazyLock::force(&CANCEL);
@@ -48,12 +48,12 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
         }
         match target.build(&options, &CANCEL) {
             Ok(outcome) => outcome,
-            Err(error) => return fail(&error.to_string()),
+            Err(error) => return fail(&error.to_string(), json),
         }
     } else {
         match target.last() {
             Some(outcome) => outcome,
-            None => return fail(if target.building() { "building" } else { "not built" }),
+            None => return fail(if target.building() { "building" } else { "not built" }, json),
         }
     };
     let (building, stale) = (target.building(), target.stale());
@@ -68,8 +68,12 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
     if result.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn fail(message: &str) -> ExitCode {
-    eprintln!("{message}");
+fn fail(message: &str, json: bool) -> ExitCode {
+    if json {
+        println!("{:#}", serde_json::json!({ "error": message }));
+    } else {
+        eprintln!("{message}");
+    }
     ExitCode::from(2)
 }
 

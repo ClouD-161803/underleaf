@@ -27,6 +27,10 @@ pub fn real(path: &Path) -> PathBuf {
     }
 }
 
+pub fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| home.is_absolute())
+}
+
 pub fn read(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -147,9 +151,170 @@ pub fn utf16(text: &str) -> u32 {
     text.encode_utf16().count() as u32
 }
 
+const RAW: &[&str] = &[
+    "comment", "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim", "lstlisting", "minted",
+    "filecontents", "filecontents*",
+];
+
+fn word(text: &str) -> &str {
+    let rest = text.strip_prefix('\\').unwrap_or("");
+    &rest[..rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()).len()]
+}
+
+fn end_of_line(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |end| at + end)
+}
+
+fn step(text: &str, at: usize) -> usize {
+    let mut chars = text[at..].chars();
+    let first = chars.next();
+    let second = if first == Some('\\') { chars.next() } else { None };
+    at + first.map_or(1, char::len_utf8) + second.map_or(0, char::len_utf8)
+}
+
+fn end_of_false(text: &str, mut at: usize) -> usize {
+    let mut depth = 1;
+    while at < text.len() {
+        if text[at..].starts_with('%') {
+            at = end_of_line(text, at);
+            continue;
+        }
+        let word = word(&text[at..]);
+        match word {
+            "fi" => depth -= 1,
+            "else" if depth == 1 => depth = 0,
+            "iff" | "ifthenelse" => {}
+            word if word.starts_with("if") => depth += 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return at + 1 + word.len();
+        }
+        at = if word.is_empty() { step(text, at) } else { at + 1 + word.len() };
+    }
+    text.len()
+}
+
+fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
+    let rest = &text[at..];
+    if rest.starts_with('%') {
+        return Some((at, end_of_line(text, at)));
+    }
+    if rest.starts_with("\\end{document}") {
+        return Some((at + 14, text.len()));
+    }
+    match word(rest) {
+        "iffalse" => Some((at, end_of_false(text, at + 8))),
+        "verb" => {
+            let from = at + 5 + rest[5..].starts_with('*') as usize;
+            let mark = text[from..].chars().next()?;
+            let line = &text[from + mark.len_utf8()..end_of_line(text, from).max(from + mark.len_utf8())];
+            Some((from, from + mark.len_utf8() + line.find(mark)?))
+        }
+        "begin" => {
+            let (name, len) = group(&rest[6..], b'{', b'}')?;
+            let mut from = at + 6 + len;
+            if !RAW.contains(&name.as_str()) {
+                return None;
+            }
+            if let Some((_, len)) = group(&text[from..], b'[', b']') {
+                from += len;
+            }
+            Some((from, text[from..].find(&format!("\\end{{{name}}}")).map_or(text.len(), |end| from + end)))
+        }
+        _ => None,
+    }
+}
+
+pub fn live(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        if let Some((from, to)) = dead(text, at) {
+            out.push_str(&text[at..from]);
+            out.extend(text[from..to].bytes().map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
+            at = to.max(at + 1);
+            continue;
+        }
+        let next = step(text, at);
+        out.push_str(&text[at..next]);
+        at = next;
+    }
+    out
+}
+
+fn option_label(text: &str, base: usize) -> Option<(usize, String)> {
+    let mut from = 0;
+    while let Some(next) = text[from..].find("label") {
+        let at = from + next;
+        from = at + 5;
+        if text[..at].ends_with(|c: char| c.is_ascii_alphabetic() || c == '\\') {
+            continue;
+        }
+        let Some(value) = text[from..].trim_start().strip_prefix('=') else { continue };
+        let value = value.trim_start().trim_start_matches('{').trim_start();
+        let key = value[..value.find([',', '}', ']']).unwrap_or(value.len())].trim_end();
+        return Some((base + text.len() - value.len(), key.to_string()));
+    }
+    None
+}
+
+pub fn labels(live: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < live.len() {
+        let name = word(&live[at..]);
+        if !matches!(name, "label" | "begin" | "lstinputlisting") {
+            at = step(live, at);
+            continue;
+        }
+        at += 1 + name.len();
+        let mut from = at;
+        loop {
+            from += live[from..].len() - live[from..].trim_start().len();
+            if let Some((text, len)) = group(&live[from..], b'[', b']') {
+                out.extend(option_label(&text, from + 1).filter(|_| name != "label"));
+                from += len;
+            } else if let Some((text, len)) = group(&live[from..], b'{', b'}') {
+                if name == "label" {
+                    out.push((from + 1 + text.len() - text.trim_start().len(), text.trim().to_string()));
+                    break;
+                }
+                from += len;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn left_open(live: &str, open: &str) -> Vec<u32> {
+    let close = if open == "{" { "}".to_string() } else { open.replace("\\begin", "\\end") };
+    let mut stack = Vec::new();
+    let mut line = 1;
+    let mut at = 0;
+    while at < live.len() {
+        let rest = &live[at..];
+        if rest.starts_with(&close) && (open != close || !stack.is_empty()) {
+            stack.pop();
+            at += close.len();
+        } else if rest.starts_with(open) {
+            stack.push(line);
+            at += open.len();
+        } else {
+            let next = step(live, at);
+            line += live[at..next].matches('\n').count() as u32;
+            at = next;
+        }
+    }
+    stack
+}
+
 #[derive(Default)]
 pub struct Cache {
     files: HashMap<PathBuf, Vec<String>>,
+    live: HashMap<PathBuf, String>,
 }
 
 impl Cache {
@@ -157,5 +322,13 @@ impl Cache {
         self.files.entry(path.to_path_buf()).or_insert_with(|| {
             read(path).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default()
         })
+    }
+
+    pub fn live(&mut self, path: &Path) -> &str {
+        if !self.live.contains_key(path) {
+            let text = live(&self.lines(path).join("\n"));
+            self.live.insert(path.to_path_buf(), text);
+        }
+        &self.live[path]
     }
 }
