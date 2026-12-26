@@ -6,7 +6,7 @@ tag=v1.33.0
 root=${0:A:h:h}
 work=$(mktemp -d)
 trap 'rm -rf $work' EXIT
-trap 'exit 130' INT TERM HUP
+trap 'rm -rf $work; exit 130' INT TERM HUP
 
 patched_tree() {
   local -x GIT_INDEX_FILE=$work/index

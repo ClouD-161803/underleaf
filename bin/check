@@ -8,7 +8,7 @@ repo=${"$(git rev-parse --path-format=absolute --git-common-dir)":h}
 zed=$repo/build/zed
 work=$(mktemp -d)
 trap 'rm -rf $work' EXIT
-trap 'exit 130' INT TERM HUP
+trap 'rm -rf $work; exit 130' INT TERM HUP
 
 step() { print -r -- "== $1" }
 fail() { print -ru2 -- "FAILED: $1"; exit 1 }
