@@ -1,63 +1,49 @@
 mod color;
-mod regions;
+mod images;
 
-use crate::page::Rect;
+use crate::pdf::{Bitmap, Figure, Palette};
+use crate::shield;
 use color::PaletteMap;
-use regions::PreserveMask;
+use hayro::kurbo::{Affine, Rect};
 
-pub use regions::{PageFigures, page_figures};
+pub(crate) use images::{Images, Recorder};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FigureKind {
-    Vector,
-    Raster,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Figure {
-    pub rect: Rect,
-    pub kind: FigureKind,
-}
-
-pub fn recolor_rgb(rgb: [u8; 3], background: [u8; 3], foreground: [u8; 3]) -> [u8; 3] {
-    PaletteMap::new(background, foreground).map_rgb(rgb)
-}
-
-pub fn recolor_bgra(
-    bgra: &mut [u8],
-    width: u32,
-    height: u32,
-    rect: Rect,
-    background: [u8; 3],
-    foreground: [u8; 3],
-    figures: &PageFigures,
-    switched: &[usize],
+pub(crate) fn darken(
+    bitmap: &mut Bitmap,
+    place: Affine,
+    page: Rect,
+    images: &Images,
+    figures: &[Figure],
+    palette: &Palette,
 ) {
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-    if expected == 0 || bgra.len() != expected {
-        return;
-    }
-    let map = PaletteMap::new(background, foreground);
-    let Some(mask) = PreserveMask::build(width, height, rect, figures, switched) else {
-        map.recolor_slice(bgra);
+    let size = (bitmap.width as usize, bitmap.height as usize);
+    let cover = shield::run(|| images.cover(place, page, size, figures, &palette.switched));
+    let Some(Some(cover)) = cover else {
         return;
     };
-    let stride = width as usize * 4;
-    for y in 0..mask.height() {
-        let row_mask = mask.row(y);
-        let row_px = &mut bgra[y * stride..(y + 1) * stride];
-        let mut x = 0usize;
-        let w = row_mask.len();
-        while x < w {
-            while x < w && row_mask[x] != 0 {
-                x += 1;
-            }
-            let start = x;
-            while x < w && row_mask[x] == 0 {
-                x += 1;
-            }
-            if start < x {
-                map.recolor_slice(&mut row_px[start * 4..x * 4]);
+    let mut map = PaletteMap::new(palette.background, palette.foreground);
+    let [r, g, b] = palette.background.map(|c| 255 - c as u32);
+    let paper = [b, g, r];
+    for (y, row) in bitmap.bgra.chunks_exact_mut(size.0 * 4).enumerate() {
+        let (x, line) = cover.line(y);
+        let (left, rest) = row.split_at_mut(x * 4);
+        let (mut middle, right) = rest.split_at_mut(line.len() * 4);
+        map.recolor_slice(left);
+        map.recolor_slice(right);
+        for run in line.chunk_by(|a, b| a == b) {
+            let (pixels, after) = middle.split_at_mut(run.len() * 4);
+            middle = after;
+            match run[0] {
+                0 => map.recolor_slice(pixels),
+                255 => {}
+                share => {
+                    let gone = paper.map(|c| ((c * (255 - share as u32) + 127) / 255) as u8);
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        for (value, gone) in pixel.iter_mut().zip(gone) {
+                            *value = value.saturating_sub(gone);
+                        }
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 use super::{Figure, FigureKind};
 use crate::page::Rect as Area;
+use crate::recolor::Recorder;
 use hayro::hayro_interpret::font::GlyphRun;
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, SoftMask,
@@ -24,6 +25,7 @@ struct Clip {
 }
 
 pub(super) struct Sketch {
+    pub images: Recorder,
     page: Rect,
     clips: Vec<Clip>,
     frames: Vec<Rect>,
@@ -68,6 +70,7 @@ fn straight(path: &BezPath) -> bool {
 impl Sketch {
     pub fn new(width: f32, height: f32) -> Self {
         Self {
+            images: Recorder::default(),
             page: Rect::new(0.0, 0.0, width as f64, height as f64),
             clips: Vec::new(),
             frames: Vec::new(),
@@ -83,6 +86,20 @@ impl Sketch {
         (shared.width() > 0.0 || shared.height() > 0.0)
             .then_some(shared)
             .filter(|r| near(rect, within, 0.0) && r.x1 >= r.x0 && r.y1 >= r.y0)
+    }
+
+    fn clip(&mut self, bounds: Rect, plain: bool) {
+        let within = self.clips.last();
+        let rect = bounds.intersect(within.map_or(self.page, |c| c.rect));
+        let frame = within.is_some_and(|c| c.frame);
+        let whole = rect.area() > 0.7 * self.page.area();
+        if !frame && !whole && plain {
+            self.frames.push(rect);
+        }
+        self.clips.push(Clip {
+            rect,
+            frame: frame || (!whole && plain),
+        });
     }
 
     fn place(&mut self, mut new: Cluster) {
@@ -195,36 +212,35 @@ impl<'a> Device<'a> for Sketch {
     }
 
     fn push_clip_path(&mut self, clip: &ClipPath) {
-        let bounds = clip.path.bounding_box();
-        let within = self.clips.last();
         let plain = straight(&clip.path) && clip.path.elements().len() <= 6;
-        let rect = bounds.intersect(within.map_or(self.page, |c| c.rect));
-        let frame = within.is_some_and(|c| c.frame);
-        let whole = rect.area() > 0.7 * self.page.area();
-        if !frame && !whole && plain {
-            self.frames.push(rect);
-        }
-        self.clips.push(Clip {
-            rect,
-            frame: frame || (!whole && plain),
-        });
+        self.clip(clip.path.bounding_box(), plain);
+        self.images.clip_path(&clip.path, clip.fill);
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        self.clip(*rect, true);
+        self.images.clip_rect(rect);
     }
 
     fn pop_clip(&mut self) {
+        self.images.unclip();
         self.clips.pop();
     }
 
     fn push_transparency_group(
         &mut self,
-        _: f32,
+        opacity: f32,
         _: Option<SoftMask<'a>>,
         _: BlendMode,
         _: bool,
         _: bool,
     ) {
+        self.images.fade(opacity);
     }
 
-    fn pop_transparency_group(&mut self) {}
+    fn pop_transparency_group(&mut self) {
+        self.images.unfade();
+    }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         for glyph in run.glyphs() {
@@ -241,6 +257,9 @@ impl<'a> Device<'a> for Sketch {
         let Some(rect) = self.visible(props.transform.transform_rect_bbox(bounds)) else {
             return;
         };
+        if let Image::Raster(image) = &image {
+            self.images.draw(image, props.transform, rect);
+        }
         let raster = matches!(image, Image::Raster(_));
         self.place(Cluster {
             rect,

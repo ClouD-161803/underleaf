@@ -3,8 +3,9 @@ use super::layout::{Raw, layout};
 use super::links::{Destinations, links};
 use super::pending::{Pending, Reply, pending};
 use super::search::Query;
-use super::{Bitmap, Error, Figure, Link, MAX_PIXELS, MAX_SIDE, Match, RenderRequest, Size};
+use super::{Bitmap, Error, Figure, Link, MAX_PIXELS, MAX_SIDE, Match, RenderRequest, Size, Theme};
 use crate::page::{PageText, Rect};
+use crate::recolor::{Images, darken};
 use crate::shield;
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
@@ -47,7 +48,12 @@ type Slots<T> = Vec<OnceLock<Arc<T>>>;
 struct Pages {
     texts: Slots<PageText>,
     links: Slots<Vec<Link>>,
-    figures: Slots<Vec<Figure>>,
+    drawings: Slots<Drawing>,
+}
+
+struct Drawing {
+    figures: Arc<Vec<Figure>>,
+    images: Images,
 }
 
 fn slots<T>(count: usize) -> Slots<T> {
@@ -90,7 +96,7 @@ impl Handle {
             let pages = Arc::new(Pages {
                 texts: slots(sizes.len()),
                 links: slots(sizes.len()),
-                figures: slots(sizes.len()),
+                drawings: slots(sizes.len()),
             });
             opened.send(Ok((pdf.clone(), sizes, pages.clone())));
             drop(opened);
@@ -99,8 +105,8 @@ impl Handle {
         let (pdf, sizes, pages) = open.wait()?;
         let queue = Arc::new(Mutex::new(render_queue));
         for _ in 0..RENDERERS {
-            let (pdf, queue) = (pdf.clone(), queue.clone());
-            spawn("pdf-render", move || render_loop(&pdf, &queue))?;
+            let (pdf, pages, queue) = (pdf.clone(), pages.clone(), queue.clone());
+            spawn("pdf-render", move || render_loop(&pdf, &pages, &queue))?;
         }
         Ok(Self {
             sizes,
@@ -127,17 +133,18 @@ impl Handle {
         pending
     }
 
-    fn read<T>(
+    fn read<S, T>(
         &self,
-        slots: &Slots<T>,
+        slots: &Slots<S>,
         page: usize,
+        pick: fn(&Arc<S>) -> Arc<T>,
         ask: fn(usize, Reply<Arc<T>>) -> Read,
     ) -> Pending<Arc<T>> {
         let Some(slot) = slots.get(page) else {
             return Pending::done(Err(Error::Page));
         };
         if let Some(found) = slot.get() {
-            return Pending::done(Ok(found.clone()));
+            return Pending::done(Ok(pick(found)));
         }
         let (reply, pending) = pending();
         let _ = self.reads.send(ask(page, reply));
@@ -145,15 +152,15 @@ impl Handle {
     }
 
     pub fn text(&self, page: usize) -> Pending<Arc<PageText>> {
-        self.read(&self.pages.texts, page, Read::Text)
+        self.read(&self.pages.texts, page, Arc::clone, Read::Text)
     }
 
     pub fn links(&self, page: usize) -> Pending<Arc<Vec<Link>>> {
-        self.read(&self.pages.links, page, Read::Links)
+        self.read(&self.pages.links, page, Arc::clone, Read::Links)
     }
 
     pub fn figures(&self, page: usize) -> Pending<Arc<Vec<Figure>>> {
-        self.read(&self.pages.figures, page, Read::Figures)
+        self.read(&self.pages.drawings, page, figures, Read::Figures)
     }
 
     pub fn search(&self, query: &str) -> Pending<Vec<Match>> {
@@ -174,17 +181,19 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<(), Error> 
     Ok(())
 }
 
-fn render_loop(pdf: &Pdf, queue: &Mutex<Receiver<(RenderRequest, Reply<Bitmap>)>>) {
+fn render_loop(pdf: &Pdf, pages: &Pages, queue: &Mutex<Receiver<(RenderRequest, Reply<Bitmap>)>>) {
     let mut cache = RenderCache::new();
+    let mut reader = Reader::default();
     let next = || queue.lock().ok()?.recv().ok();
     while let Some((request, reply)) = next() {
         if reply.cancelled() {
             continue;
         }
-        match shield::run(|| render(pdf, &cache, &request)) {
+        match shield::run(|| render(pdf, &cache, pages, &mut reader, &request)) {
             Some(result) => reply.send(result),
             None => {
                 cache = RenderCache::new();
+                reader = Reader::default();
                 reply.send(Err(Error::Invalid));
             }
         }
@@ -202,7 +211,8 @@ fn read_loop(pdf: &Pdf, pages: &Pages, queue: Receiver<Read>) {
                 reply.send(cached(pdf, &mut reader, &pages.links, page, page_links));
             }
             Read::Figures(page, reply) if !reply.cancelled() => {
-                reply.send(cached(pdf, &mut reader, &pages.figures, page, page_figures));
+                let found = cached(pdf, &mut reader, &pages.drawings, page, drawing);
+                reply.send(found.map(|found| figures(&found)));
             }
             Read::Search(query, reply) => {
                 let mut found = Vec::new();
@@ -233,8 +243,8 @@ fn cached<'a, T>(
         return Ok(found.clone());
     }
     let page = pdf.pages().get(index).ok_or(Error::Page)?;
-    match shield::run(|| work(pdf, reader, page)) {
-        Some(found) => Ok(slot.get_or_init(|| Arc::new(found)).clone()),
+    match shield::run(|| slot.get_or_init(|| Arc::new(work(pdf, reader, page)))) {
+        Some(found) => Ok(found.clone()),
         None => {
             *reader = Reader::default();
             Err(Error::Invalid)
@@ -249,11 +259,19 @@ fn page_links<'a>(pdf: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> 
     links(pdf, destinations, page)
 }
 
-fn page_figures<'a>(_: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> Vec<Figure> {
+fn figures(drawing: &Arc<Drawing>) -> Arc<Vec<Figure>> {
+    drawing.figures.clone()
+}
+
+fn drawing<'a>(_: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> Drawing {
     let (width, height) = page.render_dimensions();
     let mut sketch = Sketch::new(width, height);
     walk(page, &reader.cache, &mut sketch);
-    sketch.finish()
+    let images = std::mem::take(&mut sketch.images).finish();
+    Drawing {
+        figures: Arc::new(sketch.finish()),
+        images,
+    }
 }
 
 fn walk<'a>(page: &'a Page<'a>, cache: &InterpreterCache<'a>, device: &mut impl Device<'a>) {
@@ -305,15 +323,16 @@ fn region(size: (f32, f32), request: &RenderRequest) -> Result<(u32, u32, u32, u
 fn render<'a>(
     pdf: &'a Pdf,
     cache: &RenderCache<'a>,
+    pages: &Pages,
+    reader: &mut Reader<'a>,
     request: &RenderRequest,
 ) -> Result<Bitmap, Error> {
     let page = pdf.pages().get(request.page).ok_or(Error::Page)?;
     let (x, y, width, height) = region(page.render_dimensions(), request)?;
     let scale = request.scale as f64;
     let mut context = RenderContext::new(width as u16, height as u16);
-    let transform = Affine::translate((-(x as f64), -(y as f64)))
-        * Affine::scale(scale)
-        * page.initial_transform(true).to_kurbo();
+    let place = Affine::translate((-(x as f64), -(y as f64))) * Affine::scale(scale);
+    let transform = place * page.initial_transform(true).to_kurbo();
     render_into(
         page,
         cache,
@@ -339,7 +358,7 @@ fn render<'a>(
         pixel[3] = 255;
     }
     let point = |pixels: u32| pixels as f32 / request.scale;
-    Ok(Bitmap {
+    let mut bitmap = Bitmap {
         width,
         height,
         bgra,
@@ -349,7 +368,21 @@ fn render<'a>(
             x1: point(x + width),
             y1: point(y + height),
         },
-    })
+    };
+    if let Theme::Dark(palette) = &request.theme
+        && let Ok(drawing) = cached(pdf, reader, &pages.drawings, request.page, drawing)
+    {
+        let (wide, tall) = page.render_dimensions();
+        darken(
+            &mut bitmap,
+            place,
+            kurbo::Rect::new(0.0, 0.0, wide as f64, tall as f64),
+            &drawing.images,
+            &drawing.figures,
+            palette,
+        );
+    }
+    Ok(bitmap)
 }
 
 #[derive(Default)]

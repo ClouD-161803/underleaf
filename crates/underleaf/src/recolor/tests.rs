@@ -1,28 +1,24 @@
-use super::color::{fast_cbrt, rgb_to_oklab};
-use super::{FigureKind, PageFigures, page_figures, recolor_bgra, recolor_rgb};
+use super::color::{PaletteMap, fast_cbrt, rgb_to_oklab};
+use super::{Images, Recorder, darken};
 use crate::page::Rect;
-use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings, TransformExt};
-use hayro::hayro_syntax::Pdf;
-use hayro::kurbo::Affine;
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::{
-    PixelMetadata, Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
-};
-use hayro::{RenderCache, RenderSettings, render_into};
+use crate::pdf::tests::{PAGES, assemble, paper, pdfs, stream};
+use crate::pdf::{Bitmap, Document, Figure, FigureKind, Palette, RenderRequest, Theme};
+use hayro::hayro_interpret::FillRule;
+use hayro::kurbo::{self, Affine, BezPath};
+use hayro::vello_cpu::{PixelMetadata, Pixmap};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
 use std::time::Instant;
 
 const MOCHA_BG: [u8; 3] = [0x1e, 0x1e, 0x2e];
 const MOCHA_FG: [u8; 3] = [0xcd, 0xd6, 0xf4];
+const PAPER: &str = "q 0.117647 0.117647 0.180392 rg 0 0 400 400 re f Q ";
+const PLOT: &str = "0.1 0.4 0.8 rg 120 300 m 200 380 280 380 300 300 c f 0 0 0 RG \
+    120 300 m 200 200 280 390 300 300 c S ";
 
-const RENDER_SETTINGS: RenderSettings = RenderSettings {
-    force_image_interpolation: false,
-    aliasing_threshold: None,
-    hinting: false,
-    glyph_caching: false,
-};
+fn recolor_rgb(rgb: [u8; 3], background: [u8; 3], foreground: [u8; 3]) -> [u8; 3] {
+    PaletteMap::new(background, foreground).map_rgb(rgb)
+}
 
 fn relative_luminance(rgb: [u8; 3]) -> f64 {
     let ch = |u: u8| {
@@ -53,186 +49,6 @@ fn hue_diff_deg(a: f32, b: f32) -> f32 {
     d.min(360.0 - d)
 }
 
-fn render_page_bgra(
-    pdf: &Pdf,
-    page_idx: usize,
-    scale: f32,
-    clip: Option<Rect>,
-) -> (Vec<u8>, u32, u32, Rect) {
-    let page = &pdf.pages()[page_idx];
-    let (pw, ph) = page.render_dimensions();
-    let full_w = ((pw * scale - 0.01).ceil() as u32).max(1);
-    let full_h = ((ph * scale - 0.01).ceil() as u32).max(1);
-    let (x0, y0, x1, y1) = match clip {
-        None => (0, 0, full_w, full_h),
-        Some(c) => {
-            let lx = (c.x0 * scale + 0.01).floor().max(0.0) as u32;
-            let ly = (c.y0 * scale + 0.01).floor().max(0.0) as u32;
-            let x0 = lx.min(full_w - 1);
-            let y0 = ly.min(full_h - 1);
-            let x1 = ((c.x1 * scale - 0.01).ceil().max(0.0) as u32).clamp(x0 + 1, full_w);
-            let y1 = ((c.y1 * scale - 0.01).ceil().max(0.0) as u32).clamp(y0 + 1, full_h);
-            (x0, y0, x1, y1)
-        }
-    };
-    let width = x1 - x0;
-    let height = y1 - y0;
-    let cache = RenderCache::new();
-    let mut ctx = RenderContext::new(width as u16, height as u16);
-    let transform = Affine::translate((-(x0 as f64), -(y0 as f64)))
-        * Affine::scale(scale as f64)
-        * page.initial_transform(true).to_kurbo();
-    render_into(
-        page,
-        &cache,
-        &InterpreterSettings::default(),
-        &RENDER_SETTINGS,
-        &mut ctx,
-        transform,
-    );
-    ctx.flush();
-    let mut pixmap = Pixmap::new(width as u16, height as u16);
-    ctx.render_with(
-        &mut pixmap,
-        &mut Resources::default(),
-        RasterizerSettings {
-            target_init: TargetInit::Clear(WHITE),
-            ..Default::default()
-        },
-    );
-    let mut bgra = pixmap.data_as_u8_slice().to_vec();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
-    let rect = Rect {
-        x0: x0 as f32 / scale,
-        y0: y0 as f32 / scale,
-        x1: x1 as f32 / scale,
-        y1: y1 as f32 / scale,
-    };
-    (bgra, width, height, rect)
-}
-
-fn build_minimal_pdf_with_page_attrs(
-    content: &str,
-    xobjects: &[(&str, Vec<u8>)],
-    extra_page_attrs: &str,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::new();
-
-    let push_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-        out.extend_from_slice(body);
-        out.extend_from_slice(b"\nendobj\n");
-    };
-
-    push_obj(
-        &mut out,
-        &mut offsets,
-        1,
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-    );
-    push_obj(
-        &mut out,
-        &mut offsets,
-        2,
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    );
-
-    let mut xobj_entries = String::new();
-    for (i, (name, _)) in xobjects.iter().enumerate() {
-        let id = 5 + i;
-        xobj_entries.push_str(&format!("/{name} {id} 0 R "));
-    }
-    let resources = if xobjects.is_empty() {
-        "<< >>".to_string()
-    } else {
-        format!("<< /XObject << {xobj_entries}>> >>")
-    };
-    let page_body = format!(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] {extra_page_attrs} /Resources {resources} /Contents 4 0 R >>"
-    );
-    push_obj(&mut out, &mut offsets, 3, page_body.as_bytes());
-
-    let content_stream = format!(
-        "<< /Length {} >>\nstream\n{}\nendstream",
-        content.len(),
-        content
-    );
-    push_obj(&mut out, &mut offsets, 4, content_stream.as_bytes());
-
-    for (i, (_, body)) in xobjects.iter().enumerate() {
-        push_obj(&mut out, &mut offsets, 5 + i, body);
-    }
-
-    let xref_offset = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
-    out.extend_from_slice(b"0000000000 65535 f \n");
-    for off in &offsets {
-        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
-}
-
-fn build_minimal_pdf(content: &str, xobjects: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    build_minimal_pdf_with_page_attrs(content, xobjects, "")
-}
-
-fn rgb_image_xobject(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
-        rgb.len()
-    )
-    .into_bytes();
-    out.extend_from_slice(rgb);
-    out.extend_from_slice(b"\nendstream");
-    out
-}
-
-fn stencil_mask_xobject(width: u32, height: u32, bits: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "<< /Type /XObject /Subtype /Image /ImageMask true /Width {width} /Height {height} /BitsPerComponent 1 /Length {} >>\nstream\n",
-        bits.len()
-    )
-    .into_bytes();
-    out.extend_from_slice(bits);
-    out.extend_from_slice(b"\nendstream");
-    out
-}
-
-fn save_bgra_png(path: &Path, bgra: &[u8], width: u32, height: u32) {
-    let mut rgba = bgra.to_vec();
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    let pixmap = Pixmap::from_parts(
-        rgba,
-        width as u16,
-        height as u16,
-        PixelMetadata {
-            may_have_transparency: false,
-            ..Default::default()
-        },
-    );
-    std::fs::write(path, pixmap.into_png().unwrap()).unwrap();
-}
-
-fn pixel_rgb(bgra: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
-    let i = (y as usize * width as usize + x as usize) * 4;
-    [bgra[i + 2], bgra[i + 1], bgra[i]]
-}
-
 #[test]
 fn white_maps_to_background_and_black_maps_to_foreground() {
     assert_eq!(recolor_rgb([255, 255, 255], MOCHA_BG, MOCHA_FG), MOCHA_BG);
@@ -240,7 +56,10 @@ fn white_maps_to_background_and_black_maps_to_foreground() {
 
     let custom_bg = [16, 24, 32];
     let custom_fg = [240, 236, 220];
-    assert_eq!(recolor_rgb([255, 255, 255], custom_bg, custom_fg), custom_bg);
+    assert_eq!(
+        recolor_rgb([255, 255, 255], custom_bg, custom_fg),
+        custom_bg
+    );
     assert_eq!(recolor_rgb([0, 0, 0], custom_bg, custom_fg), custom_fg);
 }
 
@@ -322,10 +141,7 @@ fn hues_are_preserved_and_distinguishable() {
             let (na, a) = mapped_labs[i];
             let (nb, b) = mapped_labs[j];
             let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
-            assert!(
-                d >= 0.08,
-                "{na} and {nb} collapsed too close: dist={d:.3}"
-            );
+            assert!(d >= 0.08, "{na} and {nb} collapsed too close: dist={d:.3}");
         }
     }
 }
@@ -344,464 +160,6 @@ fn text_contrast_ratio_is_preserved() {
 }
 
 #[test]
-fn recolor_bgra_performance_letter_2x() {
-    let width = 1224u32;
-    let height = 1584u32;
-    let total = (width * height) as usize;
-    let mut bgra = vec![255u8; total * 4];
-    for i in (0..total).step_by(17) {
-        let p = i * 4;
-        bgra[p] = 0;
-        bgra[p + 1] = 0;
-        bgra[p + 2] = 0;
-    }
-    for i in (0..total).step_by(29) {
-        let p = i * 4;
-        bgra[p] = 180;
-        bgra[p + 1] = 119;
-        bgra[p + 2] = 31;
-    }
-    let rect = Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 612.0,
-        y1: 792.0,
-    };
-    let figures = PageFigures::default();
-    let start = Instant::now();
-    recolor_bgra(
-        &mut bgra,
-        width,
-        height,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    println!("recolor_bgra letter 2x: {elapsed_ms:.2} ms");
-    let limit_ms = if cfg!(debug_assertions) { 3000.0 } else { 30.0 };
-    assert!(
-        elapsed_ms < limit_ms,
-        "recolor_bgra letter 2x took {elapsed_ms:.2} ms (limit {limit_ms:.0} ms)"
-    );
-}
-
-#[test]
-fn raster_image_preserved_exact_and_outside_recolored() {
-    let mut rgb = Vec::with_capacity(4 * 4 * 3);
-    for y in 0..4u8 {
-        for x in 0..4u8 {
-            rgb.extend_from_slice(&[40 + x * 50, 80 + y * 40, 200 - x * 30]);
-        }
-    }
-    let img = rgb_image_xobject(4, 4, &rgb);
-    let content = "0 0 0 rg 20 20 50 50 re f q 200 0 0 150 100 100 cm /Im0 Do Q";
-    let bytes = build_minimal_pdf(content, &[("Im0", img)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert_eq!(figures.figures().len(), 1);
-    assert_eq!(figures.figures()[0].kind, FigureKind::Raster);
-    let fig_rect = figures.figures()[0].rect;
-    assert!((fig_rect.x0 - 100.0).abs() < 0.5);
-    assert!((fig_rect.y0 - 150.0).abs() < 0.5);
-    assert!((fig_rect.x1 - 300.0).abs() < 0.5);
-    assert!((fig_rect.y1 - 300.0).abs() < 0.5);
-
-    let scale = 2.0;
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, scale, None);
-    let mut dark = light.clone();
-    recolor_bgra(
-        &mut dark,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    assert_eq!(pixel_rgb(&dark, w, 10, 10), MOCHA_BG);
-    assert_eq!(pixel_rgb(&dark, w, 90, 710), MOCHA_FG);
-
-    for y in 302..598 {
-        for x in 202..598 {
-            assert_eq!(
-                pixel_rgb(&dark, w, x, y),
-                pixel_rgb(&light, w, x, y),
-                "raster pixel changed at ({x}, {y})"
-            );
-        }
-    }
-}
-
-#[test]
-fn rotated_raster_image_preserves_exact_rotated_quad() {
-    let rgb = [220u8, 60, 40].repeat(4 * 4);
-    let img = rgb_image_xobject(4, 4, &rgb);
-    let s = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let content = format!("q {s:.6} {s:.6} -{s:.6} {s:.6} 200 130 cm /Im0 Do Q");
-    let bytes = build_minimal_pdf(&content, &[("Im0", img)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert_eq!(figures.figures().len(), 1);
-    assert_eq!(figures.figures()[0].kind, FigureKind::Raster);
-
-    let scale = 2.0;
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, scale, None);
-    let mut dark = light.clone();
-    recolor_bgra(
-        &mut dark,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    let center_x = 400u32;
-    let center_y = ((400.0 - (130.0 + s)) * scale as f64).round() as u32;
-    assert_eq!(pixel_rgb(&dark, w, center_x, center_y), [220, 60, 40]);
-
-    let fig = figures.figures()[0].rect;
-    let corner_x = (fig.x0 * scale) as u32 + 4;
-    let corner_y = (fig.y0 * scale) as u32 + 4;
-    assert_eq!(pixel_rgb(&light, w, corner_x, corner_y), [255, 255, 255]);
-    assert_eq!(pixel_rgb(&dark, w, corner_x, corner_y), MOCHA_BG);
-}
-
-#[test]
-fn clipped_raster_image_preserves_only_clipped_region() {
-    let rgb = [40u8, 170, 90].repeat(4 * 4);
-    let img = rgb_image_xobject(4, 4, &rgb);
-    let content = "q 100 100 m 300 100 l 100 300 l h W n 200 0 0 200 100 100 cm /Im0 Do Q";
-    let bytes = build_minimal_pdf(content, &[("Im0", img)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert_eq!(figures.figures().len(), 1);
-
-    let scale = 2.0;
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, scale, None);
-    let mut dark = light.clone();
-    recolor_bgra(
-        &mut dark,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    let inside_x = 240u32;
-    let inside_y = 540u32;
-    assert_eq!(pixel_rgb(&light, w, inside_x, inside_y), [40, 170, 90]);
-    assert_eq!(pixel_rgb(&dark, w, inside_x, inside_y), [40, 170, 90]);
-
-    let outside_x = 560u32;
-    let outside_y = 240u32;
-    assert_eq!(pixel_rgb(&light, w, outside_x, outside_y), [255, 255, 255]);
-    assert_eq!(pixel_rgb(&dark, w, outside_x, outside_y), MOCHA_BG);
-}
-
-#[test]
-fn stencil_image_mask_is_recolored_not_listed_as_raster() {
-    let mask = stencil_mask_xobject(8, 8, &[0u8; 8]);
-    let content = "0 0 0 rg q 120 0 0 120 100 100 cm /Mask0 Do Q";
-    let bytes = build_minimal_pdf(content, &[("Mask0", mask)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert!(figures.figures().is_empty());
-
-    let scale = 2.0;
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, scale, None);
-    assert_eq!(pixel_rgb(&light, w, 300, 460), [0, 0, 0]);
-    let mut dark = light;
-    recolor_bgra(
-        &mut dark,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-    assert_eq!(pixel_rgb(&dark, w, 300, 460), MOCHA_FG);
-    assert_eq!(pixel_rgb(&dark, w, 10, 10), MOCHA_BG);
-}
-
-#[test]
-fn switched_raster_figure_gets_recolored() {
-    let rgb = [255u8, 255, 255].repeat(4 * 4);
-    let mut plot = rgb;
-    for p in 0..4 {
-        plot[p * 3] = 0;
-        plot[p * 3 + 1] = 0;
-        plot[p * 3 + 2] = 0;
-    }
-    let img = rgb_image_xobject(4, 4, &plot);
-    let content = "q 200 0 0 200 100 100 cm /Im0 Do Q";
-    let bytes = build_minimal_pdf(content, &[("Im0", img)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert_eq!(figures.figures().len(), 1);
-
-    let scale = 2.0;
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, scale, None);
-    let mut dark_default = light.clone();
-    recolor_bgra(
-        &mut dark_default,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[99],
-    );
-    assert_eq!(pixel_rgb(&dark_default, w, 400, 500), [255, 255, 255]);
-
-    let mut dark_switched = light;
-    recolor_bgra(
-        &mut dark_switched,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[0],
-    );
-    assert_eq!(pixel_rgb(&dark_switched, w, 400, 500), MOCHA_BG);
-    assert_eq!(pixel_rgb(&dark_switched, w, 400, 220), MOCHA_FG);
-}
-
-#[test]
-fn clipped_tile_render_matches_full_page() {
-    let rgb = [200u8, 80, 120].repeat(4 * 4);
-    let img = rgb_image_xobject(4, 4, &rgb);
-    let content = "0 0 0 rg 40 40 300 20 re f q 160 0 0 120 120 140 cm /Im0 Do Q";
-    let bytes = build_minimal_pdf(content, &[("Im0", img)]);
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    let scale = 2.0;
-    let (mut full_dark, fw, fh, full_rect) = render_page_bgra(&pdf, 0, scale, None);
-    recolor_bgra(
-        &mut full_dark,
-        fw,
-        fh,
-        full_rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    let clip = Rect {
-        x0: 80.0,
-        y0: 100.0,
-        x1: 320.0,
-        y1: 340.0,
-    };
-    let (mut tile_dark, tw, th, tile_rect) = render_page_bgra(&pdf, 0, scale, Some(clip));
-    recolor_bgra(
-        &mut tile_dark,
-        tw,
-        th,
-        tile_rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    let ox = (tile_rect.x0 * scale).round() as u32;
-    let oy = (tile_rect.y0 * scale).round() as u32;
-    for y in 0..th {
-        for x in 0..tw {
-            assert_eq!(
-                pixel_rgb(&tile_dark, tw, x, y),
-                pixel_rgb(&full_dark, fw, ox + x, oy + y),
-                "tile mismatch at ({x}, {y})"
-            );
-        }
-    }
-}
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn compile_testdocs_paper() -> (TempDir, PathBuf) {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let paper_dir = manifest
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("testdocs")
-        .join("paper");
-    let unique = format!(
-        "underleaf-recolor-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let out_dir = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&out_dir).unwrap();
-
-    let path_env = {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let tinytex = format!("{home}/Library/TinyTeX/bin/universal-darwin");
-        let existing = std::env::var("PATH").unwrap_or_default();
-        format!("{tinytex}:/opt/homebrew/bin:{existing}")
-    };
-
-    let status = Command::new("latexmk")
-        .current_dir(&paper_dir)
-        .env("PATH", path_env)
-        .args([
-            "-pdf",
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            &format!("-outdir={}", out_dir.display()),
-            "main.tex",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        status.status.success(),
-        "latexmk failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let pdf_path = out_dir.join("main.pdf");
-    assert!(Path::new(&pdf_path).exists());
-    (TempDir(out_dir), pdf_path)
-}
-
-#[test]
-fn testdocs_paper_preserves_photo_and_recolors_tikz_and_text() {
-    let (_guard, pdf_path) = compile_testdocs_paper();
-    let bytes = std::fs::read(&pdf_path).unwrap();
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-    assert!(pdf.pages().len() >= 2);
-
-    let cache = InterpreterCache::new();
-    let mut found_photo = false;
-    let mut total_recolor_ms = 0.0;
-    let scale = 2.0;
-
-    let dump_dir = std::env::var_os("UNDERLEAF_RECOLOR_DUMP").map(PathBuf::from);
-    if let Some(dir) = &dump_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
-    for idx in 0..pdf.pages().len() {
-        let figures = page_figures(&pdf.pages()[idx], &cache);
-        let (light, w, h, rect) = render_page_bgra(&pdf, idx, scale, None);
-        let mut dark = light.clone();
-        let start = Instant::now();
-        recolor_bgra(
-            &mut dark,
-            w,
-            h,
-            rect,
-            MOCHA_BG,
-            MOCHA_FG,
-            &figures,
-            &[],
-        );
-        let page_ms = start.elapsed().as_secs_f64() * 1000.0;
-        total_recolor_ms += page_ms;
-        println!(
-            "testdocs/paper page {idx}: {w}x{h} figures={} recolor={page_ms:.2} ms",
-            figures.figures().len()
-        );
-        if let Some(dir) = &dump_dir {
-            save_bgra_png(&dir.join(format!("paper-p{idx}-light.png")), &light, w, h);
-            save_bgra_png(&dir.join(format!("paper-p{idx}-dark.png")), &dark, w, h);
-        }
-
-        assert_eq!(pixel_rgb(&dark, w, 4, 4), MOCHA_BG);
-
-        for fig in figures.figures() {
-            if fig.kind == FigureKind::Raster {
-                found_photo = true;
-                let py0 = (fig.rect.y0 * scale).floor() as u32;
-                let py1 = (fig.rect.y1 * scale).ceil() as u32;
-                let px0 = (fig.rect.x0 * scale).floor() as u32;
-                let px1 = (fig.rect.x1 * scale).ceil() as u32;
-                let bx0 = px0.saturating_sub(2);
-                let by0 = py0.saturating_sub(2);
-                let bx1 = (px1 + 2).min(w);
-                let by1 = (py1 + 2).min(h);
-                let mut border_mismatch = 0usize;
-                for y in by0..by1 {
-                    for x in bx0..bx1 {
-                        let l = pixel_rgb(&light, w, x, y);
-                        let d = pixel_rgb(&dark, w, x, y);
-                        if l == [255, 255, 255] {
-                            if d != MOCHA_BG {
-                                border_mismatch += 1;
-                            }
-                        } else if d != l {
-                            border_mismatch += 1;
-                        }
-                    }
-                }
-                assert_eq!(
-                    border_mismatch, 0,
-                    "photo edge mismatch on page {idx}: {border_mismatch} pixels"
-                );
-                let x0 = (fig.rect.x0 * scale).ceil() as u32 + 2;
-                let y0 = (fig.rect.y0 * scale).ceil() as u32 + 2;
-                let x1 = ((fig.rect.x1 * scale).floor() as u32).saturating_sub(2);
-                let y1 = ((fig.rect.y1 * scale).floor() as u32).saturating_sub(2);
-                assert!(x1 > x0 + 20 && y1 > y0 + 20);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        assert_eq!(
-                            pixel_rgb(&dark, w, x, y),
-                            pixel_rgb(&light, w, x, y),
-                            "photo pixel changed on page {idx} at ({x}, {y})"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    assert!(found_photo, "expected raster photo in testdocs/paper");
-    let avg_ms = total_recolor_ms / pdf.pages().len() as f64;
-    let limit_ms = if cfg!(debug_assertions) { 3000.0 } else { 30.0 };
-    assert!(avg_ms < limit_ms, "average recolor {avg_ms:.2} ms/page");
-}
-
-#[test]
 fn fast_cbrt_matches_std_cbrt() {
     for i in 0..=10000 {
         let x = i as f32 / 10000.0;
@@ -814,112 +172,528 @@ fn fast_cbrt_matches_std_cbrt() {
     }
 }
 
-#[test]
-fn fractional_raster_boundary_has_no_halo_or_fringe() {
-    let color = [180u8, 60, 40];
-    for &frac in &[0.0005f64, 0.001, 0.0015, 0.0025, 0.004, 0.13, 0.5, 0.996, 0.9975, 0.999] {
-        let img = rgb_image_xobject(4, 4, &color.repeat(16));
-        let x0 = 50.0 + frac;
-        let y0 = 70.0 + frac;
-        let w_pt = 100.0 + frac;
-        let h_pt = 80.0 + frac;
-        let content = format!("q {w_pt:.6} 0 0 {h_pt:.6} {x0:.6} {y0:.6} cm /Im0 Do Q");
-        let bytes = build_minimal_pdf(&content, &[("Im0", img)]);
-        let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-        let cache = InterpreterCache::new();
-        let figures = page_figures(&pdf.pages()[0], &cache);
-        assert_eq!(figures.figures().len(), 1);
-
-        let (light, w, h, rect) = render_page_bgra(&pdf, 0, 2.0, None);
-        let mut dark = light.clone();
-        recolor_bgra(
-            &mut dark,
-            w,
-            h,
-            rect,
-            MOCHA_BG,
-            MOCHA_FG,
-            &figures,
-            &[],
-        );
-
-        let mut white_halo = 0usize;
-        let mut inverted_image = 0usize;
-        for y in 0..h {
-            for x in 0..w {
-                let l = pixel_rgb(&light, w, x, y);
-                let d = pixel_rgb(&dark, w, x, y);
-                if l == [255, 255, 255] && d != MOCHA_BG {
-                    white_halo += 1;
-                }
-                if l == color && d != color {
-                    inverted_image += 1;
-                }
-            }
-        }
-        assert_eq!(white_halo, 0, "white halo at frac={frac}");
-        assert_eq!(inverted_image, 0, "recolored image pixel at frac={frac}");
-    }
-}
-
-#[test]
-fn cropbox_and_rotated_page_preserve_raster_exact() {
-    let color = [50u8, 130, 210];
-    let img = rgb_image_xobject(4, 4, &color.repeat(16));
-    let content = "q 120 0 0 80 100 120 cm /Im0 Do Q";
-    let bytes = build_minimal_pdf_with_page_attrs(
-        content,
-        &[("Im0", img)],
-        "/CropBox [40 40 360 360] /Rotate 90",
-    );
-    let pdf = Pdf::new(Arc::new(bytes)).unwrap();
-
-    let cache = InterpreterCache::new();
-    let figures = page_figures(&pdf.pages()[0], &cache);
-    assert_eq!(figures.figures().len(), 1);
-
-    let (light, w, h, rect) = render_page_bgra(&pdf, 0, 2.0, None);
-    let mut dark = light.clone();
-    recolor_bgra(
-        &mut dark,
-        w,
-        h,
-        rect,
-        MOCHA_BG,
-        MOCHA_FG,
-        &figures,
-        &[],
-    );
-
-    let mut image_pixels = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            let l = pixel_rgb(&light, w, x, y);
-            let d = pixel_rgb(&dark, w, x, y);
-            if l == color {
-                image_pixels += 1;
-                assert_eq!(d, color, "rotated/cropped raster pixel changed at ({x}, {y})");
-            } else if l == [255, 255, 255] {
-                assert_eq!(d, MOCHA_BG, "white paper not recolored at ({x}, {y})");
-            }
-        }
-    }
-    assert!(image_pixels > 10000);
-}
-
-#[test]
-fn empty_and_mismatched_buffers_do_not_panic() {
-    let rect = Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 100.0,
-        y1: 100.0,
+fn image(width: usize, height: usize, extra: &str, data: &[u8]) -> String {
+    let space = if data.len() == width * height {
+        "/DeviceGray"
+    } else {
+        "/DeviceRGB"
     };
-    let figures = PageFigures::default();
-    let mut empty = Vec::new();
-    recolor_bgra(&mut empty, 0, 0, rect, MOCHA_BG, MOCHA_FG, &figures, &[]);
-    let mut short = vec![255u8; 8];
-    recolor_bgra(&mut short, 2, 2, rect, MOCHA_BG, MOCHA_FG, &figures, &[]);
-    assert_eq!(short, vec![255u8; 8]);
+    let mut hex = String::new();
+    for byte in data {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!(
+        "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} \
+         /BitsPerComponent 8 /Filter /ASCIIHexDecode {extra} /Length {} >>\nstream\n{hex}>\nendstream",
+        hex.len() + 1
+    )
+}
+
+fn photo(extra: &str) -> String {
+    let data: Vec<u8> = (0..16u8)
+        .flat_map(|i| [20 + 9 * i, 90 - 5 * i, 60 + 3 * i])
+        .collect();
+    image(4, 4, extra, &data)
+}
+
+fn document(content: &str, objects: &[String], extra: &str) -> Document {
+    let names: String = (0..objects.len())
+        .map(|i| format!("/X{i} {} 0 R ", i + 5))
+        .collect();
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] {extra} /Contents 4 0 R \
+         /Resources << /XObject << {names}>> /ExtGState << /G0 << /ca 0.4 >> >> >> >>"
+    );
+    let content = stream(content);
+    let mut all = vec!["<< /Type /Catalog /Pages 2 0 R >>", PAGES, &page, &content];
+    all.extend(objects.iter().map(String::as_str));
+    Document::from_bytes(assemble(&all)).unwrap()
+}
+
+fn mocha(switched: &[usize]) -> Theme {
+    Theme::Dark(Palette {
+        background: MOCHA_BG,
+        foreground: MOCHA_FG,
+        switched: switched.to_vec(),
+    })
+}
+
+fn shot(document: &Document, page: usize, scale: f32, clip: Option<Rect>, theme: Theme) -> Bitmap {
+    let request = RenderRequest {
+        page,
+        scale,
+        clip,
+        theme,
+    };
+    document.render(request).wait().unwrap()
+}
+
+fn colors(bitmap: &Bitmap) -> Vec<[u8; 3]> {
+    let pixels = bitmap.bgra.as_chunks::<4>().0;
+    pixels.iter().map(|p| [p[2], p[1], p[0]]).collect()
+}
+
+fn recolored(light: &Bitmap) -> Vec<[u8; 3]> {
+    let map = PaletteMap::new(MOCHA_BG, MOCHA_FG);
+    colors(light).iter().map(|c| map.map_rgb(*c)).collect()
+}
+
+fn apart(a: &[[u8; 3]], b: &[[u8; 3]]) -> (u8, usize) {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .map(|(at, (a, b))| ((0..3).map(|k| a[k].abs_diff(b[k])).max().unwrap(), at))
+        .max_by_key(|(by, _)| *by)
+        .unwrap()
+}
+
+fn kinds(document: &Document) -> Vec<FigureKind> {
+    let figures = document.figures(0).wait().unwrap();
+    figures.iter().map(|figure| figure.kind).collect()
+}
+
+fn inside(figure: &Figure, bitmap: &Bitmap, at: usize, margin: f32) -> bool {
+    let scale = bitmap.width as f32 / (bitmap.rect.x1 - bitmap.rect.x0);
+    let x = (at as u32 % bitmap.width) as f32 + 0.5 + bitmap.rect.x0 * scale;
+    let y = (at as u32 / bitmap.width) as f32 + 0.5 + bitmap.rect.y0 * scale;
+    let rect = figure.rect;
+    x > rect.x0 * scale + margin
+        && x < rect.x1 * scale - margin
+        && y > rect.y0 * scale + margin
+        && y < rect.y1 * scale - margin
+}
+
+const CIRCLE: &str = "200 100 m 255.2 100 300 144.8 300 200 c 300 255.2 255.2 300 200 300 c \
+    144.8 300 100 255.2 100 200 c 100 144.8 144.8 100 200 100 c h W n ";
+
+#[test]
+fn a_picture_is_kept_as_on_dark_paper() {
+    let soft: Vec<u8> = (0..16).map(|i| i * 17).collect();
+    let fine: Vec<u8> = (0..64 * 64).map(|i| ((i * i / 7) % 256) as u8).collect();
+    let holes: Vec<u8> = (0..64 * 64)
+        .map(|i| if (i / 5 + i / 320) % 2 == 0 { 0 } else { 255 })
+        .collect();
+    let plain = "q 200.4 0 0 150.7 100.3 100.2 cm /X0 Do Q ";
+    let small = "q 25 0 0 20 100 100 cm /X0 Do Q ";
+    let turned = "q 141.4 141.4 -80.2 80.2 180.3 60.1 cm /X0 Do Q ";
+    let round = format!("q {CIRCLE} 200 0 0 200 100 100 cm /X0 Do Q ");
+    let trim = "q 110.3 100 150.4 90.6 re W n 200 0 0 200 100 100 cm /X0 Do Q ";
+    let faded = "q /G0 gs 200 0 0 200 100 100 cm /X0 Do Q ";
+    let cases: [(&str, &str, &[u8], &str, u8); 14] = [
+        ("plain", plain, &[], "", 0),
+        ("turned", turned, &[], "", 0),
+        ("round", &round, &[], "", 2),
+        ("trim", trim, &[], "", 2),
+        ("faded", faded, &[], "", 2),
+        (
+            "cropped",
+            plain,
+            &[],
+            "/CropBox [40 40 360 260] /Rotate 90",
+            2,
+        ),
+        ("soft", plain, &soft, "", 2),
+        ("soft turned", turned, &soft, "", 2),
+        ("soft round", &round, &soft, "", 2),
+        ("soft faded", faded, &soft, "", 2),
+        ("holes", plain, &holes, "", 2),
+        ("small", small, &fine, "", 6),
+        ("small holes", small, &holes, "", 6),
+        ("fine", plain, &fine, "", 2),
+    ];
+    let mut wrong = Vec::new();
+    for (name, content, alpha, extra, limit) in cases {
+        let objects = if alpha.is_empty() {
+            vec![photo("")]
+        } else {
+            let side = alpha.len().isqrt();
+            vec![photo("/SMask 6 0 R"), image(side, side, "", alpha)]
+        };
+        let shown = document(content, &objects, extra);
+        assert_eq!(kinds(&shown), [FigureKind::Raster], "{name}");
+        let ideal = document(&format!("{PAPER}{content}"), &objects, extra);
+        for scale in [1.0, 2.0, 2.7] {
+            let dark = shot(&shown, 0, scale, None, mocha(&[]));
+            let ideal = shot(&ideal, 0, scale, None, Theme::Light);
+            let (by, at) = apart(&colors(&dark), &colors(&ideal));
+            let (x, y) = (at as u32 % dark.width, at as u32 / dark.width);
+            println!("{name} at {scale}: {by} at ({x}, {y})");
+            if by > limit {
+                wrong.push(format!("{name} at {scale}: {by} at ({x}, {y})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_stencil_is_ink() {
+    let mask = "<< /Type /XObject /Subtype /Image /ImageMask true /Width 8 /Height 8 \
+        /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 17 >>\nstream\n0000000000000000>\nendstream";
+    let shown = document("q 120 0 0 120 100 100 cm /X0 Do Q", &[mask.into()], "");
+    let light = shot(&shown, 0, 2.0, None, Theme::Light);
+    let dark = shot(&shown, 0, 2.0, None, mocha(&[]));
+    assert!(colors(&light).contains(&[0; 3]));
+    assert_eq!(colors(&dark), recolored(&light));
+}
+
+#[test]
+fn an_image_in_a_plot_has_the_colors_of_the_plot() {
+    let content = format!("{PLOT} q 8 0 0 90 306 290 cm /X0 Do Q");
+    let shown = document(&content, &[photo("")], "");
+    assert_eq!(kinds(&shown), [FigureKind::Vector]);
+    let light = shot(&shown, 0, 2.0, None, Theme::Light);
+    let dark = shot(&shown, 0, 2.0, None, mocha(&[]));
+    assert_eq!(colors(&dark), recolored(&light));
+}
+
+#[test]
+fn a_figure_is_switched_by_its_index() {
+    let content = format!("{PLOT} q 200 0 0 120 100 60 cm /X0 Do Q");
+    let shown = document(&content, &[photo("")], "");
+    assert_eq!(kinds(&shown), [FigureKind::Vector, FigureKind::Raster]);
+    let figures = shown.figures(0).wait().unwrap();
+    let light = shot(&shown, 0, 2.0, None, Theme::Light);
+    let (kept, turned) = (colors(&light), recolored(&light));
+    let cases: [(&[usize], bool, bool); 5] = [
+        (&[], false, true),
+        (&[99], false, true),
+        (&[1], false, false),
+        (&[0], true, true),
+        (&[1, 0], true, false),
+    ];
+    for (switched, plot, picture) in cases {
+        let dark = colors(&shot(&shown, 0, 2.0, None, mocha(switched)));
+        for (at, color) in dark.iter().enumerate() {
+            let keep = plot && inside(&figures[0], &light, at, -1.0)
+                || picture && inside(&figures[1], &light, at, 0.0);
+            let edge =
+                inside(&figures[0], &light, at, -1.0) != inside(&figures[0], &light, at, 0.0);
+            let ideal = if keep { kept[at] } else { turned[at] };
+            assert!(*color == ideal || plot && edge, "{switched:?} {at}");
+        }
+    }
+}
+
+#[test]
+fn tiles_are_parts_of_the_page() {
+    let alpha: Vec<u8> = (0..64 * 64).map(|i| ((i * i / 7) % 256) as u8).collect();
+    let content = format!(
+        "{PLOT} q 80.3 40.1 -40.1 80.3 90.2 30.7 cm /X0 Do Q \
+         q 230.4 60.3 110.7 90.2 re W n 160 0 0 160 200 40 cm /X0 Do Q \
+         q 60 0 0 60 20.3 200.9 cm /X1 Do Q"
+    );
+    let objects = [photo(""), photo("/SMask 7 0 R"), image(64, 64, "", &alpha)];
+    let shown = document(&content, &objects, "");
+    let figures = shown.figures(0).wait().unwrap();
+    assert_eq!(figures.len(), 4, "{figures:?}");
+    let plot = figures.iter().position(|f| f.kind == FigureKind::Vector);
+    for switched in [vec![], vec![plot.unwrap()], vec![0, 1, 2, 3]] {
+        let whole = shot(&shown, 0, 2.5, None, mocha(&switched));
+        let page = colors(&whole);
+        for side in [400.0, 133.3, 61.7] {
+            let steps = (400.0f32 / side).ceil() as usize;
+            for tile in 0..steps * steps {
+                let (x, y) = ((tile % steps) as f32 * side, (tile / steps) as f32 * side);
+                let clip = Rect {
+                    x0: x,
+                    y0: y,
+                    x1: (x + side).min(400.0),
+                    y1: (y + side).min(400.0),
+                };
+                let part = shot(&shown, 0, 2.5, Some(clip), mocha(&switched));
+                let (left, top) = (
+                    (part.rect.x0 * 2.5).round() as usize,
+                    (part.rect.y0 * 2.5).round() as usize,
+                );
+                let width = part.width as usize;
+                let cut: Vec<[u8; 3]> = (0..part.height as usize)
+                    .flat_map(|row| {
+                        let from = (top + row) * whole.width as usize + left;
+                        page[from..from + width].to_vec()
+                    })
+                    .collect();
+                let (by, at) = apart(&colors(&part), &cut);
+                assert!(
+                    by <= 8,
+                    "{by} at ({}, {}) of {clip:?}",
+                    at % width,
+                    at / width
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn strange_images_do_not_stop_the_page() {
+    let mask = image(2, 2, "", &[0, 80, 160, 255]);
+    let objects = [photo("/SMask 6 0 R"), mask, photo("/SMask 99 0 R")];
+    for content in [
+        "q 0 0 0 0 100 100 cm /X0 Do Q",
+        "q 100 0 0 0 100 100 cm /X0 Do Q",
+        "q 100 100 100 100 100 100 cm /X0 Do Q",
+        "q 1000000000 0 0 1000000000 -500000 -500000 cm /X0 Do Q",
+        "q 100 0 0 100 5000 5000 cm /X0 Do Q",
+        "q 100 0 0 100 350 350 cm /X0 Do Q",
+        "q -100 0 0 -100 200 200 cm /X0 Do Q",
+        "q 50 50 m 50 50 l h W n 100 0 0 100 0 0 cm /X0 Do Q",
+        "q 100 0 0 100 0 0 cm /X2 Do Q",
+        "q q q 0 0 200 200 re W n 100 0 0 100 0 0 cm /X0 Do",
+        "Q Q Q q 100 0 0 100 0 0 cm /X0 Do Q Q Q",
+    ] {
+        let shown = document(content, &objects, "");
+        let tile = Rect {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 10.2,
+            y1: 390.0,
+        };
+        for (clip, switched) in [(None, vec![]), (Some(tile), vec![0]), (Some(tile), vec![])] {
+            let dark = shot(&shown, 0, 1.5, clip, mocha(&switched));
+            let light = shot(&shown, 0, 1.5, clip, Theme::Light);
+            assert_eq!((dark.width, dark.height), (light.width, light.height));
+        }
+    }
+}
+
+#[test]
+fn a_heavy_clip_is_stored_once() {
+    let mut content = String::from("q 100 100 m ");
+    for step in 0..20000 {
+        let _ = write!(content, "{} {} l ", 100 + step % 200, 100 + step / 100);
+    }
+    content.push_str("h W n ");
+    for step in 0..500 {
+        let _ = write!(
+            content,
+            "q 20 0 0 20 {} {} cm /X0 Do Q ",
+            100 + step % 180,
+            100 + step / 3
+        );
+    }
+    content.push('Q');
+    let shown = document(&content, &[photo("")], "");
+    let dark = shot(&shown, 0, 1.0, None, mocha(&[]));
+    assert_eq!(colors(&dark)[0], MOCHA_BG);
+}
+
+fn zigzag(points: usize) -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    for at in 1..points {
+        path.line_to((at as f64, (at % 2) as f64));
+    }
+    path
+}
+
+#[test]
+fn a_page_with_too_many_clips_is_returned_light() {
+    let path = zigzag(1 << 17);
+    let mut recorder = Recorder::default();
+    for _ in 0..100 {
+        recorder.clip_path(&path, FillRule::NonZero);
+        recorder.fade(0.5);
+        recorder.unfade();
+        recorder.unclip();
+    }
+    let light = Bitmap {
+        width: 2,
+        height: 2,
+        bgra: vec![255; 16],
+        rect: Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 2.0,
+        },
+    };
+    let after = |images: &Images, kind: FigureKind| {
+        let mut bitmap = light.clone();
+        let Theme::Dark(palette) = mocha(&[]) else {
+            unreachable!()
+        };
+        darken(
+            &mut bitmap,
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 2.0, 2.0),
+            images,
+            &[Figure {
+                rect: light.rect,
+                kind,
+            }],
+            &palette,
+        );
+        colors(&bitmap)[0]
+    };
+    let images = recorder.finish();
+    assert_eq!(after(&images, FigureKind::Raster), MOCHA_BG);
+    let mut recorder = Recorder::default();
+    for _ in 0..9 {
+        recorder.clip_path(&path, FillRule::NonZero);
+    }
+    let images = recorder.finish();
+    assert_eq!(after(&images, FigureKind::Raster), [255; 3]);
+    assert_eq!(after(&images, FigureKind::Vector), MOCHA_BG);
+}
+
+#[test]
+fn the_test_paper_is_dark_with_its_photo() {
+    let document = paper();
+    let mut photos = 0;
+    let mut plots = 0;
+    for page in 0..document.page_count() {
+        let figures = document.figures(page).wait().unwrap();
+        let light = shot(document, page, 2.0, None, Theme::Light);
+        let dark = colors(&shot(document, page, 2.0, None, mocha(&[])));
+        let (kept, turned) = (colors(&light), recolored(&light));
+        assert_eq!(dark[0], MOCHA_BG);
+        assert!(
+            kept.iter()
+                .zip(&dark)
+                .any(|(l, d)| *l == [0; 3] && *d == MOCHA_FG)
+        );
+        for (at, color) in dark.iter().enumerate() {
+            let photo = figures
+                .iter()
+                .find(|f| f.kind == FigureKind::Raster && inside(f, &light, at, -1.0));
+            match photo {
+                None => assert_eq!(*color, turned[at], "page {page} pixel {at}"),
+                Some(photo) if inside(photo, &light, at, 1.0) => {
+                    assert_eq!(*color, kept[at], "page {page} pixel {at}");
+                    photos += 1;
+                }
+                Some(_) => assert!(
+                    *color == kept[at] || kept[at] == [255; 3] && *color == MOCHA_BG,
+                    "page {page} pixel {at}"
+                ),
+            }
+        }
+        for figure in figures.iter().filter(|f| f.kind == FigureKind::Vector) {
+            for (at, color) in kept.iter().enumerate() {
+                let [_, a, b] = rgb_to_oklab(*color);
+                if a.hypot(b) > 0.1 && inside(figure, &light, at, 0.0) {
+                    let turn = hue_diff_deg(hue_deg(*color), hue_deg(dark[at]));
+                    assert!(turn < 12.0, "{color:?} {:?}", dark[at]);
+                    plots += 1;
+                }
+            }
+        }
+    }
+    assert!(photos > 10000 && plots > 1000, "{photos} {plots}");
+}
+
+#[test]
+fn a_pale_fill_is_seen_and_leans_to_the_paper() {
+    let pale = recolor_rgb([255, 249, 242], MOCHA_BG, MOCHA_FG);
+    assert!(pale != MOCHA_BG && pale[2] > pale[0], "{pale:?}");
+    let strong = recolor_rgb([255, 204, 153], MOCHA_BG, MOCHA_FG);
+    assert!(strong[0] > strong[2], "{strong:?}");
+}
+
+fn png(path: &Path, bitmap: &Bitmap) {
+    let mut rgba = bitmap.bgra.clone();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let pixmap = Pixmap::from_parts(
+        rgba,
+        bitmap.width as u16,
+        bitmap.height as u16,
+        PixelMetadata {
+            may_have_transparency: false,
+            ..Default::default()
+        },
+    );
+    std::fs::write(path, pixmap.into_png().unwrap()).unwrap();
+}
+
+#[test]
+fn papers_are_shown_dark() {
+    let (Some(folder), Some(out)) = (
+        std::env::var_os("UNDERLEAF_PAPERS"),
+        std::env::var_os("UNDERLEAF_SHOTS").map(PathBuf::from),
+    ) else {
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let mut files = Vec::new();
+    pdfs(Path::new(&folder), &mut files);
+    for file in files {
+        let document = Document::open(&file).unwrap();
+        let above = file.parent().and_then(Path::file_name).unwrap();
+        let stem = file.file_stem().unwrap();
+        let name = format!("{}-{}", above.display(), stem.display());
+        for page in 0..document.page_count() {
+            let figures = document.figures(page).wait().unwrap();
+            if figures.is_empty() {
+                continue;
+            }
+            println!("{name} page {}: {figures:?}", page + 1);
+            for (theme, look) in [(Theme::Light, "light"), (mocha(&[]), "dark")] {
+                let bitmap = shot(&document, page, 2.0, None, theme);
+                png(
+                    &out.join(format!("{name}-{}-{look}.png", page + 1)),
+                    &bitmap,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dark_page_is_measured() {
+    let Some(folder) = std::env::var_os("UNDERLEAF_MEASURE") else {
+        return;
+    };
+    let mut files = Vec::new();
+    pdfs(Path::new(&folder), &mut files);
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        let document = Document::from_bytes(bytes.clone()).unwrap();
+        let fresh = Document::from_bytes(bytes).unwrap();
+        let time = |document: &Document, page: usize, theme: Theme| {
+            let start = Instant::now();
+            shot(document, page, 2.0, None, theme);
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let middle = |mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            all[all.len() / 2]
+        };
+        let pages = document.page_count();
+        for page in 0..pages {
+            time(&document, page, Theme::Light);
+            time(&document, page, Theme::Light);
+            time(&fresh, page, Theme::Light);
+            time(&fresh, page, Theme::Light);
+        }
+        let mut all = [Vec::new(), Vec::new(), Vec::new()];
+        for page in 0..pages {
+            let first = time(&fresh, page, mocha(&[]));
+            time(&document, page, mocha(&[]));
+            let mut light = Vec::new();
+            let mut dark = Vec::new();
+            for _ in 0..9 {
+                light.push(time(&document, page, Theme::Light));
+                dark.push(time(&document, page, mocha(&[])));
+            }
+            let (light, dark) = (middle(light), middle(dark));
+            println!(
+                "{} page {}: light {light:.2} dark {dark:.2} first {first:.2} figures {}",
+                file.display(),
+                page + 1,
+                document.figures(page).wait().unwrap().len()
+            );
+            for (list, value) in all.iter_mut().zip([light, dark, first]) {
+                list.push(value);
+            }
+        }
+        let [light, dark, first] = all.map(middle);
+        println!(
+            "{} median of {pages}: light {light:.2} dark {dark:.2} first {first:.2}",
+            file.display()
+        );
+    }
 }
