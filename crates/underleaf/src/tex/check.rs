@@ -357,7 +357,7 @@ fn scan_file_internal(file: &Path, text: &str) -> FileScanResult {
                         i = end;
                         continue;
                     }
-                    if name == "input" || name == "include"
+                    if matches!(name, "input" | "include")
                         && let Some((arg, _, _, end)) = parse_simple_brace_arg(line, after)
                     {
                         let target = arg.trim();
