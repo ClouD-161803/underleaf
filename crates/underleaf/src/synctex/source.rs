@@ -471,6 +471,21 @@ fn argument<'a>(span: &Span<'a>, at: usize) -> Option<(usize, Span<'a>)> {
     }
 }
 
+fn script<'a>(span: &Span<'a>, at: usize) -> Option<(usize, Span<'a>)> {
+    let (mut end, part) = argument(span, at)?;
+    let start = blank(span.text, at);
+    let Some(name) = span.text[start..end].strip_prefix('\\') else {
+        return Some((end, part));
+    };
+    if symbol(name).is_some() || !span.text[end..].starts_with('{') {
+        return Some((end, part));
+    }
+    while span.text[end..].starts_with('{') {
+        end = closing(span.text, end + 1, b'}')? + 1;
+    }
+    Some((end, span.part(start, end)))
+}
+
 fn option<'a>(span: &Span<'a>, at: usize) -> Option<(usize, Span<'a>)> {
     let i = blank(span.text, at);
     if !span.text[i..].starts_with('[') {
@@ -666,13 +681,13 @@ impl<'a> Scanner<'a> {
         let text = span.text;
         let operator = self.operator.take().filter(|_| self.display);
         let raised = text[at..].starts_with('^');
-        let Some((next, first)) = argument(span, at + 1) else {
+        let Some((next, first)) = script(span, at + 1) else {
             return at + 1;
         };
         let other = blank(text, next);
         let second = text[other..]
             .starts_with(if raised { '_' } else { '^' })
-            .then(|| argument(span, other + 1))
+            .then(|| script(span, other + 1))
             .flatten();
         let end = second.as_ref().map_or(next, |(next, _)| *next);
         let second = second.map(|(_, span)| span);
@@ -1367,6 +1382,7 @@ mod tests {
         assert_eq!(scan("$\\sum_{i}^n x$").1, "σnix");
         assert_eq!(scan("\\[\\sum_{i}^n x_a^b \\min_x\\]").1, "nσixbaminx");
         assert_eq!(scan("$$\\frac{\\sum_i^n}{2}$$").1, "σni2");
+        assert_eq!(scan("$L_\\text{ab}^\\text{cd}x$").1, "lcdabx");
     }
 
     #[test]

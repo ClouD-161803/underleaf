@@ -3,6 +3,8 @@ mod edits;
 mod parse;
 mod source;
 mod symbols;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::page::{PageText, Rect};
 use align::{Context, File, Grams, PageMap};
-use parse::Records;
+use parse::{Record, Records};
 use source::{Labels, Macros, Source as Text, Style};
 
 #[derive(Debug)]
@@ -215,7 +217,19 @@ impl SyncTex {
             pages.sort_by_key(|page| page.abs_diff(near));
         }
         let mut best: Option<Candidate> = None;
-        for page in pages {
+        let mut next = 0;
+        let mut widened = false;
+        loop {
+            if next == pages.len() {
+                if widened || best.as_ref().is_some_and(|(rank, ..)| rank.kind < 3) {
+                    break;
+                }
+                widened = true;
+                pages.extend(self.pages_after(index, position.line, &pages));
+                continue;
+            }
+            let page = pages[next];
+            next += 1;
             let Some(text) = text(page) else {
                 continue;
             };
@@ -384,7 +398,7 @@ impl SyncTex {
                     if let File::Source(other) = kind {
                         for (at, line) in self.sources[*other].text.lines().enumerate() {
                             if line.contains("\\printbibliography") {
-                                lines.push((*file, at as u32 + 1, at as u32 + 1));
+                                lines.push((*file, at as u32 + 1, at as u32 + 4));
                             }
                         }
                     }
@@ -429,6 +443,16 @@ impl SyncTex {
             pages.extend(self.line_spot(index, line as u32).map(|spot| spot.page));
         }
         pages
+    }
+
+    fn pages_after(&self, index: usize, line: u32, seen: &[usize]) -> Vec<usize> {
+        let near = |record: &Record| {
+            (line..line + 10).contains(&record.line)
+                && matches!(self.files.get(&record.input), Some(File::Source(other)) if *other == index)
+        };
+        (0..self.records.pages.len())
+            .filter(|page| !seen.contains(page) && self.records.pages[*page].iter().any(near))
+            .collect()
     }
 
     fn line_spot(&self, index: usize, line: u32) -> Option<Spot> {

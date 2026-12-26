@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::parse::{Kind, Record};
 use super::source::{Atom, Source, Style};
 use super::symbols::fold;
-use crate::page::PageText;
+use crate::page::{PageText, Rect};
 
 const UNKNOWN: char = '\0';
 const GRAM: usize = 7;
@@ -26,6 +26,7 @@ pub(super) struct Ink {
     gap: bool,
     pub glyph: u32,
     pub hit: Option<Hit>,
+    pub loose: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +36,7 @@ pub(super) struct Hint {
     pub high: u32,
     record: u32,
     sure: bool,
+    loose: bool,
 }
 
 #[derive(Debug)]
@@ -105,6 +107,9 @@ impl PageMap {
             part.1 += 1;
         }
         let hints = find_hints(text, &order, records, context);
+        for ink in &mut inks {
+            ink.loose = hints[ink.glyph as usize].is_some_and(|hint| hint.loose);
+        }
         let mut matched: Vec<Option<(u32, u32)>> = vec![None; inks.len()];
         for task in tasks(&inks, &hints, context) {
             solve(&task, &mut inks, &mut matched, context.sources);
@@ -165,6 +170,7 @@ fn read_inks(text: &PageText, order: &[u32]) -> Vec<Ink> {
                 gap,
                 glyph: index,
                 hit: None,
+                loose: false,
             });
             continue;
         }
@@ -176,6 +182,7 @@ fn read_inks(text: &PageText, order: &[u32]) -> Vec<Ink> {
                     gap: std::mem::take(&mut gap),
                     glyph: index,
                     hit: None,
+                    loose: false,
                 });
             });
         }
@@ -247,6 +254,7 @@ fn find_hints(
                 high: first.max(second),
                 record,
                 sure,
+                loose: false,
             })
         };
         hints[index as usize] = match (before, after) {
@@ -267,11 +275,40 @@ fn find_hints(
             },
         };
     }
-    fill_hints(order, records, context, &mut hints);
+    fill_hints(text, order, records, context, &mut hints);
     hints
 }
 
+fn enclosing(rect: &Rect, records: &[Record], context: &Context<'_>) -> Option<Hint> {
+    let (x, y) = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
+    let mut best: Option<(f32, usize)> = None;
+    for (index, record) in records.iter().enumerate() {
+        let inside = matches!(record.kind, Kind::Horizontal | Kind::Vertical)
+            && record.line > 0
+            && record.x <= x
+            && x <= record.x + record.width
+            && record.y - record.height <= y
+            && y <= record.y + record.depth
+            && matches!(context.files.get(&record.input), Some(File::Source(_)));
+        let area = record.width * (record.height + record.depth);
+        if inside && best.is_none_or(|(other, _)| area < other) {
+            best = Some((area, index));
+        }
+    }
+    let (_, index) = best?;
+    let line = records[index].line - 1;
+    Some(Hint {
+        file: records[index].input,
+        low: line,
+        high: line,
+        record: index as u32,
+        sure: true,
+        loose: true,
+    })
+}
+
 fn fill_hints(
+    text: &PageText,
     order: &[u32],
     records: &[Record],
     context: &Context<'_>,
@@ -311,11 +348,16 @@ fn fill_hints(
                 high,
                 record: start as u32,
                 sure: false,
+                loose: false,
             })
             .or(before)
             .or(after);
+        let wide = filled.is_some_and(|hint| hint.high - hint.low > 10);
         for index in &order[at..end] {
-            hints[*index as usize] = filled;
+            let boxed = (wide || end - at >= 12)
+                .then(|| enclosing(&text.glyphs[*index as usize].rect, records, context))
+                .flatten();
+            hints[*index as usize] = boxed.or(filled);
         }
         at = end;
     }
@@ -523,7 +565,7 @@ fn solve(task: &Task, inks: &mut [Ink], matched: &mut [Option<(u32, u32)>], sour
                 start: place.start,
                 end: place.end,
                 exact: true,
-                direct: task.direct,
+                direct: task.direct && !inks[index].loose,
             });
         }
     }
@@ -545,7 +587,12 @@ fn keep(task: &Task, inks: &[Ink], found: &mut [Option<u32>]) {
         .map(|i| {
             let start = i.saturating_sub(5);
             let end = (i + 6).min(count);
-            (sums[end] - sums[start]) as usize * 3 < end - start
+            let share = if inks[task.inks[i] as usize].loose {
+                2
+            } else {
+                1
+            };
+            ((sums[end] - sums[start]) as usize * 3) < (end - start) * share
         })
         .collect();
     for (atom, weak) in found.iter_mut().zip(weak) {
@@ -572,7 +619,7 @@ fn words(
             end += 1;
         }
         let missing = (i..end).filter(|at| found[*at].is_none()).count();
-        if missing * 2 > end - i {
+        if missing * 2 > end - i && !inks[task.inks[i] as usize].loose {
             let mut a = i;
             let mut b = end;
             let letter = |at: usize| inks[task.inks[at] as usize].ch.is_alphanumeric();
@@ -656,7 +703,7 @@ fn bridge(
                             start: atom.start,
                             end: atom.end,
                             exact: inks[index].ch == UNKNOWN,
-                            direct: task.direct,
+                            direct: task.direct && !inks[index].loose,
                         });
                     }
                 }
@@ -877,6 +924,20 @@ fn find_run(
             }
         }
     }
+    let anchor = inks[start..end]
+        .iter()
+        .find_map(|ink| hints[ink.glyph as usize])
+        .and_then(|hint| bands(&hint, context));
+    votes.sort_by_cached_key(|(at, source, atom)| match anchor {
+        Some((home, band, _)) if home == *source as usize => (*at, 0, atom.abs_diff(band.0)),
+        Some(_) => (*at, 1, 0),
+        None => {
+            let source = &context.sources[*source as usize];
+            let line = source.line_of(source.atoms[*atom as usize].start);
+            let text = &source.text[source.offset(line, 0) as usize..];
+            (*at, !is_heading(text) as u32, 0)
+        }
+    });
     let mut at = 0;
     while at < votes.len() {
         let (ink, source, atom) = votes[at];
@@ -918,6 +979,20 @@ fn find_run(
             at += 1;
         }
     }
+}
+
+fn is_heading(line: &str) -> bool {
+    let line = line.trim_start();
+    [
+        "\\sub",
+        "\\section",
+        "\\chapter",
+        "\\part",
+        "\\title",
+        "\\paragraph",
+    ]
+    .iter()
+    .any(|command| line.starts_with(command))
 }
 
 fn is_bibliography(hint: &Hint, context: &Context<'_>) -> bool {
