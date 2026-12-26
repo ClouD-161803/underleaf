@@ -1,20 +1,20 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas, fill, outline,
-    point, px, size,
+    App, BorderStyle, Bounds, ClickEvent, ContentMask, Context, Corners, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PaintQuad, PinchEvent, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
+    TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use ui::{ButtonLike, ButtonStyle, CommonAnimationExt as _, TintColor, Tooltip, prelude::*};
 use underleaf::{
     page::{PageText, Rect},
-    pdf::{Bitmap, RenderRequest},
+    pdf::{Bitmap, Palette, RenderRequest, Theme},
     synctex::{At, Spot},
     view::{Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage},
 };
@@ -25,7 +25,7 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, Recompile, open_origin,
+    FitPage, FitText, Jump, Motion, Recompile, ToggleDark, open_origin,
     paper::{BuildState, Paper, PaperEvent},
     text,
 };
@@ -35,12 +35,14 @@ const SAVE_PLACE: Duration = Duration::from_millis(500);
 const LINE: Pixels = px(20.0);
 const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
+const FLIP: Duration = Duration::from_millis(400);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Want {
     revision: usize,
     scale: f32,
     clip: Option<Rect>,
+    theme: Theme,
 }
 
 struct Shown {
@@ -89,9 +91,28 @@ enum Waiting {
     Arrive(Spot),
 }
 
-struct Frames {
+struct Flip {
+    old: HashMap<Slot, Shown>,
+    theme: Theme,
+    from: Point<Pixels>,
+    start: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Layer {
     pages: Vec<Bounds<Pixels>>,
+    paper: Hsla,
     images: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
+}
+
+struct Circle {
+    center: Point<Pixels>,
+    radius: Pixels,
+}
+
+struct Frames {
+    below: Layer,
+    above: Option<(Layer, Circle)>,
     marks: Vec<PaintQuad>,
 }
 
@@ -112,6 +133,7 @@ pub struct PdfView {
     text_tasks: HashMap<usize, Task<()>>,
     waiting: Option<Waiting>,
     gesture: Option<Gesture>,
+    flip: Option<Flip>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
     _paper: Subscription,
@@ -138,6 +160,7 @@ impl PdfView {
             text_tasks: HashMap::new(),
             waiting: None,
             gesture: None,
+            flip: None,
             settle: None,
             save_place: None,
             _paper: subscription,
@@ -167,7 +190,8 @@ impl PdfView {
         self.texts = Texts::default();
         self.waiting = None;
         self.rendering.clear();
-        for (_, shown) in self.shown.drain() {
+        let old = self.flip.take().map(|flip| flip.old).unwrap_or_default();
+        for shown in self.shown.drain().chain(old).map(|(_, shown)| shown) {
             window.drop_image(shown.image).log_err();
         }
         self.load(cx);
@@ -276,7 +300,79 @@ impl PdfView {
         self.texts.0.resize_with(pages, || None);
     }
 
-    fn want(&self, page: &VisiblePage, scale_factor: f32, revision: usize) -> (Want, Option<Want>) {
+    fn theme(&self, cx: &App) -> Theme {
+        if !self.paper.read(cx).is_dark(cx) {
+            return Theme::Light;
+        }
+        let colors = cx.theme().colors();
+        Theme::Dark(Palette {
+            background: rgb(colors.editor_background),
+            foreground: rgb(colors.editor_foreground),
+            ..Palette::default()
+        })
+    }
+
+    fn switch_theme(&mut self, from: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_flip(window);
+        self.flip = Some(Flip {
+            old: std::mem::take(&mut self.shown),
+            theme: self.theme(cx),
+            from,
+            start: None,
+        });
+        self.rendering.clear();
+        self.paper.update(cx, |paper, cx| paper.switch_theme(cx));
+        cx.notify();
+    }
+
+    fn end_flip(&mut self, window: &mut Window) {
+        if let Some(flip) = self.flip.take() {
+            for (_, shown) in flip.old {
+                window.drop_image(shown.image).log_err();
+            }
+        }
+    }
+
+    fn circle(&mut self, visible: &[VisiblePage], window: &mut Window) -> Option<Pixels> {
+        let ready = visible.iter().all(|page| {
+            self.shown.contains_key(&Slot {
+                page: page.page,
+                detail: false,
+            })
+        });
+        let bounds = self.bounds;
+        let flip = self.flip.as_mut()?;
+        if flip.start.is_none() && ready {
+            flip.start = Some(Instant::now());
+        }
+        let share = flip.start.map_or(0.0, |start| {
+            start.elapsed().as_secs_f32() / FLIP.as_secs_f32()
+        });
+        if share >= 1.0 {
+            self.end_flip(window);
+            return None;
+        }
+        window.request_animation_frame();
+        let far = |at: Pixels, from: Pixels, to: Pixels| f32::from((at - from).max(to - at));
+        let full = far(flip.from.x, bounds.left(), bounds.right()).hypot(far(
+            flip.from.y,
+            bounds.top(),
+            bounds.bottom(),
+        ));
+        let eased = ease_out_quint()(share);
+        Some(px(match flip.theme {
+            Theme::Light => full * (1.0 - eased),
+            Theme::Dark(_) => full * eased,
+        }))
+    }
+
+    fn want(
+        &self,
+        page: &VisiblePage,
+        scale_factor: f32,
+        revision: usize,
+        theme: &Theme,
+    ) -> (Want, Option<Want>) {
         let viewport = self.view.viewport();
         let full = viewport.scale() * scale_factor;
         let side = viewport
@@ -287,11 +383,13 @@ impl PdfView {
             revision,
             scale: full.min(most),
             clip: None,
+            theme: theme.clone(),
         };
         let detail = (full > most).then_some(Want {
             revision,
             scale: full,
             clip: Some(page.visible),
+            theme: theme.clone(),
         });
         (base, detail)
     }
@@ -308,9 +406,10 @@ impl PdfView {
             .set_window(bounds.size.width.into(), bounds.size.height.into());
         let scale_factor = window.scale_factor();
         let visible = self.view.viewport().visible();
+        let theme = self.theme(cx);
         let mut frames = Frames {
-            pages: Vec::new(),
-            images: Vec::new(),
+            below: Layer::default(),
+            above: None,
             marks: Vec::new(),
         };
         let Some(revision) = self.paper.read(cx).pdf().map(|pdf| pdf.revision) else {
@@ -318,7 +417,7 @@ impl PdfView {
         };
         let mut wanted = HashSet::new();
         for page in &visible {
-            let (base, detail) = self.want(page, scale_factor, revision);
+            let (base, detail) = self.want(page, scale_factor, revision, &theme);
             let slot = Slot {
                 page: page.page,
                 detail: false,
@@ -350,7 +449,7 @@ impl PdfView {
                     ..VisiblePage::default()
                 };
                 wanted.insert(slot);
-                self.request(slot, self.want(&page, scale_factor, revision).0, cx);
+                self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
             }
         }
         self.rendering.retain(|slot, _| wanted.contains(slot));
@@ -381,30 +480,54 @@ impl PdfView {
                 ),
             )
         };
+        let radius = self.circle(&visible, window);
+        let layer = |shown: &HashMap<Slot, Shown>, theme: &Theme| {
+            let mut layer = Layer {
+                paper: paper_color(theme),
+                ..Layer::default()
+            };
+            for page in &visible {
+                let origin = (page.rect.x0, page.rect.y0);
+                let whole = Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: (page.rect.x1 - page.rect.x0) / scale,
+                    y1: (page.rect.y1 - page.rect.y0) / scale,
+                };
+                layer.pages.push(place(origin, whole));
+                for detail in [false, true] {
+                    let slot = Slot {
+                        page: page.page,
+                        detail,
+                    };
+                    if let Some(shown) = shown.get(&slot) {
+                        layer
+                            .images
+                            .push((shown.image.clone(), place(origin, shown.rect)));
+                    }
+                }
+            }
+            layer
+        };
+        frames.below = layer(&self.shown, &theme);
+        if let (Some(flip), Some(radius)) = (&self.flip, radius) {
+            let circle = Circle {
+                center: flip.from,
+                radius,
+            };
+            let old = layer(&flip.old, &flip.theme);
+            if flip.theme == Theme::Light {
+                frames.above = Some((old, circle));
+            } else {
+                let new = std::mem::replace(&mut frames.below, old);
+                frames.above = Some((new, circle));
+            }
+        }
         let caret = self.view.caret_rects(&self.texts);
         let focused = self.focus_handle.is_focused(window);
         let player = cx.theme().players().local();
         for page in &visible {
-            let rect = page.rect;
-            let origin = (rect.x0, rect.y0);
-            let whole = Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: (rect.x1 - rect.x0) / scale,
-                y1: (rect.y1 - rect.y0) / scale,
-            };
-            frames.pages.push(place(origin, whole));
-            for detail in [false, true] {
-                let slot = Slot {
-                    page: page.page,
-                    detail,
-                };
-                if let Some(shown) = self.shown.get(&slot) {
-                    frames
-                        .images
-                        .push((shown.image.clone(), place(origin, shown.rect)));
-                }
-            }
+            let origin = (page.rect.x0, page.rect.y0);
             if let Some(caret) = caret.filter(|caret| caret.page == page.page) {
                 frames
                     .marks
@@ -423,6 +546,7 @@ impl PdfView {
     fn request(&mut self, slot: Slot, want: Want, cx: &mut Context<Self>) {
         let satisfied = |have: &Want| {
             have.revision == want.revision
+                && have.theme == want.theme
                 && have.scale == want.scale
                 && match (have.clip, want.clip) {
                     (Some(have), Some(want)) => contains(have, want),
@@ -465,29 +589,32 @@ impl PdfView {
             page: slot.page,
             scale: want.scale,
             clip: want.clip,
-            ..Default::default()
+            theme: want.theme.clone(),
         });
-        let task = cx.spawn(async move |this, cx| {
-            let bitmap = pending.await;
-            this.update(cx, |this, cx| {
-                if this
-                    .rendering
-                    .get(&slot)
-                    .is_some_and(|rendering| rendering.want == want)
-                {
-                    this.rendering.remove(&slot);
-                }
-                if let Some(bitmap) = bitmap.log_err()
-                    && let Some((image, rect)) = to_image(bitmap)
-                {
-                    let old = this.shown.insert(slot, Shown { image, rect, want });
-                    if let Some(old) = old {
-                        cx.defer(move |cx| cx.drop_image(old.image, None));
+        let task = cx.spawn({
+            let want = want.clone();
+            async move |this, cx| {
+                let bitmap = pending.await;
+                this.update(cx, |this, cx| {
+                    if this
+                        .rendering
+                        .get(&slot)
+                        .is_some_and(|rendering| rendering.want == want)
+                    {
+                        this.rendering.remove(&slot);
                     }
-                    cx.notify();
-                }
-            })
-            .ok();
+                    if let Some(bitmap) = bitmap.log_err()
+                        && let Some((image, rect)) = to_image(bitmap)
+                    {
+                        let old = this.shown.insert(slot, Shown { image, rect, want });
+                        if let Some(old) = old {
+                            cx.defer(move |cx| cx.drop_image(old.image, None));
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
         });
         self.rendering.insert(slot, Rendering { want, _task: task });
     }
@@ -628,6 +755,10 @@ impl PdfView {
         self.set_mode(Mode::FitPage, cx);
     }
 
+    fn toggle_dark(&mut self, _: &ToggleDark, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_theme(self.bounds.top_right(), window, cx);
+    }
+
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.view.viewport_mut().set_mode(mode);
         self.place_changed(cx);
@@ -675,6 +806,14 @@ impl PdfView {
             .child(recompile)
             .child(div().flex_1())
             .child(
+                ButtonLike::new("dark")
+                    .child(contrast(cx))
+                    .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDark, cx))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.switch_theme(event.position(), window, cx)
+                    })),
+            )
+            .child(
                 IconButton::new("fit-text", IconName::ArrowRightLeft)
                     .icon_size(IconSize::Small)
                     .toggle_state(mode == Mode::FitText)
@@ -695,6 +834,16 @@ impl PdfView {
     }
 }
 
+fn contrast(cx: &App) -> impl IntoElement {
+    let color = cx.theme().colors().icon;
+    div()
+        .size(px(12.0))
+        .rounded_full()
+        .border_1()
+        .border_color(color)
+        .child(div().w(px(5.0)).h_full().rounded_l_full().bg(color))
+}
+
 fn contains(outer: Rect, inner: Rect) -> bool {
     const SLACK: f32 = 0.01;
     outer.x0 <= inner.x0 + SLACK
@@ -709,15 +858,56 @@ fn to_image(bitmap: Bitmap) -> Option<(Arc<RenderImage>, Rect)> {
     Some((Arc::new(image), bitmap.rect))
 }
 
+fn rgb(color: Hsla) -> [u8; 3] {
+    let color = color.to_rgb();
+    [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8)
+}
+
+fn paper_color(theme: &Theme) -> Hsla {
+    match theme {
+        Theme::Light => gpui::white(),
+        Theme::Dark(palette) => {
+            let [r, g, b] = palette.background.map(u32::from);
+            gpui::rgb(r << 16 | g << 8 | b).into()
+        }
+    }
+}
+
+fn paint_layer(layer: &Layer, window: &mut Window) {
+    for page in &layer.pages {
+        window.paint_quad(fill(*page, layer.paper));
+    }
+    for (image, bounds) in &layer.images {
+        window
+            .paint_image(
+                *bounds,
+                *bounds,
+                Corners::default(),
+                image.clone(),
+                0,
+                false,
+            )
+            .log_err();
+    }
+}
+
 fn paint(bounds: Bounds<Pixels>, frames: Frames, window: &mut Window, _: &mut App) {
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        for page in frames.pages {
-            window.paint_quad(fill(page, gpui::white()));
-        }
-        for (image, bounds) in frames.images {
-            window
-                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
-                .log_err();
+        paint_layer(&frames.below, window);
+        if let Some((layer, circle)) = &frames.above {
+            let step = px(1.0);
+            let end = bounds.bottom().min(circle.center.y + circle.radius);
+            let mut top = bounds.top().max(circle.center.y - circle.radius);
+            while top < end {
+                let height = f32::from(top + step / 2.0 - circle.center.y);
+                let radius = f32::from(circle.radius);
+                let half = px((radius * radius - height * height).max(0.0).sqrt());
+                let strip = Bounds::new(point(circle.center.x - half, top), size(half * 2.0, step));
+                window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
+                    paint_layer(layer, window)
+                });
+                top += step;
+            }
         }
         for mark in frames.marks {
             window.paint_quad(mark);
@@ -740,6 +930,7 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::jump))
             .on_action(cx.listener(Self::motion))
             .on_action(cx.listener(Self::recompile))
+            .on_action(cx.listener(Self::toggle_dark))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
             .size_full()

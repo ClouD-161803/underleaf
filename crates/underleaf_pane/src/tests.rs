@@ -4,12 +4,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use editor::Editor;
 use gpui::{
     AppContext as _, Entity, HeadlessAppContext, KeyBinding, Render, RenderImage, TestAppContext,
     VisualTestContext, Window, actions, canvas, div, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
-use editor::Editor;
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::build::{Finding, Kind};
@@ -208,7 +208,15 @@ fn a_page_is_drawn_in_the_pane() {
     let paper = cx.update(|cx| Paper::open(folder.root(), cx));
     let window = cx
         .open_window(size(px(700.0), px(900.0)), |window, cx| {
-            cx.new(|cx| PdfView::new(paper.clone(), None, gpui::WeakEntity::new_invalid(), window, cx))
+            cx.new(|cx| {
+                PdfView::new(
+                    paper.clone(),
+                    None,
+                    gpui::WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                )
+            })
         })
         .unwrap();
     let start = Instant::now();

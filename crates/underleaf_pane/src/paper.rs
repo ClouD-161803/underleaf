@@ -5,16 +5,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use db::kvp::KeyValueStore;
 use futures::channel::oneshot;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, Subscription, Task,
-    WeakEntity,
+    TaskExt as _, WeakEntity,
 };
 use project::Project;
+use theme::ActiveTheme as _;
 use underleaf::{
     build::{self, Cancel, Options, Outcome, Target},
-    pdf::Document,
     page::PageText,
+    pdf::Document,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
     view::compute_text_box,
 };
@@ -64,6 +66,7 @@ pub struct Paper {
     pdf: Option<Pdf>,
     outcome: Option<Outcome>,
     state: BuildState,
+    dark: Option<bool>,
     revision: usize,
     cancel: Cancel,
     work: Option<Task<()>>,
@@ -92,6 +95,11 @@ impl Paper {
 
     fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let target = build::paper(&root);
+        let dark = KeyValueStore::global(cx)
+            .read_kvp(&dark_key(&root))
+            .log_err()
+            .flatten()
+            .and_then(|dark| dark.parse().ok());
         let first = cx.background_spawn({
             let target = target.clone();
             async move {
@@ -127,6 +135,7 @@ impl Paper {
             pdf: None,
             outcome: None,
             state: BuildState::Building,
+            dark,
             revision: 0,
             cancel: Cancel::default(),
             work: Some(work),
@@ -177,6 +186,28 @@ impl Paper {
 
     pub fn state(&self) -> BuildState {
         self.state
+    }
+
+    pub fn is_dark(&self, cx: &App) -> bool {
+        self.dark
+            .unwrap_or_else(|| !cx.theme().appearance().is_light())
+    }
+
+    pub fn switch_theme(&mut self, cx: &mut Context<Self>) {
+        let dark = !self.is_dark(cx);
+        let zed = !cx.theme().appearance().is_light();
+        self.dark = (dark != zed).then_some(dark);
+        let key = dark_key(self.root());
+        let store = KeyValueStore::global(cx);
+        let choice = self.dark;
+        cx.background_spawn(async move {
+            match choice {
+                Some(dark) => store.write_kvp(key, dark.to_string()).await,
+                None => store.delete_kvp(key).await,
+            }
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
@@ -358,4 +389,8 @@ fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
         revision: 0,
         written,
     })
+}
+
+fn dark_key(root: &Path) -> String {
+    format!("underleaf-dark:{}", root.display())
 }

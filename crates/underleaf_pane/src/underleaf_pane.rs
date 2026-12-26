@@ -28,7 +28,10 @@ use workspace::{Pane, SaveIntent, SplitDirection, Workspace, register_serializab
 
 use crate::{motion::Motion, paper::Paper, pdf_view::PdfView};
 
-actions!(underleaf, [OpenPdf, Jump, Recompile, FitText, FitPage]);
+actions!(
+    underleaf,
+    [OpenPdf, Jump, Recompile, FitText, FitPage, ToggleDark]
+);
 
 const SETTLE: Duration = Duration::from_millis(100);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
@@ -49,7 +52,11 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Recompile, Some(TEX)),
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
     ]);
-    cx.bind_keys(motion::KEYS.iter().map(|(keys, motion)| KeyBinding::new(keys, *motion, Some(PDF))));
+    cx.bind_keys(
+        motion::KEYS
+            .iter()
+            .map(|(keys, motion)| KeyBinding::new(keys, *motion, Some(PDF))),
+    );
 }
 
 fn watch_workspace(
