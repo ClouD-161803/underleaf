@@ -1,7 +1,7 @@
 use gpui::Action;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use underleaf::view::Command;
+use underleaf::{page::PageText, view::Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = underleaf)]
@@ -62,6 +62,28 @@ pub const KEYS: &[(&str, Motion)] = &[
     ("y", Motion::Yank),
     ("cmd-c", Motion::Yank),
 ];
+
+pub fn follow(old: &PageText, new: &PageText, glyph: usize) -> usize {
+    for (before, after) in [(12, 12), (4, 4), (12, 0), (0, 12)] {
+        let start = glyph.saturating_sub(before);
+        let end = (glyph + after + 1).min(old.glyphs.len());
+        if start >= end {
+            return glyph;
+        }
+        let around = &old.glyphs[start..end];
+        let same = new
+            .glyphs
+            .windows(around.len())
+            .enumerate()
+            .filter(|(_, there)| there.iter().zip(around).all(|(a, b)| a.text == b.text))
+            .map(|(at, _)| at + glyph - start)
+            .min_by_key(|at| at.abs_diff(glyph));
+        if let Some(same) = same {
+            return same;
+        }
+    }
+    glyph
+}
 
 impl Motion {
     pub fn command(self) -> Command {

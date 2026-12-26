@@ -53,7 +53,7 @@ pub(crate) fn caret_rects_for(caret: Caret, source: &impl PageSource) -> Option<
         return None;
     }
     let g_idx = caret.glyph.min(pt.glyphs.len() - 1);
-    let caret_rect = pt.glyphs[g_idx].rect;
+    let caret_rect = range_rect(pt, &(g_idx..g_idx + 1))?;
     let lines = page_lines(pt);
     let line_rect = find_range_index(&lines, g_idx)
         .and_then(|li| range_rect(pt, &lines[li]))
@@ -65,20 +65,25 @@ pub(crate) fn caret_rects_for(caret: Caret, source: &impl PageSource) -> Option<
     })
 }
 
+fn ascending(ranges: &[Range<usize>], n: usize) -> Vec<Range<usize>> {
+    let mut from = 0;
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let range = r.start.max(from)..r.end.min(n);
+        if range.start < range.end {
+            from = range.end;
+            out.push(range);
+        }
+    }
+    out
+}
+
 pub(crate) fn page_lines(pt: &PageText) -> Vec<Range<usize>> {
     let n = pt.glyphs.len();
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .lines
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.lines, n);
     if out.is_empty() {
         out.push(0..n);
     }
@@ -108,15 +113,7 @@ pub(crate) fn page_space_words(pt: &PageText) -> Vec<Range<usize>> {
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .words
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.words, n);
     if !out.is_empty() {
         return out;
     }
@@ -173,15 +170,7 @@ pub(crate) fn page_paragraphs(pt: &PageText) -> Vec<Range<usize>> {
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .paragraphs
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.paragraphs, n);
     if out.is_empty() {
         out.push(0..n);
     }
@@ -292,9 +281,7 @@ fn first_visible_glyph(pt: &PageText, vis: Rect) -> Option<usize> {
         };
         let better = match best {
             None => true,
-            Some((_, bdy, bdx)) => {
-                dy < bdy - 1e-3 || ((dy - bdy).abs() <= 1e-3 && dx < bdx)
-            }
+            Some((_, bdy, bdx)) => dy < bdy - 1e-3 || ((dy - bdy).abs() <= 1e-3 && dx < bdx),
         };
         if better {
             best = Some((glyph, dy, dx));
@@ -371,7 +358,10 @@ pub(crate) fn move_horizontal(
     let li = find_range_index(&lines, caret.glyph).unwrap_or(0);
     let line = &lines[li];
     let next = if delta < 0 {
-        caret.glyph.saturating_sub(delta.unsigned_abs()).max(line.start)
+        caret
+            .glyph
+            .saturating_sub(delta.unsigned_abs())
+            .max(line.start)
     } else {
         caret.glyph.saturating_add(delta as usize).min(line.end - 1)
     };
@@ -497,17 +487,25 @@ pub(crate) fn move_word_forward(
 ) -> Result<MotionResult, usize> {
     let mut page = caret.page;
     let mut glyph = caret.glyph;
-    for _ in 0..count.max(1) {
+    let mut remaining = count.max(1);
+    let mut at_page_start = false;
+    while remaining > 0 {
         let pt = source.page_text(page).ok_or(page)?;
         let words = page_words(pt);
-        let next_wi = words.iter().position(|w| w.start > glyph);
-        if let Some(wi) = next_wi {
-            glyph = words[wi].start;
-        } else if let Some(next_p) = next_text_page(page, source)? {
-            let next_pt = source.page_text(next_p).ok_or(next_p)?;
-            let next_words = page_words(next_pt);
+        let first_idx = if at_page_start {
+            0
+        } else {
+            words.partition_point(|w| w.start <= glyph)
+        };
+        let avail = words.len() - first_idx;
+        if remaining <= avail {
+            glyph = words[first_idx + remaining - 1].start;
+            break;
+        }
+        remaining -= avail;
+        if let Some(next_p) = next_text_page(page, source)? {
             page = next_p;
-            glyph = next_words[0].start;
+            at_page_start = true;
         } else {
             glyph = words.last().map(|w| w.end - 1).unwrap_or(glyph);
             break;
@@ -527,17 +525,24 @@ pub(crate) fn move_word_backward(
 ) -> Result<MotionResult, usize> {
     let mut page = caret.page;
     let mut glyph = caret.glyph;
-    for _ in 0..count.max(1) {
+    let mut remaining = count.max(1);
+    let mut at_page_end = false;
+    while remaining > 0 {
         let pt = source.page_text(page).ok_or(page)?;
         let words = page_words(pt);
-        let prev_wi = words.iter().rposition(|w| w.start < glyph);
-        if let Some(wi) = prev_wi {
-            glyph = words[wi].start;
-        } else if let Some(prev_p) = prev_text_page(page, source)? {
-            let prev_pt = source.page_text(prev_p).ok_or(prev_p)?;
-            let prev_words = page_words(prev_pt);
+        let avail = if at_page_end {
+            words.len()
+        } else {
+            words.partition_point(|w| w.start < glyph)
+        };
+        if remaining <= avail {
+            glyph = words[avail - remaining].start;
+            break;
+        }
+        remaining -= avail;
+        if let Some(prev_p) = prev_text_page(page, source)? {
             page = prev_p;
-            glyph = prev_words.last().map(|w| w.start).unwrap_or(0);
+            at_page_end = true;
         } else {
             glyph = words.first().map(|w| w.start).unwrap_or(0);
             break;
@@ -557,17 +562,25 @@ pub(crate) fn move_word_end(
 ) -> Result<MotionResult, usize> {
     let mut page = caret.page;
     let mut glyph = caret.glyph;
-    for _ in 0..count.max(1) {
+    let mut remaining = count.max(1);
+    let mut at_page_start = false;
+    while remaining > 0 {
         let pt = source.page_text(page).ok_or(page)?;
         let words = page_words(pt);
-        let next_wi = words.iter().position(|w| w.end - 1 > glyph);
-        if let Some(wi) = next_wi {
-            glyph = words[wi].end - 1;
-        } else if let Some(next_p) = next_text_page(page, source)? {
-            let next_pt = source.page_text(next_p).ok_or(next_p)?;
-            let next_words = page_words(next_pt);
+        let first_idx = if at_page_start {
+            0
+        } else {
+            words.partition_point(|w| w.end - 1 <= glyph)
+        };
+        let avail = words.len() - first_idx;
+        if remaining <= avail {
+            glyph = words[first_idx + remaining - 1].end - 1;
+            break;
+        }
+        remaining -= avail;
+        if let Some(next_p) = next_text_page(page, source)? {
             page = next_p;
-            glyph = next_words[0].end - 1;
+            at_page_start = true;
         } else {
             glyph = words.last().map(|w| w.end - 1).unwrap_or(glyph);
             break;
@@ -937,7 +950,8 @@ pub(crate) fn range_rect(pt: &PageText, range: &Range<usize>) -> Option<Rect> {
         x1 = x1.max(g.rect.x1);
         y1 = y1.max(g.rect.y1);
     }
-    Some(Rect { x0, y0, x1, y1 })
+    let finite = [x0, y0, x1, y1].iter().all(|v| v.is_finite());
+    finite.then_some(Rect { x0, y0, x1, y1 })
 }
 
 pub(crate) fn find_range_index(ranges: &[Range<usize>], glyph: usize) -> Option<usize> {
@@ -948,7 +962,7 @@ pub(crate) fn find_range_index(ranges: &[Range<usize>], glyph: usize) -> Option<
     Some(idx.min(ranges.len() - 1))
 }
 
-fn nearest_glyph_in_line(
+pub(crate) fn nearest_glyph_in_line(
     pt: &PageText,
     line: &Range<usize>,
     x: f32,
@@ -981,7 +995,7 @@ fn nearest_glyph_in_line(
     best.map(|(i, _, _, _)| i)
 }
 
-fn axis_distance(v: f32, lo: f32, hi: f32) -> f32 {
+pub(crate) fn axis_distance(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo {
         lo - v
     } else if v > hi {

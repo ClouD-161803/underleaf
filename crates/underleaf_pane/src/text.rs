@@ -2,15 +2,30 @@ pub const TAB: &str = "PDF";
 pub const RECOMPILE: &str = "Recompile";
 pub const FIT_TEXT: &str = "Fit text to width";
 pub const FIT_PAGE: &str = "Fit page to window";
-pub const BUILDING: &str = "The first build is running.";
-pub const NO_PDF: &str = "There is no PDF yet. The build failed.";
-pub const FAULT: &str = "The build stopped on an internal error.";
-pub const DARK: &str = "Switch dark mode";
-pub const DRAFT: &str = "Draft without images";
+pub const BUILDING: &str = "Building the PDF.";
+pub const NO_PDF: &str = "The build failed and did not produce a PDF. Press g l to open the log.";
+pub const UNREADABLE: &str = "The build has ended, but its PDF could not be read.";
+pub const FAULT: &str =
+    "The build stopped after an internal error. Check Zed's log and try recompiling.";
+pub const PAPER: &str = "Show full paper";
+pub const DARK: &str = "Toggle dark mode";
+pub const DRAFT: &str = "Draft mode without images";
 pub const STOP: &str = "Stop at the first error";
-pub const LOG: &str = "Open the log";
-pub const COPY: &str = "Save a copy to Downloads";
+pub const FOLLOW: &str = "Follow source cursor";
+pub const WINDOW: &str = "In a window of its own";
+pub const LOG: &str = "Open build log";
+pub const COPY: &str = "Save copy to Downloads";
+pub const OPTIONS: &str = "Build options";
+pub const NO_ROOT: &str = "A LaTeX root document was not found in this folder.";
+pub const COPY_NO_PDF: &str = "A PDF has not been built yet. Recompile before saving a copy.";
+pub const NO_LOG: &str = "A build log does not exist yet.";
+pub const IN_PLACE: &str =
+    "This paper could not be built in the cache folder and was built in place.";
 
 pub fn saved(name: &str) -> String {
-    format!("{name} is in Downloads.")
+    format!("Saved {name} to Downloads.")
+}
+
+pub fn copy_failed(error: &std::io::Error) -> String {
+    format!("Could not save a copy to Downloads: {error}.")
 }

@@ -8,7 +8,10 @@ use db::{
 };
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity, Window};
 use project::Project;
-use underleaf::view::{Mode, Place};
+use underleaf::{
+    build,
+    view::{Mode, Place},
+};
 use workspace::{
     ItemId, Workspace, WorkspaceDb, WorkspaceId, delete_unloaded_items, item::SerializableItem,
 };
@@ -26,7 +29,7 @@ impl Domain for PdfViewDb {
     const MIGRATIONS: &[&str] = &[sql!(
         CREATE TABLE underleaf_pdfs (
             workspace_id INTEGER,
-            item_id INTEGER UNIQUE,
+            item_id INTEGER,
             root BLOB,
             place TEXT,
             PRIMARY KEY(workspace_id, item_id),
@@ -93,7 +96,7 @@ impl SerializableItem for PdfView {
                     mode: Mode::from_u8(mode),
                 });
             cx.update(|window, cx| {
-                let paper = Paper::open(root, cx);
+                let paper = Paper::open(build::paper(&root), cx);
                 paper.update(cx, |paper, cx| paper.attach(&project, cx));
                 cx.new(|cx| PdfView::new(paper, place, workspace, window, cx))
             })

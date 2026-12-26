@@ -1,16 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
-    Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill,
-    outline, point, px, size,
+    AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context,
+    Corners, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window,
+    canvas, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use ui::{
@@ -21,7 +21,7 @@ use underleaf::{
     page::{PageText, Rect},
     pdf::{Bitmap, Palette, RenderRequest, Theme},
     shield,
-    synctex::{At, Spot},
+    synctex::{At, Position, Spot},
     view::{
         Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage, selection_rects,
     },
@@ -33,15 +33,18 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark, ToggleDraft,
-    ToggleStopAtFirstError, open_origin,
-    paper::{BuildState, Paper, PaperEvent},
+    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ShowPaper, ToggleDarkMode,
+    ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
+    motion::follow,
+    open_origin,
+    paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
     save_and_build, tell, text,
 };
 
 const SETTLE: Duration = Duration::from_millis(150);
 const SAVE_PLACE: Duration = Duration::from_millis(500);
 const LINE: Pixels = px(20.0);
+const BAR: (f32, f32) = (8.0, 1.5);
 const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
@@ -85,15 +88,19 @@ struct Text {
 }
 
 #[derive(Default)]
-struct Texts(Vec<Option<Text>>);
+struct Texts {
+    pages: Vec<Option<Text>>,
+    revision: usize,
+}
 
 impl PageSource for Texts {
     fn page_count(&self) -> usize {
-        self.0.len()
+        self.pages.len()
     }
 
     fn page_text(&self, page: usize) -> Option<&PageText> {
-        Some(&self.0.get(page)?.as_ref()?.text)
+        let text = self.pages.get(page)?.as_ref()?;
+        (text.revision == self.revision).then_some(&*text.text)
     }
 }
 
@@ -136,6 +143,7 @@ pub enum PdfViewEvent {
 pub struct PdfView {
     paper: Entity<Paper>,
     workspace: WeakEntity<Workspace>,
+    main: AnyWindowHandle,
     focus_handle: FocusHandle,
     view: View,
     bounds: Bounds<Pixels>,
@@ -144,11 +152,14 @@ pub struct PdfView {
     failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
-    waiting: Option<Waiting>,
+    waiting: Option<(usize, Waiting)>,
     unseen: Option<Spot>,
-    places: HashMap<PathBuf, Place>,
+    places: HashMap<Key, Place>,
+    edited: Option<PathBuf>,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
+    follows: bool,
+    sent: Option<(PathBuf, Position)>,
     flip: Option<Flip>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
@@ -163,10 +174,11 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscription = cx.subscribe_in(&paper, window, Self::paper_changed);
+        let subscription = cx.subscribe(&paper, Self::paper_changed);
         let mut this = Self {
             paper,
             workspace,
+            main: window.window_handle(),
             focus_handle: cx.focus_handle(),
             view: View::new(Vec::new()),
             bounds: Bounds::default(),
@@ -178,8 +190,11 @@ impl PdfView {
             waiting: None,
             unseen: None,
             places: HashMap::new(),
+            edited: None,
             gesture: None,
             pressed: false,
+            follows: follows(cx),
+            sent: None,
             flip: None,
             settle: None,
             save_place: None,
@@ -222,10 +237,10 @@ impl PdfView {
             return;
         }
         if self.view.viewport().page_count() > 0 {
-            let root = self.paper.read(cx).root().to_path_buf();
-            self.places.insert(root, self.place());
+            let key = self.paper.read(cx).key();
+            self.places.insert(key, self.place());
         }
-        self._paper = cx.subscribe_in(&paper, window, Self::paper_changed);
+        self._paper = cx.subscribe(&paper, Self::paper_changed);
         self.paper = paper;
         self.view = View::new(Vec::new());
         self.texts = Texts::default();
@@ -235,10 +250,10 @@ impl PdfView {
         self.failed.clear();
         let old = self.flip.take().map(|flip| flip.old).unwrap_or_default();
         for shown in self.shown.drain().chain(old).map(|(_, shown)| shown) {
-            window.drop_image(shown.image).log_err();
+            cx.drop_image(shown.image, Some(&mut *window));
         }
         self.load(cx);
-        if let Some(place) = self.places.get(self.paper.read(cx).root()).copied() {
+        if let Some(place) = self.places.get(&self.paper.read(cx).key()).copied() {
             self.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         cx.emit(PdfViewEvent::TitleChanged);
@@ -255,11 +270,72 @@ impl PdfView {
         if self.paper.read(cx).revision() != Some(revision) {
             return false;
         }
-        if let Some(slot) = self.texts.0.get_mut(spot.page) {
+        if let Some(slot) = self.texts.pages.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
         self.arrive(spot, cx);
         true
+    }
+
+    pub fn first_edit(&mut self, path: &Path) -> bool {
+        let first = self.edited.as_deref() != Some(path);
+        self.edited = Some(path.to_path_buf());
+        first
+    }
+
+    pub fn activated(&mut self, path: &Path) {
+        self.edited.take_if(|edited| edited != path);
+    }
+
+    pub fn sent(&mut self, path: PathBuf, position: Position) {
+        self.sent = Some((path, position));
+    }
+
+    pub fn find(
+        &mut self,
+        path: PathBuf,
+        position: Position,
+        text: impl FnOnce() -> String,
+        cx: &App,
+    ) -> Option<Task<Option<(Spot, Arc<PageText>, usize)>>> {
+        let sent = self.sent.take();
+        if !self.follows
+            || self.view.is_selecting()
+            || self.view.viewport().window_size().width <= 0.0
+            || sent.is_some_and(|sent| sent == (path.clone(), position))
+        {
+            return None;
+        }
+        let paper = self.paper.read(cx);
+        Some(paper.forward(path, position, Some(text()), self.current_page(), cx))
+    }
+
+    pub fn follow(
+        &mut self,
+        spot: Spot,
+        text: Arc<PageText>,
+        revision: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paper.read(cx).revision() != Some(revision) {
+            return;
+        }
+        if let Some(slot) = self.texts.pages.get_mut(spot.page) {
+            *slot = Some(Text { revision, text });
+        }
+        self.guard(cx, |this, _| {
+            this.view
+                .arrive_from_source(spot.page, spot.glyph, spot.rect, false, &this.texts)
+        });
+        self.waiting = None;
+        self.place_changed(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_follow(&mut self, _: &ToggleFollow, _: &mut Window, cx: &mut Context<Self>) {
+        self.follows = !self.follows;
+        set_follows(self.follows, cx);
+        cx.notify();
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
@@ -297,18 +373,19 @@ impl PdfView {
             CommandOutcome::Done => {}
             CommandOutcome::Yank(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CommandOutcome::NeedPage(page) => {
-                self.waiting = Some(waiting);
+                self.waiting = Some((page, waiting));
                 self.request_text(page, cx);
             }
+            CommandOutcome::OpenUri(_) | CommandOutcome::NeedLinks(_) => {}
         }
         self.place_changed(cx);
         cx.notify();
     }
 
-    fn resume(&mut self, cx: &mut Context<Self>) {
-        match self.waiting.take() {
-            Some(Waiting::Command(command)) => self.run(command, cx),
-            Some(Waiting::Arrive(spot)) => self.arrive(spot, cx),
+    fn resume(&mut self, page: usize, cx: &mut Context<Self>) {
+        match self.waiting.take_if(|(waiting, _)| *waiting == page) {
+            Some((_, Waiting::Command(command))) => self.run(command, cx),
+            Some((_, Waiting::Arrive(spot))) => self.arrive(spot, cx),
             None => {}
         }
         cx.notify();
@@ -317,6 +394,13 @@ impl PdfView {
     #[cfg(test)]
     pub fn is_sharp(&self) -> bool {
         self.rendering.is_empty() && !self.shown.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn drawn_scale(&self, page: usize) -> Option<f32> {
+        [true, false]
+            .into_iter()
+            .find_map(|detail| Some(self.shown.get(&Slot { page, detail })?.want.scale))
     }
 
     #[cfg(test)]
@@ -362,19 +446,18 @@ impl PdfView {
 
     fn paper_changed(
         &mut self,
-        _: &Entity<Paper>,
+        _: Entity<Paper>,
         event: &PaperEvent,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             PaperEvent::Loaded => self.load(cx),
-            PaperEvent::Broken(fault) => {
+            PaperEvent::Message(message) => {
                 self.workspace
-                    .update(cx, |workspace, cx| tell(workspace, fault.clone(), cx))
+                    .update(cx, |workspace, cx| tell(workspace, message.clone(), cx))
                     .ok();
             }
-            PaperEvent::StateChanged => {}
+            PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
         }
         cx.notify();
     }
@@ -395,10 +478,12 @@ impl PdfView {
                 .map(|size| (size.width, size.height).into())
                 .collect(),
         );
-        if let Some((left, right)) = pdf.text_box {
+        let whole = self.paper.read(cx).target().figure.is_none();
+        if let Some((left, right)) = pdf.text_box.filter(|_| whole) {
             self.view.viewport_mut().set_text_box(left, right);
         }
-        self.texts.0.resize_with(pages, || None);
+        self.texts.pages.resize_with(pages, || None);
+        self.texts.revision = pdf.revision;
     }
 
     fn theme(&self, cx: &App) -> Theme {
@@ -548,7 +633,7 @@ impl PdfView {
             visible.last().map(|page| page.page + 1),
         ];
         for page in around.into_iter().flatten() {
-            if page < self.texts.0.len() {
+            if page < self.texts.pages.len() {
                 let slot = Slot {
                     page,
                     detail: false,
@@ -560,6 +645,9 @@ impl PdfView {
                 wanted.insert(slot);
                 self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
             }
+        }
+        if let Some(caret) = self.view.caret() {
+            self.request_text(caret.page, cx);
         }
         self.rendering.retain(|slot, _| wanted.contains(slot));
         let stale: Vec<Slot> = self
@@ -636,8 +724,18 @@ impl PdfView {
         let focused = self.focus_handle.is_focused(window);
         let player = cx.theme().players().local();
         let selection = self.view.selection();
+        let changed = cx.theme().colors().version_control_modified;
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
+            for bar in self.paper.read(cx).bars(page.page) {
+                let x0 = (bar.x0 - BAR.0).max(0.0);
+                let bar = Rect {
+                    x0,
+                    x1: x0 + BAR.1,
+                    ..*bar
+                };
+                frames.marks.push(fill(place(origin, bar), changed));
+            }
             if let Some((from, to)) = selection
                 && (from.page..=to.page).contains(&page.page)
             {
@@ -752,7 +850,7 @@ impl PdfView {
         let Some(pdf) = self.paper.read(cx).pdf().cloned() else {
             return;
         };
-        let known = self.texts.0.get(page).and_then(Option::as_ref);
+        let known = self.texts.pages.get(page).and_then(Option::as_ref);
         if known.is_some_and(|text| text.revision == pdf.revision)
             || self.text_tasks.contains_key(&page)
         {
@@ -763,24 +861,32 @@ impl PdfView {
             let text = pending.await.log_err();
             this.update(cx, |this, cx| {
                 let Some(text) = text else {
-                    this.waiting = None;
+                    this.waiting.take_if(|(waiting, _)| *waiting == page);
                     return;
                 };
                 this.text_tasks.remove(&page);
-                if let Some(slot) = this.texts.0.get_mut(page) {
-                    *slot = Some(Text {
+                if let Some(slot) = this.texts.pages.get_mut(page) {
+                    let old = slot.replace(Text {
                         revision: pdf.revision,
-                        text,
+                        text: text.clone(),
                     });
+                    if let (Some(old), Some(caret)) = (old, this.view.caret())
+                        && caret.page == page
+                    {
+                        let glyph = follow(&old.text, &text, caret.glyph);
+                        this.guard(cx, |this, _| {
+                            this.view.set_caret(Caret { page, glyph }, &this.texts)
+                        });
+                    }
                 }
-                this.resume(cx);
+                this.resume(page, cx);
             })
             .ok();
         });
         self.text_tasks.insert(page, task);
     }
 
-    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+    pub fn local(&self, position: Point<Pixels>) -> (f32, f32) {
         let local = position - self.bounds.origin;
         (local.x.into(), local.y.into())
     }
@@ -801,7 +907,7 @@ impl PdfView {
     }
 
     fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom(1.0 + event.delta, event.position, cx);
+        self.zoom(event.delta.exp(), event.position, cx);
         cx.stop_propagation();
     }
 
@@ -860,9 +966,13 @@ impl PdfView {
         if event.click_count == 2
             && let Some(hit) = hit
         {
-            self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, window, cx);
+            self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, cx);
         }
         cx.notify();
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.pressed = false;
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -886,11 +996,11 @@ impl PdfView {
         cx.notify();
     }
 
-    fn jump(&mut self, _: &Jump, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump(&mut self, _: &Jump, _: &mut Window, cx: &mut Context<Self>) {
         let Some(caret) = self.view.caret() else {
             return;
         };
-        let known = self.texts.0.get(caret.page).and_then(Option::as_ref);
+        let known = self.texts.pages.get(caret.page).and_then(Option::as_ref);
         let at = match known {
             Some(known) if self.paper.read(cx).revision() != Some(known.revision) => {
                 let Some(glyph) = known.text.glyphs.get(caret.glyph) else {
@@ -903,35 +1013,45 @@ impl PdfView {
             }
             _ => At::Glyph(caret.glyph),
         };
-        self.jump_from(caret.page, at, window, cx);
+        self.jump_from(caret.page, at, cx);
     }
 
-    fn jump_from(&mut self, page: usize, at: At, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump_from(&mut self, page: usize, at: At, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         let origin = self.paper.read(cx).inverse(page, at, cx);
         let view = cx.entity();
-        cx.spawn_in(window, async move |_, cx| {
+        let main = self.main;
+        cx.spawn(async move |_, cx| {
             if let Some(origin) = origin.await {
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
+                main.update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        if workspace.pane_for(&view).is_none() {
+                            window.activate_window();
+                        }
                         open_origin(workspace, &view, origin, window, cx)
-                    })?
-                    .await?;
+                    })
+                })?
+                .await?;
             }
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
     }
 
-    fn recompile(&mut self, _: &Recompile, window: &mut Window, cx: &mut Context<Self>) {
+    fn recompile(&mut self, _: &Recompile, _: &mut Window, cx: &mut Context<Self>) {
         let paper = self.paper.clone();
-        self.workspace
-            .update(cx, |workspace, cx| {
-                save_and_build(workspace, paper, window, cx)
+        let (main, workspace) = (self.main, self.workspace.clone());
+        cx.defer(move |cx| {
+            main.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    save_and_build(workspace, paper, window, cx)
+                })
             })
-            .ok();
+            .and_then(|updated| updated)
+            .log_err();
+        });
     }
 
     fn fit_text(&mut self, _: &FitText, _: &mut Window, cx: &mut Context<Self>) {
@@ -942,7 +1062,7 @@ impl PdfView {
         self.set_mode(Mode::FitPage, cx);
     }
 
-    fn toggle_dark(&mut self, _: &ToggleDark, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_dark(&mut self, _: &ToggleDarkMode, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_theme(self.bounds.top_right(), window, cx);
     }
 
@@ -963,21 +1083,29 @@ impl PdfView {
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let options = self.paper.read(cx).options().clone();
         let focus = self.focus_handle.clone();
+        let follows = self.follows;
+        let apart = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).pane_for(&cx.entity()).is_none());
         PopoverMenu::new("build-menu")
-            .trigger(
+            .trigger_with_tooltip(
                 IconButton::new("build-options", IconName::ChevronDown).icon_size(IconSize::Small),
+                Tooltip::text(text::OPTIONS),
             )
             .menu(move |window, cx| {
                 let options = options.clone();
                 let focus = focus.clone();
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     menu.context(focus)
-                        .action_checked(text::DRAFT, Box::new(ToggleDraft), options.draft)
+                        .action_checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft)
                         .action_checked(
                             text::STOP,
                             Box::new(ToggleStopAtFirstError),
                             options.stop_at_first_error,
                         )
+                        .action_checked(text::FOLLOW, Box::new(ToggleFollow), follows)
+                        .action_checked(text::WINDOW, Box::new(ToggleWindow), apart)
                         .separator()
                         .action(text::LOG, Box::new(OpenLog))
                         .action(text::COPY, Box::new(SaveCopy))
@@ -988,8 +1116,16 @@ impl PdfView {
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.paper.read(cx);
         let state = paper.state();
+        let figure = paper.target().figure.is_some();
         let mode = self.view.viewport().mode();
-        let arrows = Icon::new(IconName::ArrowCircle).size(IconSize::Small);
+        let color = if state == BuildState::Failed {
+            Color::Error
+        } else {
+            Color::Default
+        };
+        let arrows = Icon::new(IconName::ArrowCircle)
+            .size(IconSize::Small)
+            .color(color);
         let arrows = if state == BuildState::Building {
             arrows.with_rotate_animation(1).into_any_element()
         } else {
@@ -1000,7 +1136,7 @@ impl PdfView {
                 h_flex()
                     .gap_1()
                     .child(arrows)
-                    .child(Label::new(text::RECOMPILE)),
+                    .child(Label::new(text::RECOMPILE).color(color)),
             )
             .tooltip(|_, cx| Tooltip::for_action(text::RECOMPILE, &Recompile, cx))
             .on_click(cx.listener(|this, _, window, cx| this.recompile(&Recompile, window, cx)))
@@ -1017,12 +1153,19 @@ impl PdfView {
             .bg(cx.theme().colors().toolbar_background)
             .child(recompile)
             .child(self.menu(cx))
+            .when(figure, |bar| {
+                bar.child(
+                    Button::new("paper", text::PAPER)
+                        .tooltip(|_, cx| Tooltip::for_action(text::PAPER, &ShowPaper, cx))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowPaper), cx)),
+                )
+            })
             .child(div().flex_1())
             .when(RECOLOR, |bar| {
                 bar.child(
                     ButtonLike::new("dark")
                         .child(contrast(cx))
-                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDark, cx))
+                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDarkMode, cx))
                         .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                             this.switch_theme(event.position(), window, cx)
                         })),
@@ -1136,8 +1279,14 @@ impl Render for PdfView {
         let paper = self.paper.read(cx);
         let message = match (paper.pdf(), paper.state()) {
             (Some(_), _) => None,
-            (None, BuildState::Building) => Some(text::BUILDING),
-            (None, _) => Some(text::NO_PDF),
+            (None, BuildState::Building) => Some(text::BUILDING.to_string()),
+            (None, state) => {
+                let known = match state {
+                    BuildState::Ready => text::UNREADABLE,
+                    _ => text::NO_PDF,
+                };
+                Some(paper.fault().unwrap_or(known).to_string())
+            }
         };
         v_flex()
             .key_context("UnderleafPdf")
@@ -1148,6 +1297,7 @@ impl Render for PdfView {
             .when(RECOLOR, |this| {
                 this.on_action(cx.listener(Self::toggle_dark))
             })
+            .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
             .size_full()
@@ -1162,13 +1312,21 @@ impl Render for PdfView {
                     .on_scroll(cx.listener(Self::scroll))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .map(|this| match message {
                         Some(message) => this.child(
                             h_flex()
                                 .size_full()
                                 .justify_center()
-                                .child(Label::new(message).color(Color::Muted)),
+                                .p_4()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .text_center()
+                                        .child(Label::new(message).color(Color::Muted)),
+                                ),
                         ),
                         None => this.child(
                             canvas(
@@ -1199,9 +1357,11 @@ impl Item for PdfView {
     type Event = PdfViewEvent;
 
     fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
-        self.paper
-            .read(cx)
-            .root()
+        let target = self.paper.read(cx).target();
+        target
+            .figure
+            .as_ref()
+            .unwrap_or(&target.root)
             .file_stem()
             .map_or(text::TAB.into(), |stem| {
                 format!("{}.pdf", stem.to_string_lossy()).into()
