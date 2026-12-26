@@ -390,11 +390,9 @@ impl PdfView {
 
     #[cfg(test)]
     pub fn drawn_scale(&self, page: usize) -> Option<f32> {
-        let slot = Slot {
-            page,
-            detail: false,
-        };
-        Some(self.shown.get(&slot)?.want.scale)
+        [true, false]
+            .into_iter()
+            .find_map(|detail| Some(self.shown.get(&Slot { page, detail })?.want.scale))
     }
 
     #[cfg(test)]
