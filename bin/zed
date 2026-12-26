@@ -5,6 +5,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 tag=v1.33.0
 root=${0:A:h:h}
 zed=$root/build/zed
+target=${${CARGO_TARGET_DIR:-$zed/target}:a}
 work=$(mktemp -d)
 trap 'rm -rf $work' EXIT
 trap 'rm -rf $work; exit 130' INT TERM HUP
@@ -25,28 +26,32 @@ prepare_source() {
   [[ -e $zed/.git ]] || git -c advice.detachedHead=false clone --depth 1 --branch $tag \
     ${UNDERLEAF_ZED_URL:-https://github.com/zed-industries/zed.git} $zed
   local tree=$(patched_tree $zed) current=$(git -C $zed write-tree) clean=1
-  git -C $zed diff --quiet || clean=0
-  if (( clean )) && [[ $current == $tree ]]; then return; fi
+  local changed=(${(0)"$(git -C $zed diff --name-only -z)"})
+  (( ! $#changed )) || git -C $zed diff --quiet $tree -- $changed || clean=0
+  if (( clean && ! $#changed )) && [[ $current == $tree ]]; then
+    git -C $zed update-ref refs/underleaf/tree $tree
+    return
+  fi
   local applied=$(git -C $zed rev-parse -q --verify refs/underleaf/tree || git -C $zed rev-parse "$tag^{tree}")
   if (( ! clean )) || [[ $current != $applied ]] || git -C $zed symbolic-ref -q HEAD >/dev/null; then
     fail "$zed has changes not in patches/zed, so nothing was built. Save those changes or delete $zed, then run the command again."
   fi
-  git -C $zed update-ref refs/underleaf/tree $tree
   git -C $zed read-tree --reset -u $tree
+  git -C $zed update-ref refs/underleaf/tree $tree
 }
 
 build() {
   path+=(~/.cargo/bin)
   (( $+commands[cargo] )) || fail "Rust (cargo) was not found. Install it from rustup.rs and run the command again."
-  (cd $zed && CARGO_PROFILE_RELEASE_FAST_DEBUG=false cargo build --locked --profile release-fast \
-    -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders)
+  (cd $zed && { unset -m 'ZED_*' || true } && CARGO_TARGET_DIR=$target CARGO_PROFILE_RELEASE_FAST_DEBUG=false \
+    cargo build --locked --profile release-fast -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders)
 }
 
 bundle() {
   local app=$1/Zed.app resources=$zed/crates/zed/resources
   rm -rf $app
   mkdir -p $app/Contents/{MacOS,Resources} $work/Zed.iconset
-  cp ${CARGO_TARGET_DIR:-$zed/target}/release-fast/{zed,cli} $app/Contents/MacOS/
+  cp $target/release-fast/{zed,cli} $app/Contents/MacOS/
   cp $resources/Document.icns $app/Contents/Resources/
   cp $resources/app-icon.png $work/Zed.iconset/icon_512x512.png
   cp $resources/app-icon@2x.png $work/Zed.iconset/icon_512x512@2x.png
@@ -103,7 +108,7 @@ PLIST
     print '</dict>\n</plist>'
   } > $app/Contents/Info.plist
   plutil -lint -s $app/Contents/Info.plist
-  codesign --force --deep --sign - $app 2>/dev/null
+  codesign --force --deep --sign - $app 2>$work/codesign.log || fail "$(<$work/codesign.log)"
   codesign --verify --deep --strict $app
 }
 
