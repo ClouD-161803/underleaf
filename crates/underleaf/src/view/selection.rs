@@ -10,49 +10,49 @@ pub fn selection_rects(
     to: Caret,
     source: &impl PageSource,
 ) -> Result<Vec<(usize, Rect)>, usize> {
-    if source.page_count() == 0 {
-        return Ok(Vec::new());
-    }
-    let (start, end) = if from <= to { (from, to) } else { (to, from) };
-    let start_page = start.page.min(source.page_count() - 1);
-    let end_page = end.page.min(source.page_count() - 1);
     let mut out = Vec::new();
-    for page in start_page..=end_page {
-        let pt = source.page_text(page).ok_or(page)?;
-        if pt.glyphs.is_empty() {
-            continue;
-        }
-        let g0 = if page == start.page {
-            start.glyph.min(pt.glyphs.len() - 1)
-        } else {
-            0
-        };
-        let g1 = if page == end.page {
-            end.glyph.min(pt.glyphs.len() - 1)
-        } else {
-            pt.glyphs.len() - 1
-        };
-        if g0 > g1 {
-            continue;
-        }
-        for line in motion::page_lines(pt) {
-            let s = line.start.max(g0);
-            let e = line.end.min(g1 + 1);
-            if s < e
-                && let Some(rect) = motion::range_rect(pt, &(s..e))
-            {
-                out.push((page, rect));
-            }
-        }
+    let last = from
+        .page
+        .max(to.page)
+        .min(source.page_count().saturating_sub(1));
+    for page in from.page.min(to.page)..=last {
+        push_page_rects(from, to, page, source, &mut out)?;
     }
     Ok(out)
 }
 
-pub fn selection_text(
+pub(crate) fn push_page_rects(
     from: Caret,
     to: Caret,
+    page: usize,
     source: &impl PageSource,
-) -> Result<String, usize> {
+    out: &mut Vec<(usize, Rect)>,
+) -> Result<(), usize> {
+    let (start, end) = if from <= to { (from, to) } else { (to, from) };
+    if page < start.page || page > end.page || page >= source.page_count() {
+        return Ok(());
+    }
+    let pt = source.page_text(page).ok_or(page)?;
+    let g0 = if page == start.page {
+        start.glyph.min(pt.glyphs.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let g1 = if page == end.page {
+        end.glyph.saturating_add(1)
+    } else {
+        pt.glyphs.len()
+    };
+    for line in motion::page_lines(pt) {
+        let range = line.start.max(g0)..line.end.min(g1);
+        if let Some(rect) = motion::range_rect(pt, &range) {
+            out.push((page, rect));
+        }
+    }
+    Ok(())
+}
+
+pub fn selection_text(from: Caret, to: Caret, source: &impl PageSource) -> Result<String, usize> {
     if source.page_count() == 0 {
         return Ok(String::new());
     }
@@ -117,16 +117,16 @@ pub fn selection_text(
                 };
                 if !same_paragraph {
                     out.push_str("\n\n");
-                    out.push_str(&line_str);
-                } else if should_join_hyphen(&out, &line_str) {
-                    out.pop();
-                    out.push_str(&line_str);
                 } else {
-                    if !out.ends_with(' ') {
-                        out.push(' ');
+                    match line_break(&out, &line_str) {
+                        LineBreak::Joined => {
+                            out.pop();
+                        }
+                        LineBreak::Hyphen => {}
+                        LineBreak::Space => out.push(' '),
                     }
-                    out.push_str(&line_str);
                 }
+                out.push_str(&line_str);
             }
             prev_page = Some(page);
             prev_para = Some(cur_para);
@@ -195,19 +195,23 @@ fn expand_ligatures(text: &str) -> String {
     out
 }
 
-fn should_join_hyphen(prev: &str, next: &str) -> bool {
-    let mut prev_chars = prev.chars().rev();
-    let Some(last) = prev_chars.next() else {
-        return false;
+enum LineBreak {
+    Joined,
+    Hyphen,
+    Space,
+}
+
+fn line_break(prev: &str, next: &str) -> LineBreak {
+    let mut ending = prev.chars().rev();
+    let hyphen = matches!(ending.next(), Some('-' | '\u{00AD}' | '\u{2010}'));
+    let (Some(before), Some(after)) = (ending.next(), next.chars().next()) else {
+        return LineBreak::Space;
     };
-    if !matches!(last, '-' | '\u{00AD}' | '\u{2010}') {
-        return false;
+    if !(hyphen && before.is_alphanumeric() && after.is_alphanumeric()) {
+        LineBreak::Space
+    } else if before.is_alphabetic() && after.is_lowercase() {
+        LineBreak::Joined
+    } else {
+        LineBreak::Hyphen
     }
-    let Some(before_hyphen) = prev_chars.next() else {
-        return false;
-    };
-    let Some(next_first) = next.chars().next() else {
-        return false;
-    };
-    before_hyphen.is_alphabetic() && next_first.is_alphabetic()
 }

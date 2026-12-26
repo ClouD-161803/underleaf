@@ -6,6 +6,7 @@ const TEXT_MARGIN: f32 = 12.0;
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.0;
 const REVEAL_MARGIN: f32 = 32.0;
+const MAX_PAGE_SIDE: f32 = 1e6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
@@ -99,7 +100,7 @@ pub struct Viewport {
 impl Viewport {
     pub fn new(page_sizes: Vec<Size>) -> Self {
         let mut vp = Self {
-            page_sizes,
+            page_sizes: finite_sizes(page_sizes),
             page_tops: Vec::new(),
             content_width: 0.0,
             content_height: 0.0,
@@ -157,7 +158,7 @@ impl Viewport {
 
     pub fn set_pages(&mut self, sizes: Vec<Size>) {
         let saved = self.pending_restore.unwrap_or_else(|| self.place());
-        self.page_sizes = sizes;
+        self.page_sizes = finite_sizes(sizes);
         if let Some((_, x1)) = self.text_box {
             let max_w = self
                 .page_sizes
@@ -379,6 +380,12 @@ impl Viewport {
         let Some(win) = self.rect_to_window(page, rect) else {
             return;
         };
+        if ![win.x0, win.y0, win.x1, win.y1]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return;
+        }
         let margin_y = REVEAL_MARGIN.min(self.window.height * 0.25);
         let margin_x = TEXT_MARGIN.min(self.window.width * 0.25);
 
@@ -682,11 +689,7 @@ impl Viewport {
         }
         let d_prev = doc_y - prev_bottom;
         let d_next = self.page_tops[prev + 1] - doc_y;
-        if d_next < d_prev {
-            prev + 1
-        } else {
-            prev
-        }
+        if d_next < d_prev { prev + 1 } else { prev }
     }
 
     fn hit_unclamped(&self, x: f32, y: f32) -> Option<PagePoint> {
@@ -705,9 +708,26 @@ impl Viewport {
 
     fn clamp_scroll(&mut self) {
         let (max_x, max_y) = self.max_scroll();
+        if self.scroll_x.is_nan() {
+            self.scroll_x = 0.0;
+        }
+        if self.scroll_y.is_nan() {
+            self.scroll_y = 0.0;
+        }
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
     }
+}
+
+fn finite_sizes(mut sizes: Vec<Size>) -> Vec<Size> {
+    for side in sizes.iter_mut().flat_map(|s| [&mut s.width, &mut s.height]) {
+        *side = if side.is_finite() {
+            side.clamp(0.0, MAX_PAGE_SIDE)
+        } else {
+            0.0
+        };
+    }
+    sizes
 }
 
 pub fn compute_text_box<'a>(pages: impl IntoIterator<Item = &'a PageText>) -> Option<(f32, f32)> {
@@ -767,11 +787,7 @@ pub fn compute_text_box<'a>(pages: impl IntoIterator<Item = &'a PageText>) -> Op
     x1s.sort_by(|a, b| a.total_cmp(b));
     let x0 = median(&x0s);
     let x1 = median(&x1s);
-    if x1 > x0 + 1.0 {
-        Some((x0, x1))
-    } else {
-        None
-    }
+    if x1 > x0 + 1.0 { Some((x0, x1)) } else { None }
 }
 
 fn line_span(page: &PageText, range: std::ops::Range<usize>) -> Option<(f32, f32, usize)> {
