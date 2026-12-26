@@ -70,6 +70,7 @@ pub enum PaperEvent {
 struct Attached {
     project: WeakEntity<Project>,
     panel: Panel,
+    views: usize,
     _changes: Subscription,
 }
 
@@ -188,16 +189,29 @@ impl Paper {
     pub fn attach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
         self.projects
             .retain(|_, attached| attached.project.upgrade().is_some());
-        if self.projects.contains_key(&project.entity_id()) {
+        if let Some(attached) = self.projects.get_mut(&project.entity_id()) {
+            attached.views += 1;
             return;
         }
         let attached = Attached {
             project: project.downgrade(),
             panel: Panel::new(project, cx),
+            views: 1,
             _changes: cx.subscribe(project, Self::project_changed),
         };
         self.projects.insert(project.entity_id(), attached);
         self.publish_findings(cx);
+    }
+
+    pub fn detach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
+        let Some(attached) = self.projects.get_mut(&project.entity_id()) else {
+            return;
+        };
+        attached.views -= 1;
+        if attached.views == 0 {
+            attached.panel.publish(project, &[], cx);
+            self.projects.remove(&project.entity_id());
+        }
     }
 
     fn publish_findings(&mut self, cx: &mut Context<Self>) {

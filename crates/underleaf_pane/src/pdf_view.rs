@@ -26,6 +26,7 @@ use underleaf::{
         Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage, selection_rects,
     },
 };
+use project::Project;
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -142,6 +143,7 @@ pub enum PdfViewEvent {
 
 pub struct PdfView {
     paper: Entity<Paper>,
+    project: WeakEntity<Project>,
     workspace: WeakEntity<Workspace>,
     main: AnyWindowHandle,
     focus_handle: FocusHandle,
@@ -170,6 +172,7 @@ impl PdfView {
     pub fn new(
         paper: Entity<Paper>,
         place: Option<Place>,
+        project: WeakEntity<Project>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -177,6 +180,7 @@ impl PdfView {
         let subscription = cx.subscribe(&paper, Self::paper_changed);
         let mut this = Self {
             paper,
+            project,
             workspace,
             main: window.window_handle(),
             focus_handle: cx.focus_handle(),
@@ -200,11 +204,25 @@ impl PdfView {
             save_place: None,
             _paper: subscription,
         };
+        this.attach(cx);
+        cx.on_release(|this, cx| this.detach(cx)).detach();
         this.load(cx);
         if let Some(place) = place {
             this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         this
+    }
+
+    fn attach(&self, cx: &mut App) {
+        if let Some(project) = self.project.upgrade() {
+            self.paper.update(cx, |paper, cx| paper.attach(&project, cx));
+        }
+    }
+
+    fn detach(&self, cx: &mut App) {
+        if let Some(project) = self.project.upgrade() {
+            self.paper.update(cx, |paper, cx| paper.detach(&project, cx));
+        }
     }
 
     fn guard<T>(
@@ -241,7 +259,9 @@ impl PdfView {
             self.places.insert(key, self.place());
         }
         self._paper = cx.subscribe(&paper, Self::paper_changed);
+        self.detach(cx);
         self.paper = paper;
+        self.attach(cx);
         self.view = View::new(Vec::new());
         self.texts = Texts::default();
         self.waiting = None;

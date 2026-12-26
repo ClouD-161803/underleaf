@@ -252,6 +252,7 @@ fn a_page_is_drawn_in_the_pane() {
                     paper.clone(),
                     None,
                     gpui::WeakEntity::new_invalid(),
+                    gpui::WeakEntity::new_invalid(),
                     window,
                     cx,
                 )
@@ -759,11 +760,11 @@ fn show(
     cx: &mut TestAppContext,
 ) -> (Entity<Paper>, Entity<PdfView>, VisualTestContext) {
     let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
-    paper.update(cx, |paper, cx| paper.attach(project, cx));
     let window = cx.add_window(|window, cx| {
         PdfView::new(
             paper.clone(),
             None,
+            project.downgrade(),
             gpui::WeakEntity::new_invalid(),
             window,
             cx,
@@ -961,7 +962,7 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
             (paper.state(), paper.pdf().map_or(0, |pdf| pdf.revision))
         })
     };
-    let errors = |cx: &mut VisualTestContext| {
+    let errors = |project: &Entity<Project>, cx: &mut VisualTestContext| {
         project.read_with(cx, |project, cx| {
             project.diagnostic_summary(false, cx).error_count
         })
@@ -971,7 +972,7 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     let text = std::fs::read_to_string(&root).unwrap();
     std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
     wait(cx, |cx| state(cx) == (BuildState::Ready, 2)).await;
-    assert_eq!(errors(cx), 0);
+    assert_eq!(errors(&project, cx), 0);
     let position = Position {
         line: text.lines().position(|line| line == "\\maketitle").unwrap() as u32,
         column: 3,
@@ -988,18 +989,24 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     std::fs::write(&root, text.replace("\\maketitle", "\\maketitl")).unwrap();
     wait(cx, |cx| state(cx).0 == BuildState::Failed).await;
     assert_eq!(state(cx), (BuildState::Failed, 2));
-    assert!(errors(cx) > 0);
+    assert!(errors(&project, cx) > 0);
+    let fs = RealFs::new(None, cx.executor());
+    let other = Project::test(fs, [root.parent().unwrap()], cx).await;
+    let (same, second, mut apart) = show(&folder, &other, cx);
+    assert_eq!(same, paper);
+    drop(same);
+    assert!(errors(&other, cx) > 0);
+    drop(second);
+    apart.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(errors(&other, cx), 0);
+    assert!(errors(&project, cx) > 0);
     view.read_with(cx, |view, _| assert!(view.viewport().page_count() > 1));
     drop(view);
     drop(paper);
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
-    assert_eq!(
-        project.read_with(cx, |project, cx| project
-            .diagnostic_summary(false, cx)
-            .error_count),
-        0
-    );
+    assert_eq!(errors(&project, cx), 0);
 }
 
 #[gpui::test]

@@ -435,13 +435,13 @@ fn show_paper(
         return view.clone();
     }
     let paper = Paper::open(target, cx);
-    paper.update(cx, |paper, cx| paper.attach(workspace.project(), cx));
     if let Some(view) = views.first() {
         view.update(cx, |view, cx| view.set_paper(paper, window, cx));
         return view.clone();
     }
     let weak = cx.weak_entity();
-    let view = cx.new(|cx| PdfView::new(paper, None, weak, window, cx));
+    let project = workspace.project().downgrade();
+    let view = cx.new(|cx| PdfView::new(paper, None, project, weak, window, cx));
     dock(workspace, &view, window, cx);
     view
 }

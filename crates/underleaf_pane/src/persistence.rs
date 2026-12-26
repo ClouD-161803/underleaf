@@ -97,8 +97,8 @@ impl SerializableItem for PdfView {
                 });
             cx.update(|window, cx| {
                 let paper = Paper::open(build::paper(&root), cx);
-                paper.update(cx, |paper, cx| paper.attach(&project, cx));
-                cx.new(|cx| PdfView::new(paper, place, workspace, window, cx))
+                let project = project.downgrade();
+                cx.new(|cx| PdfView::new(paper, place, project, workspace, window, cx))
             })
         })
     }
