@@ -40,7 +40,7 @@ pub fn shown_view(workspace: &Workspace, cx: &App) -> Option<Entity<PdfView>> {
 }
 
 pub fn reveal(
-    workspace: &Workspace,
+    workspace: &mut Workspace,
     view: &Entity<PdfView>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
