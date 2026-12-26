@@ -376,6 +376,8 @@ impl PdfView {
                 self.waiting = Some((page, waiting));
                 self.request_text(page, cx);
             }
+            #[allow(unreachable_patterns)]
+            _ => {}
         }
         self.place_changed(cx);
         cx.notify();
