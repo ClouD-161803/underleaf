@@ -20,6 +20,7 @@ use underleaf::{
     build::{self, Finding, Kind},
     page::{Glyph, PageText},
     synctex::Position,
+    tex::LastFix,
 };
 use workspace::{
     AppState, MultiWorkspace, Workspace,
@@ -1333,4 +1334,31 @@ async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
         assert_eq!(told(cx), 1);
         cx.executor().advance_clock(Duration::from_secs(6));
     }
+}
+
+#[test]
+fn the_source_is_checked_without_a_line_twice() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap().join("main.tex");
+    let text = [
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "\\label{tide}",
+        "\\label{tide}",
+        "\\begin{center}",
+        "\\end{document}",
+        "",
+    ];
+    std::fs::write(&root, text.join("\n")).unwrap();
+    let found = crate::paper::checks(&root, &[]);
+    assert!(found.iter().any(|found| found.kind == Kind::Label));
+    assert!(found.iter().any(|found| found.kind == Kind::Unbalanced));
+    assert_eq!(crate::paper::checks(&root, &found), []);
+}
+
+#[test]
+fn only_the_fixes_of_the_last_save_are_counted() {
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+    let fixes = |unix_ms| crate::recent_fixes(LastFix { count: 3, unix_ms }, now);
+    assert_eq!((fixes(999_000), fixes(900_000)), (3, 0));
 }

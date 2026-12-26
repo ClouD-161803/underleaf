@@ -11,7 +11,7 @@ mod text;
 
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -21,7 +21,7 @@ use editor::{
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
-    Task, TaskExt as _, Window, actions,
+    Task, TaskExt as _, WeakEntity, Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
@@ -29,6 +29,7 @@ use underleaf::{
     build::{self, Target},
     shield,
     synctex::{Origin, Position},
+    tex::{self, LastFix},
 };
 use util::ResultExt as _;
 use workspace::{
@@ -60,6 +61,7 @@ actions!(
         ToggleWindow,
         OpenLog,
         SaveCopy,
+        CountWords,
         ShowPaper,
         Find,
         AcceptFind,
@@ -70,6 +72,7 @@ actions!(
 const SETTLE: Duration = Duration::from_millis(100);
 const FOLLOW: Duration = Duration::from_millis(80);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
+const RECENT: Duration = Duration::from_secs(10);
 const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
 const PDF_WINDOW: &str = "UnderleafPdfWindow";
@@ -118,6 +121,7 @@ fn watch_workspace(
     workspace.register_action(recompile);
     workspace.register_action(open_log);
     workspace.register_action(save_copy);
+    workspace.register_action(count_words);
     workspace.register_action(whole_paper);
     workspace.register_action(toggle_draft);
     workspace.register_action(toggle_stop_at_first_error);
@@ -176,6 +180,9 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             if edited || saved {
                 let workspace = editor.workspace();
                 let view = workspace.and_then(|workspace| shown_view(workspace.read(cx), cx));
+                if saved && let Some(view) = &view {
+                    count_fixes(path.clone(), view.downgrade(), cx);
+                }
                 let first = view.is_some_and(|view| {
                     view.update(cx, |view, _| {
                         if saved {
@@ -232,6 +239,21 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
         },
     )
     .detach();
+}
+
+fn count_fixes(path: PathBuf, view: WeakEntity<PdfView>, cx: &mut Context<Editor>) {
+    let fix = guarded(cx, move || tex::read_last_fix(&path));
+    cx.spawn(async move |_, cx| {
+        let fixes = fix.await.map_or(0, |fix| recent_fixes(fix, SystemTime::now()));
+        view.update(cx, |view, cx| view.set_fixes(fixes, cx)).ok();
+    })
+    .detach();
+}
+
+fn recent_fixes(fix: LastFix, now: SystemTime) -> usize {
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let age = now.saturating_sub(Duration::from_millis(fix.unix_ms));
+    if age < RECENT { fix.count } else { 0 }
 }
 
 fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -> Task<()> {
@@ -743,6 +765,25 @@ fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut C
             None => return Ok(()),
         };
         workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn count_words(
+    workspace: &mut Workspace,
+    _: &CountWords,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(shown) = shown_target(workspace, cx) else {
+        return;
+    };
+    let count = guarded(cx, move || tex::count_words(&shown.root).log_err());
+    cx.spawn(async move |workspace, cx| {
+        let Some(count) = count.await else {
+            return Ok(());
+        };
+        workspace.update(cx, |workspace, cx| tell(workspace, text::words(&count), cx))
     })
     .detach_and_log_err(cx);
 }

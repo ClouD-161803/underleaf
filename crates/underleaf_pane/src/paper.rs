@@ -14,11 +14,12 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{Cancel, Finding, Options, Outcome, Target},
+    build::{Cancel, Finding, Kind, Options, Outcome, Target},
     page::{PageText, Rect},
     pdf::Document,
     shield,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
+    tex::{self, FindingKind},
     view::compute_text_box,
 };
 use util::ResultExt as _;
@@ -124,7 +125,7 @@ impl Paper {
         let first = guarded(cx, {
             let target = target.clone();
             move || {
-                let outcome = target.last()?;
+                let outcome = checked(target.last()?);
                 let pdf = shield::run(|| load(&outcome, None)).flatten();
                 Some((outcome, pdf, target.stale()))
             }
@@ -309,6 +310,7 @@ impl Paper {
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
         let build = guarded(cx, move || {
             Some(target.build(&options, &cancel).map(|outcome| {
+                let outcome = checked(outcome);
                 let pdf = shield::run(|| load(&outcome, seen)).flatten();
                 (outcome, pdf)
             }))
@@ -514,6 +516,35 @@ impl Paper {
             pdf.sync?.inverse(page, &text, at, &roots)
         })
     }
+}
+
+fn checked(mut outcome: Outcome) -> Outcome {
+    let checks = shield::run(|| checks(&outcome.root, &outcome.findings));
+    outcome.findings.extend(checks.unwrap_or_default());
+    outcome
+}
+
+pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
+    let found = tex::check_document(root).log_err().unwrap_or_default();
+    found
+        .into_iter()
+        .filter(|found| {
+            !known
+                .iter()
+                .any(|known| known.file == found.file && known.line == found.line)
+        })
+        .map(|found| Finding {
+            file: found.file,
+            line: found.line,
+            start: found.start,
+            end: found.end,
+            kind: match found.kind {
+                FindingKind::Unbalanced => Kind::Unbalanced,
+                FindingKind::DuplicateLabel => Kind::Label,
+            },
+            message: found.message,
+        })
+        .collect()
 }
 
 fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {

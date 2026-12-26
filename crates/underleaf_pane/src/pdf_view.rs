@@ -36,8 +36,9 @@ use workspace::{
 };
 
 use crate::{
-    AcceptFind, CancelFind, Find, FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy,
-    ShowPaper, ToggleDarkMode, ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
+    AcceptFind, CancelFind, CountWords, Find, FitPage, FitText, Jump, Motion, OpenLog, Recompile,
+    SaveCopy, ShowPaper, ToggleDarkMode, ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError,
+    ToggleWindow,
     motion::follow,
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
@@ -175,6 +176,7 @@ pub struct PdfView {
     places: HashMap<Key, Place>,
     edited: Option<PathBuf>,
     no_figure: bool,
+    fixes: usize,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
     follows: bool,
@@ -216,6 +218,7 @@ impl PdfView {
             places: HashMap::new(),
             edited: None,
             no_figure: false,
+            fixes: 0,
             gesture: None,
             pressed: false,
             follows: follows(cx),
@@ -290,6 +293,7 @@ impl PdfView {
         self.queued.clear();
         self.pressed = false;
         self.settle = None;
+        self.fixes = 0;
         self.unseen = None;
         self.rendering.clear();
         self.failed.clear();
@@ -341,6 +345,11 @@ impl PdfView {
             self.edited = None;
             self.first_edit(path)
         }
+    }
+
+    pub fn set_fixes(&mut self, fixes: usize, cx: &mut Context<Self>) {
+        self.fixes = fixes;
+        cx.notify();
     }
 
     pub fn activated(&mut self, path: &Path) {
@@ -1347,6 +1356,7 @@ impl PdfView {
                         .separator()
                         .action(text::LOG, Box::new(OpenLog))
                         .action(text::COPY, Box::new(SaveCopy))
+                        .action(text::WORDS, Box::new(CountWords))
                 }))
             })
     }
@@ -1396,6 +1406,13 @@ impl PdfView {
                     Button::new("paper", text::PAPER)
                         .tooltip(|_, cx| Tooltip::for_action(text::PAPER, &ShowPaper, cx))
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowPaper), cx)),
+                )
+            })
+            .when(self.fixes > 0, |bar| {
+                bar.child(
+                    Label::new(text::fixes(self.fixes))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
                 )
             })
             .child(div().flex_1())
