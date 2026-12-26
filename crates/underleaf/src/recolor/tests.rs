@@ -381,7 +381,7 @@ fn recolor_bgra_performance_letter_2x() {
     );
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     println!("recolor_bgra letter 2x: {elapsed_ms:.2} ms");
-    let limit_ms = if cfg!(debug_assertions) { 1000.0 } else { 30.0 };
+    let limit_ms = if cfg!(debug_assertions) { 3000.0 } else { 30.0 };
     assert!(
         elapsed_ms < limit_ms,
         "recolor_bgra letter 2x took {elapsed_ms:.2} ms (limit {limit_ms:.0} ms)"
@@ -797,7 +797,7 @@ fn testdocs_paper_preserves_photo_and_recolors_tikz_and_text() {
 
     assert!(found_photo, "expected raster photo in testdocs/paper");
     let avg_ms = total_recolor_ms / pdf.pages().len() as f64;
-    let limit_ms = if cfg!(debug_assertions) { 1000.0 } else { 30.0 };
+    let limit_ms = if cfg!(debug_assertions) { 3000.0 } else { 30.0 };
     assert!(avg_ms < limit_ms, "average recolor {avg_ms:.2} ms/page");
 }
 

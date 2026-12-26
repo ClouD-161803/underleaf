@@ -316,13 +316,31 @@ impl PreserveMask {
             match &region.shape {
                 RegionShape::Rect(r) => {
                     let vis = r.intersect(bitmap_rect);
-                    let x0 = ((vis.x0 - ox) * sx + COVERAGE_EPS).floor().max(0.0) as usize;
-                    let y0 = ((vis.y0 - oy) * sy + COVERAGE_EPS).floor().max(0.0) as usize;
-                    let x1 = ((vis.x1 - ox) * sx - COVERAGE_EPS).ceil().clamp(0.0, w as f64) as usize;
-                    let y1 = ((vis.y1 - oy) * sy - COVERAGE_EPS).ceil().clamp(0.0, h as f64) as usize;
+                    let fx0 = (vis.x0 - ox) * sx;
+                    let fy0 = (vis.y0 - oy) * sy;
+                    let fx1 = (vis.x1 - ox) * sx;
+                    let fy1 = (vis.y1 - oy) * sy;
+                    let x0 = (fx0 + COVERAGE_EPS).floor().max(0.0) as usize;
+                    let y0 = (fy0 + COVERAGE_EPS).floor().max(0.0) as usize;
+                    let x1 = (fx1 - COVERAGE_EPS).ceil().clamp(0.0, w as f64) as usize;
+                    let y1 = (fy1 - COVERAGE_EPS).ceil().clamp(0.0, h as f64) as usize;
                     if x0 < x1 && y0 < y1 {
+                        let corners = [
+                            (x0, y0),
+                            (x1 - 1, y0),
+                            (x0, y1 - 1),
+                            (x1 - 1, y1 - 1),
+                        ];
+                        let prev = corners.map(|(cx, cy)| mask[cy * w + cx]);
                         for row in y0..y1 {
                             mask[row * w + x0..row * w + x1].fill(1);
+                        }
+                        for ((cx, cy), old) in corners.into_iter().zip(prev) {
+                            let dx = (((cx + 1) as f64).min(fx1) - (cx as f64).max(fx0)).max(0.0);
+                            let dy = (((cy + 1) as f64).min(fy1) - (cy as f64).max(fy0)).max(0.0);
+                            if (dx * dy * 255.0 + 0.5) < 1.0 {
+                                mask[cy * w + cx] = old;
+                            }
                         }
                     }
                 }
