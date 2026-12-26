@@ -50,8 +50,8 @@ actions!(
         Recompile,
         FitText,
         FitPage,
-        ToggleDark,
-        ToggleDraft,
+        ToggleDarkMode,
+        ToggleDraftMode,
         ToggleFollow,
         ToggleStopAtFirstError,
         ToggleWindow,
@@ -452,14 +452,17 @@ fn open_pdf(
         Some(worktree.read(cx).abs_path().to_path_buf())
     });
     let Some(path) = path else {
+        tell(workspace, text::NO_ROOT.into(), cx);
         return;
     };
     let target = find_target(workspace, path, cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let Some(target) = target.await else {
-            return Ok(());
-        };
+        let target = target.await;
         workspace.update_in(cx, |workspace, window, cx| {
+            let Some(target) = target else {
+                tell(workspace, text::NO_ROOT.into(), cx);
+                return;
+            };
             let view = show_paper(workspace, target, window, cx);
             reveal(workspace, &view, window, cx);
         })
@@ -603,7 +606,7 @@ fn toggle_window(
 
 fn toggle_draft(
     workspace: &mut Workspace,
-    _: &ToggleDraft,
+    _: &ToggleDraftMode,
     _: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -642,21 +645,25 @@ fn tell(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>)
 }
 
 fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut Context<Workspace>) {
-    let Some(paper) = shown_paper(workspace, cx) else {
-        return;
-    };
-    let paper = paper.read(cx);
-    let root = paper.root().to_path_buf();
-    let Some(pdf) = paper.outcome().and_then(|outcome| outcome.pdf.clone()) else {
+    let shown = shown_paper(workspace, cx).and_then(|paper| {
+        let paper = paper.read(cx);
+        let pdf = paper.outcome()?.pdf.clone()?;
+        Some((pdf, paper.root().to_path_buf()))
+    });
+    let Some((pdf, root)) = shown else {
+        tell(workspace, text::COPY_NO_PDF.into(), cx);
         return;
     };
     let copy = guarded(cx, move || Some(build::save_copy(&pdf, &root)));
     cx.spawn(async move |workspace, cx| {
-        let Some(path) = copy.await.transpose()? else {
-            return Ok(());
+        let message = match copy.await {
+            Some(Ok(path)) => {
+                text::saved(&path.file_name().unwrap_or_default().to_string_lossy())
+            }
+            Some(Err(error)) => text::copy_failed(&error),
+            None => return Ok(()),
         };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        workspace.update(cx, |workspace, cx| tell(workspace, text::saved(&name), cx))
+        workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
     })
     .detach_and_log_err(cx);
 }
@@ -668,6 +675,7 @@ fn open_log(
     cx: &mut Context<Workspace>,
 ) {
     let Some(view) = shown_view(workspace, cx) else {
+        tell(workspace, text::NO_LOG.into(), cx);
         return;
     };
     let paper = view.read(cx).paper().read(cx);
@@ -675,7 +683,9 @@ fn open_log(
         tell(workspace, fault, cx);
         return;
     }
-    let Some(log) = paper.outcome().map(|outcome| outcome.log.clone()) else {
+    let log = paper.outcome().map(|outcome| outcome.log.clone());
+    let Some(log) = log.filter(|log| log.is_file()) else {
+        tell(workspace, text::NO_LOG.into(), cx);
         return;
     };
     open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);

@@ -1022,3 +1022,27 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
         assert!(!marked.contains(other), "{marked}");
     }
 }
+
+#[gpui::test]
+async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
+    let (_, workspace, cx) = open_folder(serde_json::json!({"a.txt": "one"}), cx).await;
+    let actions: [Box<dyn gpui::Action>; 3] = [
+        Box::new(crate::OpenPdf),
+        Box::new(crate::SaveCopy),
+        Box::new(crate::OpenLog),
+    ];
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.active_pane().focus_handle(cx), cx)
+    });
+    let told = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
+    };
+    for action in actions {
+        cx.run_until_parked();
+        assert_eq!(told(cx), 0);
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        cx.run_until_parked();
+        assert_eq!(told(cx), 1);
+        cx.executor().advance_clock(Duration::from_secs(6));
+    }
+}

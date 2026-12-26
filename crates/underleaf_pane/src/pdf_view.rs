@@ -33,8 +33,8 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ShowPaper, ToggleDark,
-    ToggleDraft, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
+    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ShowPaper, ToggleDarkMode,
+    ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
     motion::follow,
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
@@ -447,9 +447,9 @@ impl PdfView {
     ) {
         match event {
             PaperEvent::Loaded => self.load(cx),
-            PaperEvent::Broken(fault) => {
+            PaperEvent::Message(message) => {
                 self.workspace
-                    .update(cx, |workspace, cx| tell(workspace, fault.clone(), cx))
+                    .update(cx, |workspace, cx| tell(workspace, message.clone(), cx))
                     .ok();
             }
             PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
@@ -1051,7 +1051,7 @@ impl PdfView {
         self.set_mode(Mode::FitPage, cx);
     }
 
-    fn toggle_dark(&mut self, _: &ToggleDark, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_dark(&mut self, _: &ToggleDarkMode, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_theme(self.bounds.top_right(), window, cx);
     }
 
@@ -1078,15 +1078,16 @@ impl PdfView {
             .upgrade()
             .is_some_and(|workspace| workspace.read(cx).pane_for(&cx.entity()).is_none());
         PopoverMenu::new("build-menu")
-            .trigger(
+            .trigger_with_tooltip(
                 IconButton::new("build-options", IconName::ChevronDown).icon_size(IconSize::Small),
+                Tooltip::text(text::OPTIONS),
             )
             .menu(move |window, cx| {
                 let options = options.clone();
                 let focus = focus.clone();
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     menu.context(focus)
-                        .action_checked(text::DRAFT, Box::new(ToggleDraft), options.draft)
+                        .action_checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft)
                         .action_checked(
                             text::STOP,
                             Box::new(ToggleStopAtFirstError),
@@ -1153,7 +1154,7 @@ impl PdfView {
                 bar.child(
                     ButtonLike::new("dark")
                         .child(contrast(cx))
-                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDark, cx))
+                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDarkMode, cx))
                         .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                             this.switch_theme(event.position(), window, cx)
                         })),
@@ -1267,8 +1268,8 @@ impl Render for PdfView {
         let paper = self.paper.read(cx);
         let message = match (paper.pdf(), paper.state()) {
             (Some(_), _) => None,
-            (None, BuildState::Building) => Some(text::BUILDING),
-            (None, _) => Some(text::NO_PDF),
+            (None, BuildState::Building) => Some(text::BUILDING.to_string()),
+            (None, _) => Some(paper.fault().unwrap_or(text::NO_PDF).to_string()),
         };
         v_flex()
             .key_context("UnderleafPdf")
@@ -1300,7 +1301,13 @@ impl Render for PdfView {
                             h_flex()
                                 .size_full()
                                 .justify_center()
-                                .child(Label::new(message).color(Color::Muted)),
+                                .p_4()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .text_center()
+                                        .child(Label::new(message).color(Color::Muted)),
+                                ),
                         ),
                         None => this.child(
                             canvas(

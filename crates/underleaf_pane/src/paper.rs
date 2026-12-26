@@ -64,7 +64,7 @@ pub enum PaperEvent {
     Loaded,
     StateChanged,
     BarsChanged,
-    Broken(String),
+    Message(String),
 }
 
 struct Attached {
@@ -85,6 +85,7 @@ pub struct Paper {
     options: Options,
     dark: Option<bool>,
     running: bool,
+    told_in_place: bool,
     revision: usize,
     cancel: Cancel,
     work: Option<Task<()>>,
@@ -174,6 +175,7 @@ impl Paper {
             options: Options::default(),
             dark,
             running: false,
+            told_in_place: false,
             revision: 0,
             cancel: Cancel::default(),
             work: Some(work),
@@ -305,7 +307,7 @@ impl Paper {
                     log::error!("{fault}");
                     this.fault = Some(fault.clone());
                     this.set_state(BuildState::Failed, cx);
-                    cx.emit(PaperEvent::Broken(fault));
+                    cx.emit(PaperEvent::Message(fault));
                 }
             })
             .ok();
@@ -318,6 +320,10 @@ impl Paper {
         } else {
             BuildState::Failed
         };
+        if outcome.in_place && !self.told_in_place {
+            self.told_in_place = true;
+            cx.emit(PaperEvent::Message(text::IN_PLACE.into()));
+        }
         self.outcome = Some(outcome);
         self.publish_findings(cx);
         if let Some(pdf) = pdf {
