@@ -1460,10 +1460,8 @@ impl PdfView {
         let options = self.paper.read(cx).options().clone();
         let focus = self.focus_handle.clone();
         let follows = self.follows;
-        let apart = self
-            .workspace
-            .upgrade()
-            .is_some_and(|workspace| workspace.read(cx).pane_for(&cx.entity()).is_none());
+        let workspace = self.workspace.clone();
+        let view = cx.weak_entity();
         PopoverMenu::new("build-menu")
             .trigger_with_tooltip(
                 IconButton::new("build-options", IconName::ChevronDown).icon_size(IconSize::Small),
@@ -1472,6 +1470,10 @@ impl PdfView {
             .menu(move |window, cx| {
                 let options = options.clone();
                 let focus = focus.clone();
+                let view = view.upgrade()?;
+                let apart = workspace
+                    .upgrade()
+                    .is_some_and(|workspace| workspace.read(cx).pane_for(&view).is_none());
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     menu.context(focus)
                         .action_checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft)
