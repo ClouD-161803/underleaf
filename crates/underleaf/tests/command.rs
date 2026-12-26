@@ -20,3 +20,55 @@ fn errors_are_json_when_asked() {
         assert_eq!((json.status.code(), plain.status.code()), (Some(2), Some(2)));
     }
 }
+
+fn command(folder: &std::path::Path, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_underleaf"))
+        .args(args)
+        .current_dir(folder)
+        .env("UNDERLEAF_CACHE", folder.join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn fix_writes_the_whole_buffer() {
+    let folder = std::env::temp_dir().join(format!("underleaf-fix-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("tide.tex"), "Low ..., high\n").unwrap();
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").current_dir(&folder).args(identity).args(args).output().unwrap().status.success());
+    };
+    git(&["init"]);
+    git(&["add", "tide.tex"]);
+    git(&["commit", "-m", "change"]);
+    let buffer = "Low ..., high\nHigh ..., low   \n";
+    let new = command(&folder, &["fix", "--file", "tide.tex"], buffer);
+    let missing = command(&folder, &["fix", "--file", "Untitled"], buffer);
+    let usage = command(&folder, &["fix"], buffer);
+    let cached = std::fs::read_dir(folder.join("cache/fixes")).unwrap().count();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!((new.status.code(), new.stdout.as_slice()), (Some(0), "Low ..., high\nHigh \\dots, low\n".as_bytes()));
+    assert_eq!((missing.status.code(), missing.stdout.as_slice()), (Some(0), buffer.as_bytes()));
+    assert_eq!((usage.status.code(), usage.stdout.len()), (Some(64), 0));
+    assert_eq!(cached, 2);
+}
+
+#[test]
+fn words_of_a_paper_are_counted() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper");
+    let plain = command(&folder, &["words"], "");
+    assert_eq!(String::from_utf8(plain.stdout).unwrap(), "words 2018\nbody 1911\nheadings 16\ncaptions 91\n");
+    let json = command(&folder, &["words", "sections/dynamics.tex", "--json"], "");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!((value["words"].as_u64(), value["body"].as_u64()), (Some(2018), Some(1911)));
+    assert_eq!(value["files"].as_array().unwrap().len(), 6);
+    assert!(value["root"].as_str().unwrap().ends_with("main.tex"));
+}

@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 use underleaf::build::{self, Cancel, Options, Outcome};
+use underleaf::{shield, tex};
 
 const USAGE: &str = "underleaf status [path] [--json]
-underleaf build [path] [--json] [--draft] [--stop-at-first-error]";
+underleaf build [path] [--json] [--draft] [--stop-at-first-error]
+underleaf fix --file <path>
+underleaf words [path] [--json]";
 
 static CANCEL: LazyLock<Cancel> = LazyLock::new(Cancel::default);
 
@@ -17,6 +20,8 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("status") => outcome(&args[1..], false),
         Some("build") => outcome(&args[1..], true),
+        Some("fix") => fix(&args[1..]),
+        Some("words") => words(&args[1..]),
         _ => usage(),
     }
 }
@@ -66,6 +71,49 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
         print(&result, building, stale);
     }
     if result.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn fix(args: &[String]) -> ExitCode {
+    let [flag, path] = args else { return usage() };
+    if flag != "--file" {
+        return usage();
+    }
+    shield::install(|_| {});
+    match tex::run_fix_cli(Path::new(path)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string(), false),
+    }
+}
+
+fn words(args: &[String]) -> ExitCode {
+    let mut path = PathBuf::from(".");
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            arg if arg.starts_with('-') => return usage(),
+            arg => path = PathBuf::from(arg),
+        }
+    }
+    let Some(root) = build::find_root(&path, None) else { return fail("no root document", json) };
+    shield::install(|_| {});
+    let count = match shield::run(|| tex::count_words(&root)) {
+        Some(Ok(count)) => count,
+        Some(Err(error)) => return fail(&error.to_string(), json),
+        None => return fail("not counted", json),
+    };
+    if json {
+        let mut value = serde_json::to_value(&count).unwrap_or_default();
+        value["root"] = root.to_string_lossy().into();
+        value["words"] = count.total().into();
+        println!("{value:#}");
+    } else {
+        println!("words {}", count.total());
+        println!("body {}", count.body);
+        println!("headings {}", count.headings);
+        println!("captions {}", count.captions);
+    }
+    ExitCode::SUCCESS
 }
 
 fn fail(message: &str, json: bool) -> ExitCode {
