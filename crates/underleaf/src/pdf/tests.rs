@@ -97,7 +97,12 @@ fn sound(document: &Document, name: &str) {
         let bitmap = document.render(request(page, 1.0)).wait().unwrap();
         assert_eq!(bitmap.width, size.width.ceil() as u32, "{at}");
         assert!(
-            bitmap.bgra.chunks_exact(4).any(|p| p[..3] != [255; 3]),
+            bitmap
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..3] != [255; 3]),
             "{at}"
         );
         let text = document.text(page).wait().unwrap();
@@ -202,8 +207,15 @@ fn pages_are_opaque_on_white() {
     assert_eq!((bitmap.width, bitmap.height), (1224, 1584));
     assert_eq!(bitmap.bgra.len(), 1224 * 1584 * 4);
     assert_eq!(&bitmap.bgra[..4], [255; 4]);
-    assert!(bitmap.bgra.chunks_exact(4).all(|p| p[3] == 255));
-    assert!(bitmap.bgra.chunks_exact(4).any(|p| p[..3] == [0; 3]));
+    assert!(bitmap.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    assert!(
+        bitmap
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[..3] == [0; 3])
+    );
     assert!(matches!(
         document.render(request(9, 1.0)).wait(),
         Err(Error::Page)
@@ -255,7 +267,13 @@ fn a_clip_has_the_pixels_of_the_page() {
             .max(worst);
     }
     assert!(worst <= 8, "{worst}");
-    assert!(part.bgra.chunks_exact(4).any(|p| p[..3] == [0; 3]));
+    assert!(
+        part.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[..3] == [0; 3])
+    );
 }
 
 #[test]
@@ -297,6 +315,31 @@ fn text_is_in_reading_order() {
     orders.sort_unstable();
     orders.dedup();
     assert_eq!(orders.len(), text.glyphs.len());
+}
+
+#[test]
+fn a_formula_is_not_split_by_its_scripts() {
+    let formulas = [
+        (r"y = \frac{a^2}{b} + c", "y=a2b+c"),
+        (r"y = \frac{a}{b_i} + c", "y=abi+c"),
+        (r"x = \frac{\frac{a}{b}}{c} + d", "x=bc+d"),
+    ];
+    let body: String = formulas
+        .iter()
+        .map(|(source, _)| format!("Words before.\n\\[{source}\\]\n"))
+        .collect();
+    let source =
+        format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\\end{{document}}\n");
+    let document = Document::from_bytes(build("formulas", &source)).unwrap();
+    let text = document.text(0).wait().unwrap();
+    let lines: Vec<String> = text
+        .lines
+        .iter()
+        .map(|l| joined(&text.glyphs[l.clone()]))
+        .collect();
+    for (source, expected) in formulas {
+        assert!(lines.iter().any(|l| l == expected), "{source}: {lines:?}");
+    }
 }
 
 #[test]
@@ -405,7 +448,7 @@ fn papers_are_read() {
     }
 }
 
-fn assemble(objects: &[&str]) -> Vec<u8> {
+pub(super) fn assemble(objects: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.5\n".to_vec();
     let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (index, object) in objects.iter().enumerate() {
@@ -428,7 +471,7 @@ fn stream(content: &str) -> String {
     )
 }
 
-const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+pub(super) const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
 const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
 #[test]

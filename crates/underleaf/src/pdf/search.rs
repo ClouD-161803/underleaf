@@ -172,7 +172,7 @@ mod tests {
             }
             page.lines.push(start..page.glyphs.len());
         }
-        page.paragraphs = vec![0..page.glyphs.len()];
+        page.paragraphs.push(0..page.glyphs.len());
         page
     }
 

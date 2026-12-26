@@ -5,6 +5,7 @@ use super::pending::{Pending, Reply, pending};
 use super::search::Query;
 use super::{Bitmap, Error, Figure, Link, MAX_PIXELS, MAX_SIDE, Match, RenderRequest, Size};
 use crate::page::{PageText, Rect};
+use crate::shield;
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::{
@@ -19,7 +20,6 @@ use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -73,7 +73,7 @@ impl Handle {
         let (renders, render_queue) = channel();
         let (reads, read_queue) = channel();
         spawn("pdf-read", move || {
-            let pdf = catch_unwind(|| Pdf::new(bytes)).unwrap_or(Err(LoadPdfError::Invalid));
+            let pdf = shield::run(|| Pdf::new(bytes)).unwrap_or(Err(LoadPdfError::Invalid));
             let pdf = match pdf {
                 Ok(pdf) if !pdf.pages().is_empty() => Arc::new(pdf),
                 Err(LoadPdfError::Decryption(_)) => return opened.send(Err(Error::Encrypted)),
@@ -170,7 +170,7 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<(), Error> 
     std::thread::Builder::new()
         .name(name.into())
         .stack_size(STACK)
-        .spawn(body)?;
+        .spawn(move || shield::run(body))?;
     Ok(())
 }
 
@@ -181,9 +181,9 @@ fn render_loop(pdf: &Pdf, queue: &Mutex<Receiver<(RenderRequest, Reply<Bitmap>)>
         if reply.cancelled() {
             continue;
         }
-        match catch_unwind(AssertUnwindSafe(|| render(pdf, &cache, &request))) {
-            Ok(result) => reply.send(result),
-            Err(_) => {
+        match shield::run(|| render(pdf, &cache, &request)) {
+            Some(result) => reply.send(result),
+            None => {
                 cache = RenderCache::new();
                 reply.send(Err(Error::Invalid));
             }
@@ -233,9 +233,9 @@ fn cached<'a, T>(
         return Ok(found.clone());
     }
     let page = pdf.pages().get(index).ok_or(Error::Page)?;
-    match catch_unwind(AssertUnwindSafe(|| work(pdf, reader, page))) {
-        Ok(found) => Ok(slot.get_or_init(|| Arc::new(found)).clone()),
-        Err(_) => {
+    match shield::run(|| work(pdf, reader, page)) {
+        Some(found) => Ok(slot.get_or_init(|| Arc::new(found)).clone()),
+        None => {
             *reader = Reader::default();
             Err(Error::Invalid)
         }
@@ -334,7 +334,7 @@ fn render<'a>(
     );
     drop(context);
     let mut bgra = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
@@ -478,5 +478,53 @@ impl<'a> Device<'a> for Collector<'_> {
                 order,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{PAGES, assemble};
+    use super::*;
+    use std::process::{Command, exit};
+
+    #[test]
+    fn a_panic_in_the_module_does_not_close_the_editor() {
+        if std::env::var_os("UNDERLEAF_PDF_CHILD").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "pdf::engine::tests::a_panic_in_the_module_does_not_close_the_editor",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .env("UNDERLEAF_PDF_CHILD", "1")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(8));
+            return;
+        }
+        std::panic::set_hook(Box::new(|_| exit(7)));
+        shield::install(|_| {});
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            PAGES,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        ]);
+        let pdf = Pdf::new(bytes).unwrap();
+        let slots = slots(1);
+        let mut reader = Reader::default();
+        let failed = cached(&pdf, &mut reader, &slots, 0, |_, _, _| -> u32 { panic!() });
+        assert!(matches!(failed, Err(Error::Invalid)));
+        assert_eq!(
+            *cached(&pdf, &mut reader, &slots, 0, |_, _, _| 3).unwrap(),
+            3
+        );
+        let (kept, end) = channel::<()>();
+        spawn("pdf-test", move || {
+            let _kept = kept;
+            panic!()
+        })
+        .unwrap();
+        assert!(end.recv().is_err());
+        exit(8);
     }
 }
