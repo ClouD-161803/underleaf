@@ -53,7 +53,7 @@ pub(crate) fn caret_rects_for(caret: Caret, source: &impl PageSource) -> Option<
         return None;
     }
     let g_idx = caret.glyph.min(pt.glyphs.len() - 1);
-    let caret_rect = pt.glyphs[g_idx].rect;
+    let caret_rect = range_rect(pt, &(g_idx..g_idx + 1))?;
     let lines = page_lines(pt);
     let line_rect = find_range_index(&lines, g_idx)
         .and_then(|li| range_rect(pt, &lines[li]))
@@ -65,20 +65,25 @@ pub(crate) fn caret_rects_for(caret: Caret, source: &impl PageSource) -> Option<
     })
 }
 
+fn ascending(ranges: &[Range<usize>], n: usize) -> Vec<Range<usize>> {
+    let mut from = 0;
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let range = r.start.max(from)..r.end.min(n);
+        if range.start < range.end {
+            from = range.end;
+            out.push(range);
+        }
+    }
+    out
+}
+
 pub(crate) fn page_lines(pt: &PageText) -> Vec<Range<usize>> {
     let n = pt.glyphs.len();
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .lines
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.lines, n);
     if out.is_empty() {
         out.push(0..n);
     }
@@ -108,15 +113,7 @@ pub(crate) fn page_space_words(pt: &PageText) -> Vec<Range<usize>> {
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .words
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.words, n);
     if !out.is_empty() {
         return out;
     }
@@ -173,15 +170,7 @@ pub(crate) fn page_paragraphs(pt: &PageText) -> Vec<Range<usize>> {
     if n == 0 {
         return Vec::new();
     }
-    let mut out: Vec<Range<usize>> = pt
-        .paragraphs
-        .iter()
-        .filter_map(|r| {
-            let s = r.start.min(n);
-            let e = r.end.min(n);
-            (s < e).then_some(s..e)
-        })
-        .collect();
+    let mut out = ascending(&pt.paragraphs, n);
     if out.is_empty() {
         out.push(0..n);
     }
@@ -961,7 +950,8 @@ pub(crate) fn range_rect(pt: &PageText, range: &Range<usize>) -> Option<Rect> {
         x1 = x1.max(g.rect.x1);
         y1 = y1.max(g.rect.y1);
     }
-    Some(Rect { x0, y0, x1, y1 })
+    let finite = [x0, y0, x1, y1].iter().all(|v| v.is_finite());
+    finite.then_some(Rect { x0, y0, x1, y1 })
 }
 
 pub(crate) fn find_range_index(ranges: &[Range<usize>], glyph: usize) -> Option<usize> {

@@ -2097,3 +2097,301 @@ fn yank_joins_only_a_word_that_was_broken_at_the_line_end() {
         assert_eq!(text, expected);
     }
 }
+
+const ALL_COMMANDS: [Command; 21] = [
+    Command::Escape,
+    Command::Left,
+    Command::Right,
+    Command::Down,
+    Command::Up,
+    Command::WordForward,
+    Command::WordBackward,
+    Command::WordEnd,
+    Command::LineStart,
+    Command::LineEnd,
+    Command::DocStart,
+    Command::DocEnd,
+    Command::HalfPageDown,
+    Command::HalfPageUp,
+    Command::ParagraphBackward,
+    Command::ParagraphForward,
+    Command::ToggleVisual,
+    Command::NextMatch,
+    Command::PrevMatch,
+    Command::FollowLink,
+    Command::JumpBack,
+];
+
+#[test]
+fn counts_above_the_limit_keep_their_direction() {
+    let doc = multi_page_doc();
+    let half = isize::MAX as usize + 1;
+    for count in [half, usize::MAX] {
+        let mut view = View::new(sizes_of(&doc));
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.set_caret(Caret { page: 0, glyph: 4 }, &doc);
+        view.run_with_count(Command::Left, Some(count), &doc);
+        assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 0 }));
+        view.run_with_count(Command::Down, Some(count), &doc);
+        assert_eq!(view.caret().unwrap().page, 2);
+        view.run_with_count(Command::Up, Some(count), &doc);
+        assert_eq!(view.caret().unwrap().page, 0);
+        for command in ALL_COMMANDS {
+            view.run_with_count(command, Some(count), &doc);
+        }
+    }
+}
+
+#[test]
+fn reveal_of_a_rect_that_is_not_finite_keeps_the_scroll() {
+    let mut vp = Viewport::new(vec![Size::new(612.0, 792.0); 5]);
+    vp.set_window(800.0, 600.0);
+    vp.scroll_to(0.0, 900.0);
+    let before = vp.scroll();
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    for (x0, y0, x1, y1) in [
+        (nan, nan, nan, nan),
+        (inf, inf, -inf, -inf),
+        (-inf, 10.0, inf, 20.0),
+        (10.0, nan, 20.0, 2000.0),
+    ] {
+        let rect = Rect { x0, y0, x1, y1 };
+        vp.reveal(2, rect);
+        vp.reveal_if_outside(2, rect);
+        assert_eq!(vp.scroll(), before);
+    }
+    let huge = Rect {
+        x0: f32::MAX,
+        y0: f32::MAX,
+        x1: -f32::MAX,
+        y1: -f32::MAX,
+    };
+    vp.reveal(2, huge);
+    assert!(vp.scroll().0.is_finite() && vp.scroll().1.is_finite());
+}
+
+#[test]
+fn page_sizes_that_are_not_finite_keep_the_layout_finite() {
+    for bad in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -5.0,
+        0.0,
+        f32::MAX,
+    ] {
+        for mode in [Mode::FitText, Mode::FitPage, Mode::Free] {
+            let sizes = vec![
+                Size::new(612.0, 792.0),
+                Size::new(bad, 792.0),
+                Size::new(612.0, bad),
+            ];
+            let mut vp = Viewport::new(sizes.clone());
+            vp.set_window(800.0, 600.0);
+            vp.set_mode(mode);
+            vp.scroll_to(50.0, 1200.0);
+            vp.zoom_at(1.3, 100.0, 100.0);
+            vp.set_mode(mode);
+            vp.set_pages(sizes);
+            vp.restore(vp.place());
+            let (x, y) = vp.scroll();
+            assert!(x.is_finite() && y.is_finite());
+            let content = vp.content_size();
+            assert!(content.width.is_finite() && content.height.is_finite());
+            for page in 0..3 {
+                let r = vp.page_rect(page).unwrap();
+                assert!([r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+}
+
+#[test]
+fn caret_on_glyphs_without_a_finite_box_has_no_rects() {
+    let mut page = build_page(612.0, 792.0, &[&[line(90.0, 100.0, &["abc"])]]);
+    for g in &mut page.glyphs {
+        g.rect = Rect {
+            x0: f32::NAN,
+            y0: f32::NAN,
+            x1: f32::NAN,
+            y1: f32::NAN,
+        };
+    }
+    let doc = vec![page];
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.run(Command::DocStart, &doc);
+    assert_eq!(view.caret(), Some(Caret::default()));
+    assert_eq!(view.caret_rects(&doc), None);
+    view.run(Command::ToggleVisual, &doc);
+    assert_eq!(view.selection_rects(&doc), Ok(vec![]));
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn number(&mut self) -> f32 {
+        const ODD: [f32; 8] = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            0.0,
+            -40.0,
+            f32::MIN_POSITIVE,
+        ];
+        if self.below(6) == 0 {
+            ODD[self.below(ODD.len())]
+        } else {
+            self.below(8000) as f32 * 0.1
+        }
+    }
+
+    fn rect(&mut self) -> Rect {
+        Rect {
+            x0: self.number(),
+            y0: self.number(),
+            x1: self.number(),
+            y1: self.number(),
+        }
+    }
+
+    fn ranges(&mut self, n: usize) -> Vec<std::ops::Range<usize>> {
+        (0..self.below(5))
+            .map(|_| self.below(n + 4)..self.below(n + 4))
+            .collect()
+    }
+
+    fn page(&mut self) -> PageText {
+        const TEXTS: [&str; 12] = [
+            "a", "Q", "7", "-", "\u{AD}", " ", "", ".", "\u{FB03}", "é", "𝑥", "e\u{301}",
+        ];
+        let n = self.below(14);
+        PageText {
+            width: self.number(),
+            height: self.number(),
+            glyphs: (0..n)
+                .map(|_| Glyph {
+                    text: TEXTS[self.below(TEXTS.len())].to_string(),
+                    rect: self.rect(),
+                    baseline: self.number(),
+                    size: self.number(),
+                    order: self.below(20) as u32,
+                })
+                .collect(),
+            words: self.ranges(n),
+            lines: self.ranges(n),
+            paragraphs: self.ranges(n),
+        }
+    }
+}
+
+#[test]
+fn random_input_never_panics() {
+    for seed in 1..400u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut doc: Vec<Option<PageText>> = (0..dice.below(6))
+            .map(|_| (dice.below(5) > 0).then(|| dice.page()))
+            .collect();
+        let sizes = |doc: &[Option<PageText>], extra: usize| -> Vec<Size> {
+            doc.iter()
+                .map(|p| {
+                    p.as_ref()
+                        .map_or(Size::new(612.0, 792.0), |p| (p.width, p.height).into())
+                })
+                .chain(vec![Size::new(300.0, 0.0); extra])
+                .collect()
+        };
+        let mut view = View::new(sizes(&doc, dice.below(2)));
+        for _ in 0..80 {
+            let (a, b, page, glyph) = (dice.number(), dice.number(), dice.below(8), dice.below(18));
+            match dice.below(24) {
+                0 => view.viewport_mut().set_window(a, b),
+                1 => view.viewport_mut().scroll_by(a, b),
+                2 => view.viewport_mut().scroll_to(a, b),
+                3 => view.viewport_mut().zoom_at(a, b, a),
+                4 => view.viewport_mut().set_mode(Mode::from_u8(page as u8)),
+                5 => view.viewport_mut().set_text_box(a, b),
+                6 => view.update_text_box(&doc),
+                7 => view.viewport_mut().restore(Place {
+                    page,
+                    x: a,
+                    y: b,
+                    zoom: b,
+                    mode: Mode::from_u8(glyph as u8),
+                }),
+                8 => view.set_caret(Caret { page, glyph }, &doc),
+                9 => {
+                    let _ = view.click(a, b, &doc);
+                }
+                10 => {
+                    let _ = view.arrive_from_source(
+                        page,
+                        (glyph > 6).then_some(glyph),
+                        dice.rect(),
+                        glyph % 2 == 0,
+                        &doc,
+                    );
+                }
+                11 => {
+                    let matches = (0..dice.below(4))
+                        .map(|_| match_at(dice.below(8), dice.below(18), vec![dice.rect()]))
+                        .collect();
+                    view.set_search_matches(matches);
+                }
+                12 => {
+                    let links = (0..dice.below(4))
+                        .map(|_| Link {
+                            rect: dice.rect(),
+                            target: LinkTarget::Page {
+                                page: dice.below(8),
+                                x: (glyph > 3).then_some(a),
+                                y: (glyph < 14).then_some(b),
+                            },
+                        })
+                        .collect();
+                    view.set_page_links(page, links);
+                }
+                13 => {
+                    if let Some(slot) = doc.get_mut(page) {
+                        *slot = Some(dice.page());
+                    }
+                }
+                14 => {
+                    doc.truncate(page);
+                    view.set_pages(sizes(&doc, dice.below(2)));
+                }
+                15 => {
+                    let _ = view.jump_to_current_match(&doc);
+                }
+                16 => {
+                    let _ = view.selection_text(&doc);
+                }
+                17 => {
+                    let _ = view.run(Command::Digit(glyph as u8), &doc);
+                }
+                _ => {
+                    let command = ALL_COMMANDS[dice.below(ALL_COMMANDS.len())];
+                    let count = [None, Some(0), Some(3), Some(usize::MAX)][dice.below(4)];
+                    view.run_with_count(command, count, &doc);
+                }
+            }
+            let _ = view.selection_rects(&doc);
+            let _ = view.caret_rects(&doc);
+            view.viewport().visible();
+            view.viewport().hit(a, b);
+            let (x, y) = view.viewport().scroll();
+            assert!(x.is_finite() && y.is_finite(), "seed {seed}");
+            let scale = view.viewport().scale();
+            assert!((0.25..=8.0).contains(&scale), "seed {seed}");
+        }
+    }
+}

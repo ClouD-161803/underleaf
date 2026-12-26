@@ -289,6 +289,7 @@ impl View {
         count: Option<usize>,
         source: &impl PageSource,
     ) -> CommandOutcome {
+        let count = count.map(|n| n.min(MAX_COUNT));
         if matches!(command, Command::Escape) {
             self.pending_count = None;
             self.selection_anchor = None;
@@ -346,20 +347,7 @@ impl View {
             Command::LineEnd => motion::move_line_end(current, n, source),
             Command::ParagraphForward => motion::move_paragraph_forward(current, n, source),
             Command::ParagraphBackward => motion::move_paragraph_backward(current, n, source),
-            Command::Digit(_)
-            | Command::Escape
-            | Command::DocStart
-            | Command::DocEnd
-            | Command::HalfPageDown
-            | Command::HalfPageUp
-            | Command::ToggleVisual
-            | Command::Yank
-            | Command::NextMatch
-            | Command::PrevMatch
-            | Command::FollowLink
-            | Command::JumpBack => {
-                unreachable!()
-            }
+            _ => return CommandOutcome::Done,
         };
 
         match moved {
@@ -488,9 +476,6 @@ impl View {
         }
         let target_page = page.min(self.viewport.page_count() - 1);
         let page_text = source.page_text(target_page);
-        if glyph.is_none() && page_text.is_none() {
-            return CommandOutcome::NeedPage(target_page);
-        }
 
         let (new_caret, new_desired_x, reveal_rect) = match (page_text, glyph) {
             (Some(pt), Some(g)) if !pt.glyphs.is_empty() => {
@@ -528,7 +513,7 @@ impl View {
                 Some((rect.x0 + rect.x1) * 0.5),
                 rect,
             ),
-            (None, None) => unreachable!(),
+            (None, None) => return CommandOutcome::NeedPage(target_page),
         };
 
         if record_jump && new_caret != self.caret {
