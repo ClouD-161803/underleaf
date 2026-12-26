@@ -1021,11 +1021,8 @@ fn find_run(
                 size += 1;
             }
         }
-        let rivals = votes
-            .iter()
-            .filter(|vote| vote.0 == ink && vote.1 != source)
-            .count();
-        if size >= 3 || (rivals == 0 && votes.len() == size) {
+        let rival = |vote: &(usize, u32, u32)| vote.0 == ink && vote.1 != source;
+        if size >= 3 || (votes.len() == size && !votes.iter().any(rival)) {
             groups.push((ink, last.0 + GRAM, source, atom, last.1));
             at += votes[at..].partition_point(|vote| vote.0 <= last.0);
         } else {

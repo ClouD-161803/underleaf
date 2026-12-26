@@ -544,6 +544,85 @@ fn a_short_running_head_leads_to_its_heading() {
 }
 
 #[test]
+fn a_line_of_a_bibliography_leads_to_its_own_entry() {
+    let entry = |key: &str, title: &str| {
+        format!("@book{{{key},\n  title = {{{title}}},\n  month = may\n}}\n\n")
+    };
+    let entries = entry("a", "Mud and reeds") + &entry("b", "Sand and stone");
+    let item =
+        "\\begin{thebibliography}{1}\n\\bibitem{a}\nMud and reeds.\n\\end{thebibliography}\n";
+    let files = [("main.tex", "\\bibliography{refs}\n"), ("main.bbl", item)];
+    let mut made = made_of("entries", &files, &[(2, 3, "[1] Mud and reeds.")]);
+    made.path = made.folder.join("refs.bib");
+    std::fs::write(&made.path, entries).unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    for line in 0..5 {
+        assert_eq!(made.sync.pages(&made.path, line), [0], "{line}");
+        assert_eq!(made.forward(line, 0, None).unwrap().page, 0, "{line}");
+    }
+    for line in 5..10 {
+        assert!(made.sync.pages(&made.path, line).is_empty(), "{line}");
+        assert_eq!(made.forward(line, 0, None), None, "{line}");
+    }
+}
+
+#[test]
+fn only_a_bibliography_written_by_hand_is_a_source() {
+    let text = "\\printbibliography\n";
+    for (name, bibliography, count) in [
+        (
+            "made",
+            "\\entry{a}{book}{}\n\\field{title}{Mud}\n\\endentry\n",
+            1,
+        ),
+        ("written", "\\bibitem{a}\nReed. Mud.\n", 2),
+    ] {
+        let files = [("main.tex", text), ("main.bbl", bibliography)];
+        let made = made_of(name, &files, &[(1, 1, "Mud")]);
+        assert_eq!(made.sync.inputs().len(), count, "{name}");
+    }
+}
+
+#[test]
+fn a_broken_archive_is_refused() {
+    use std::io::Write;
+    let folder = std::env::temp_dir().join(format!("underleaf-synctex-{}-cut", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("main.synctex.gz");
+    let content = "SyncTeX Version:1\nInput:1:main.tex\nContent:\n{1\ng1,1:0,0\n}1\nPostamble:\n";
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(content.as_bytes()).unwrap();
+    let packed = packed.finish().unwrap();
+    std::fs::write(&file, &packed).unwrap();
+    assert!(SyncTex::open(&file).is_ok());
+    for end in 0..packed.len() {
+        std::fs::write(&file, &packed[..end]).unwrap();
+        assert!(matches!(SyncTex::open(&file), Err(Error::Invalid)), "{end}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(matches!(SyncTex::open(&file), Err(Error::Io(_))));
+}
+
+#[test]
+fn a_source_in_another_encoding_keeps_its_letters() {
+    let mut made = made(
+        "latin",
+        "Some \u{e9}lan here.\n",
+        &[(1, "Some \u{e9}lan here.")],
+    );
+    std::fs::write(&made.path, b"Some \xe9lan here.\n").unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    let origin = made.sync.inverse(0, &made.page, At::Glyph(5), &[]).unwrap();
+    assert_eq!(
+        (origin.position.column, origin.precision),
+        (5, Precision::Character)
+    );
+    for column in 0..20 {
+        assert!(made.forward(0, column, None).is_some(), "{column}");
+    }
+}
+
+#[test]
 fn contents_without_a_source_have_no_origin() {
     let contents = "\\contentsline {section}{\\numberline {1}Mud}{1}{}%\n";
     let files = [("main.tex", "\\section{Mud}\n"), ("main.toc", contents)];
@@ -788,10 +867,10 @@ fn papers_return_to_the_same_letter() {
                 };
                 let spot = sync.forward(source, Some(page), |page| pages.get(page).cloned());
                 exact += 1;
-                back += spot.is_some_and(|spot| spot.precision == Precision::Character) as usize;
+                back += spot.is_some_and(|spot| (spot.page, spot.glyph) == (page, Some(glyph)))
+                    as usize;
             }
         }
-        println!("{name}: {count} boxes, {back} of {exact} letters return");
         assert!(back * 100 >= exact * 98, "{name}: {back} of {exact}");
     }
 }
