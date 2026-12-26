@@ -211,9 +211,72 @@ fn groups(text: &str, count: usize) -> (Vec<u32>, Vec<u32>) {
 #[derive(Debug)]
 struct Macro {
     operator: bool,
-    params: usize,
-    optional: Option<String>,
+    args: Vec<Arg>,
     body: String,
+}
+
+#[derive(Clone, Debug)]
+enum Arg {
+    Token(char),
+    Optional(String),
+    Required,
+    Skipped,
+}
+
+fn arguments(spec: &str) -> Vec<Arg> {
+    let span = Span::file(spec);
+    let letter = |at: usize| {
+        let at = blank(spec, at);
+        let ch = spec[at..].chars().next()?;
+        Some((at + ch.len_utf8(), ch))
+    };
+    let mut args = Vec::new();
+    let mut i = 0;
+    while let Some((next, ch)) = letter(i) {
+        i = next;
+        match ch {
+            's' => args.push(Arg::Token('*')),
+            'm' | 'v' => args.push(Arg::Required),
+            'o' => args.push(Arg::Optional(String::new())),
+            't' => {
+                if let Some((next, ch)) = letter(i) {
+                    args.push(Arg::Token(ch));
+                    i = next;
+                }
+            }
+            'd' | 'D' | 'r' | 'R' => {
+                args.push(Arg::Skipped);
+                for _ in 0..2 {
+                    i = letter(i).map_or(i, |(next, _)| next);
+                }
+                if ch.is_ascii_uppercase() {
+                    i = hide(&span, i, "h");
+                }
+            }
+            'O' | 'e' | 'E' | '>' => {
+                let Some((next, value)) = argument(&span, i) else {
+                    break;
+                };
+                i = next;
+                match ch {
+                    'O' => args.push(Arg::Optional(value.text.to_string())),
+                    '>' => {}
+                    _ => args.extend(
+                        value
+                            .text
+                            .chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .map(|_| Arg::Skipped),
+                    ),
+                }
+                if ch == 'E' {
+                    i = hide(&span, i, "h");
+                }
+            }
+            _ => {}
+        }
+    }
+    args
 }
 
 #[derive(Debug, Default)]
@@ -242,18 +305,20 @@ impl Macros {
                         continue;
                     };
                     let mut at = next;
-                    let mut params = 0;
-                    let mut default = None;
+                    let mut args = Vec::new();
                     if let Some((next, count)) = option(&span, at) {
-                        params = count.text.trim().parse().unwrap_or(0);
+                        let count: usize = count.text.trim().parse().unwrap_or(0);
+                        args = vec![Arg::Required; count.min(9)];
                         at = next;
                         if let Some((next, value)) = option(&span, at) {
-                            default = Some(value.text.to_string());
+                            if let Some(first) = args.first_mut() {
+                                *first = Arg::Optional(value.text.to_string());
+                            }
                             at = next;
                         }
                     }
                     if let Some((next, body)) = argument(&span, at) {
-                        self.define(target.text, params, default, body.text);
+                        self.define(target.text, args, body.text);
                         i = next;
                     }
                 }
@@ -264,10 +329,7 @@ impl Macros {
                         Some((next, target, spec, body))
                     });
                     if let Some((next, target, spec, body)) = parsed {
-                        let first = spec.text.trim_start().starts_with(['o', 'O']);
-                        let mandatory = spec.text.matches('m').count();
-                        let default = first.then(String::new);
-                        self.define(target.text, mandatory + first as usize, default, body.text);
+                        self.define(target.text, arguments(spec.text), body.text);
                         i = next;
                     }
                 }
@@ -285,7 +347,7 @@ impl Macros {
                             .chunks(2)
                             .all(|pair| pair[0] == '#' && pair[1].is_ascii_digit());
                     if let (true, Some((end, body))) = (simple, argument(&span, next + brace)) {
-                        self.define(target, pattern.len() / 2, None, body.text);
+                        self.define(target, vec![Arg::Required; pattern.len() / 2], body.text);
                         i = end;
                     }
                 }
@@ -300,14 +362,14 @@ impl Macros {
                     i = next;
                     if name == "DeclareMathOperator" {
                         let starred = text[at..].starts_with("\\DeclareMathOperator*");
-                        self.define(target.text, 0, None, body.text);
+                        self.define(target.text, Vec::new(), body.text);
                         let name = target.text.trim().trim_start_matches('\\');
                         if let Some(entry) = self.commands.get_mut(name) {
                             entry.operator |= starred;
                         }
                     } else if let Some((next, right)) = argument(&span, next) {
-                        let body = format!("{} #2{}", body.text, right.text);
-                        self.define(target.text, 2, Some(String::new()), &body);
+                        let body = format!("{} #3{}", body.text, right.text);
+                        self.define(target.text, arguments("som"), &body);
                         i = next;
                     }
                 }
@@ -327,15 +389,14 @@ impl Macros {
         }
     }
 
-    fn define(&mut self, target: &str, params: usize, optional: Option<String>, body: &str) {
+    fn define(&mut self, target: &str, args: Vec<Arg>, body: &str) {
         let name = target.trim().trim_start_matches('\\');
         if name.is_empty() || matches!(name, "begin" | "end" | "document" | "enddocument") {
             return;
         }
         let entry = Macro {
             operator: body.contains("\\operatorname*") || body.contains("\\mathop"),
-            params: params.min(9),
-            optional,
+            args,
             body: body.to_string(),
         };
         self.commands.insert(name.to_string(), entry);
@@ -824,6 +885,24 @@ impl<'a> Scanner<'a> {
                 self.display = display;
                 return at;
             }
+            "IfBooleanTF" | "IfNoValueTF" | "IfValueTF" => {
+                let parts = argument(span, end).and_then(|(next, test)| {
+                    let (next, yes) = argument(span, next)?;
+                    let (next, no) = argument(span, next)?;
+                    let set = argument(&test, 0).is_some_and(|(_, value)| !value.text.is_empty());
+                    let yes = if set == (name != "IfNoValueTF") {
+                        yes
+                    } else {
+                        no
+                    };
+                    Some((next, yes))
+                });
+                let Some((next, part)) = parts else {
+                    return end;
+                };
+                self.nested(&part);
+                return next;
+            }
             "underset" => {
                 let parts = argument(span, end)
                     .and_then(|(next, below)| Some((below, argument(span, next)?)));
@@ -965,28 +1044,30 @@ impl<'a> Scanner<'a> {
         range: (u32, u32),
     ) -> usize {
         let mut at = end;
-        let mut args = Vec::with_capacity(entry.params);
-        if let (Some(default), true) = (&entry.optional, entry.params > 0) {
-            match option(span, at) {
-                Some((next, value)) => {
-                    args.push(value);
-                    at = next;
+        let mut args = Vec::with_capacity(entry.args.len());
+        for arg in &entry.args {
+            let (found, default) = match arg {
+                Arg::Token(ch) => {
+                    let next = span.text[at..].starts_with(*ch).then(|| at + ch.len_utf8());
+                    (next.map(|next| (next, span.part(at, next))), "")
                 }
-                None => args.push(Span {
+                Arg::Optional(default) => (option(span, at), default.as_str()),
+                Arg::Required => match argument(span, at) {
+                    Some(found) => (Some(found), ""),
+                    None => break,
+                },
+                Arg::Skipped => (None, ""),
+            };
+            let (next, value) = found.unwrap_or_else(|| {
+                let default = Span {
                     text: default,
                     origin: Origin::Call(range.0, range.1),
                     args: Rc::new(Vec::new()),
-                }),
-            }
-        }
-        while args.len() < entry.params {
-            match argument(span, at) {
-                Some((next, value)) => {
-                    args.push(value);
-                    at = next;
-                }
-                None => break,
-            }
+                };
+                (at, default)
+            });
+            args.push(value);
+            at = next;
         }
         let body = Span {
             text: &entry.body,
@@ -1388,6 +1469,20 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn a_starred_delimiter_encloses_its_argument() {
+        let text = "\\DeclarePairedDelimiter{\\pair}{(}{)}$\\pair*{x}+\\pair[\\big]{y}+\\pair{z}$";
+        assert_eq!(scan(text).1, "(x)+(y)+(z)");
+    }
+
+    #[test]
+    fn a_document_command_reads_its_specification() {
+        let text = "\\NewDocumentCommand{\\both}{s O{max} +m}{#2(\\IfBooleanTF{#1}{u}{v}#3)}\\both{a}!\\both*[b]{c}!";
+        assert_eq!(scan(text).1, "max(va)!b(uc)!");
+        let text = "\\NewDocumentCommand{\\both}{t+ d<> e{^_} o m}{#6\\IfNoValueTF{#5}{u}{v}}\\both+{a}!\\both[b]{c}!";
+        assert_eq!(scan(text).1, "a u!cv!".replace(' ', ""));
     }
 
     #[test]
