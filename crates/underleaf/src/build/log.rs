@@ -61,8 +61,13 @@ impl Place {
     }
 
     fn is_source(&self, path: &Path) -> bool {
+        let in_place = self.work == self.folder;
+        if in_place && is_reread(path) {
+            return false;
+        }
+        let outside = in_place || !path.starts_with(&self.work);
         self.sources.iter().any(|source| source == path)
-            || (path.starts_with(&self.folder) && !path.starts_with(&self.work) && !self.is_generated(path))
+            || (path.starts_with(&self.folder) && outside && !self.is_generated(path))
     }
 
     fn located<'a>(&self, line: &'a str) -> Option<(PathBuf, u32, &'a str)> {
@@ -82,6 +87,10 @@ impl Place {
         }
         None
     }
+}
+
+fn is_reread(path: &Path) -> bool {
+    REREAD.iter().any(|extension| path.to_string_lossy().ends_with(&format!(".{extension}")))
 }
 
 fn quoted(text: &str) -> Option<&str> {
@@ -143,12 +152,13 @@ fn span(line: &str, token: Option<&str>, before: &str) -> (u32, u32) {
     whole(line)
 }
 
-fn key_at(line: &str, key: &str) -> Option<usize> {
+fn key_at(line: &str, key: &str, open: bool) -> Option<usize> {
     let mut from = 0;
     while let Some(next) = line[from..].find(key) {
         let at = from + next;
         from = at + key.len();
-        let left = line[..at].trim_end().ends_with(['{', ',', '=']);
+        let before = line[..at].trim_end();
+        let left = before.ends_with(['{', ',', '=']) || (open && before.is_empty());
         let right = line[from..].trim_start();
         if left && (right.is_empty() || right.starts_with(['}', ',', ']'])) {
             return Some(at);
@@ -160,8 +170,14 @@ fn key_at(line: &str, key: &str) -> Option<usize> {
 fn find_key(cache: &mut Cache, place: &Place, key: &str, line: u32) -> Option<(PathBuf, u32, u32, u32)> {
     let mut best: Option<(u32, (PathBuf, u32, u32, u32))> = None;
     for path in place.sources.iter().filter(|path| is_text(path)) {
+        let mut open = false;
         for (index, text) in cache.lines(path).iter().enumerate().take(line as usize) {
-            let Some(at) = key_at(uncomment(text), key) else { continue };
+            let code = uncomment(text);
+            let found = key_at(code, key, open);
+            if let Some(last) = code.rfind(['{', '}']) {
+                open = code[last..].starts_with('{');
+            }
+            let Some(at) = found else { continue };
             if text[..at].trim_end().ends_with("\\label{") {
                 continue;
             }
@@ -341,7 +357,7 @@ fn loader(cache: &mut Cache, place: &Place, file: &Path) -> Option<(PathBuf, u32
             if !loads.iter().any(|name| text.contains(name)) {
                 continue;
             }
-            if let Some(at) = key_at(text, &stem) {
+            if let Some(at) = key_at(text, &stem, false) {
                 let (start, end) = between(text, at, at + stem.len());
                 return Some((path, index as u32 + 1, start, end));
             }
@@ -419,9 +435,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
     };
     for raw in collect(&lines, place) {
         report.errors += 1;
-        report.generated |= raw.file.as_ref().is_some_and(|file| {
-            place.is_generated(file) && REREAD.iter().any(|extension| file.to_string_lossy().ends_with(&format!(".{extension}")))
-        });
+        report.generated |= raw.file.as_ref().is_some_and(|file| place.is_generated(file) && is_reread(file));
         report.generated |= raw.start;
         if raw.message.contains("not found") || raw.message.contains("find file") {
             report.missing.extend(quoted(&raw.message).map(str::to_string));

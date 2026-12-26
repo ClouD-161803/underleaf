@@ -279,7 +279,15 @@ fn wrapper(target: &Target, figure: &Path, home: &Path) -> std::io::Result<Optio
     }
     let main = read(&target.root).unwrap_or_default();
     let plain = code(&main);
-    let preamble: Vec<&str> = main.lines().take(plain.lines().take_while(|line| !line.contains("\\begin{document}")).count()).collect();
+    let mut preamble = Vec::new();
+    for (line, plain) in main.lines().zip(plain.lines()) {
+        let Some(at) = plain.find("\\begin{document}") else {
+            preamble.push(line);
+            continue;
+        };
+        preamble.extend((!plain[..at].trim().is_empty()).then_some(&line[..at]));
+        break;
+    }
     let folder = target.root.parent().unwrap_or(Path::new("/"));
     let input = figure.strip_prefix(folder).unwrap_or(figure).with_extension("");
     let body = format!(
@@ -327,6 +335,7 @@ fn listed(place: &Place, stem: &str) -> Vec<PathBuf> {
 fn is_output(path: &Path, folder: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     path.parent() == Some(folder) && GENERATED.iter().any(|extension| name.ends_with(&format!(".{extension}")))
+        || path.starts_with(folder) && name.ends_with(".aux")
         || path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("_minted"))
 }
 
