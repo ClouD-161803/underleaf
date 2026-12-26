@@ -1,6 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::fix::{FixResult, fix_lines};
 use super::lexer::split_lines_with_endings;
@@ -24,12 +28,34 @@ const UNFINISHED: [&str; 7] = [
     "rebase-apply",
 ];
 
-fn git(folder: &Path, args: &[&str]) -> Option<String> {
+const LIMIT: Duration = Duration::from_secs(2);
+
+fn read(child: &mut Child) -> Option<(bool, Vec<u8>)> {
+    let end = Instant::now() + LIMIT;
+    let mut pipe = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = sender.send(pipe.read_to_end(&mut bytes).ok().map(|_| bytes));
+    });
+    let bytes = receiver.recv_timeout(LIMIT).ok()??;
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return Some((status.success(), bytes));
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn git(folder: &Path, args: &[&str]) -> Option<(bool, String)> {
     let mut command = Command::new("git");
     for name in INHERITED {
         command.env_remove(name);
     }
-    let output = command
+    let mut child = command
         .args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-C"])
         .arg(folder)
         .args(args)
@@ -39,28 +65,46 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "none")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    (output.status.success() && !text.contains('\0')).then_some(text)
+    let Some((done, bytes)) = read(&mut child) else {
+        let _ = child.kill();
+        thread::spawn(move || child.wait());
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.contains('\0')).then_some((done, text))
+}
+
+fn answer(folder: &Path, args: &[&str]) -> Option<String> {
+    git(folder, args).filter(|(done, _)| *done).map(|(_, text)| text)
 }
 
 fn changed(file: &Path, buffer: &str) -> Option<BTreeSet<usize>> {
     let file = file.canonicalize().ok()?;
     let folder = file.parent()?;
     let name = file.file_name()?.to_str()?;
-    let entry = git(folder, &["ls-files", "--stage", "--", name])?;
+    let entry = answer(folder, &["ls-files", "--stage", "--", name])?;
     if entry.lines().count() != 1 || !entry.contains(" 0\t") {
         return None;
     }
-    let state = git(folder, &["rev-parse", "--absolute-git-dir"])?;
+    let state = answer(folder, &["rev-parse", "--absolute-git-dir"])?;
     let state = Path::new(state.trim_end_matches('\n'));
     if UNFINISHED.iter().any(|name| state.join(name).exists()) {
         return None;
     }
-    let read = |commit: &str| git(folder, &["cat-file", "blob", &format!("{commit}:./{name}")]);
-    let mut texts = vec![read("HEAD")?];
-    texts.extend(["ORIG_HEAD", "@{upstream}"].into_iter().filter_map(read));
+    let blob = |commit: &str| git(folder, &["cat-file", "blob", &format!("{commit}:./{name}")]);
+    let mut texts = Vec::new();
+    for (commit, needed) in [("HEAD", true), ("ORIG_HEAD", false), ("@{upstream}", false)] {
+        match blob(commit)? {
+            (true, text) => texts.push(text),
+            (false, _) if needed => return None,
+            _ => {}
+        }
+    }
     let bare = |line| str::trim_start_matches(line, '\u{feff}');
     let known: HashSet<&str> = texts.iter().flat_map(|text| text.split(['\n', '\r'])).map(bare).collect();
     let lines = split_lines_with_endings(buffer);
@@ -73,5 +117,6 @@ pub fn changed_lines_since_head(file: &Path, buffer: &str) -> BTreeSet<usize> {
 }
 
 pub fn fix_buffer_for_file(file: &Path, buffer: &str) -> FixResult {
-    fix_lines(buffer, &changed_lines_since_head(file, buffer))
+    let tex = file.extension().is_some_and(|end| end.eq_ignore_ascii_case("tex") || end.eq_ignore_ascii_case("ltx"));
+    fix_lines(buffer, &if tex { changed_lines_since_head(file, buffer) } else { BTreeSet::new() })
 }

@@ -47,6 +47,11 @@ fn prints_nothing(name: &str) -> bool {
             | "footnotetext"
             | "usepackage"
             | "documentclass"
+            | "color"
+            | "fontsize"
+            | "pagestyle"
+            | "thispagestyle"
+            | "hypersetup"
     )
 }
 
@@ -79,7 +84,7 @@ fn command_of_groups(before: &str) -> Option<&str> {
             }
             false
         });
-        rest = &rest[..start?.0];
+        rest = rest[..start?.0].trim_end_matches(BLANK);
     }
 }
 
@@ -108,7 +113,7 @@ fn is_dots(line: &str, i: usize) -> bool {
     let Some(rest) = line[i..].strip_prefix("...") else { return false };
     let before = &line[..i];
     let in_list = before.ends_with(',') && rest.starts_with(',');
-    !in_list && !before.ends_with(['.', '=']) && !rest.starts_with(|c: char| c == '.' || c.is_alphabetic())
+    !in_list && !before.ends_with(['.', '=']) && !rest.starts_with(|c: char| c == '.' || c.is_alphanumeric())
 }
 
 fn fix_line(line: &str, scan: &LineScan, text_follows: bool) -> (String, usize) {
@@ -126,16 +131,20 @@ fn fix_line(line: &str, scan: &LineScan, text_follows: bool) -> (String, usize) 
         if scan.is_protected(i, next) {
             out.push(c);
             i = next;
+        } else if scan.in_math(i) {
+            let after = if c == '\\' { read_command_name(bytes, i).1 } else { next };
+            out.push_str(&kept[i..after]);
+            i = after;
         } else if is_abbreviation(kept, i) && !scan.is_protected(i, i + 5) {
             out.push_str(&kept[i..i + 4]);
             out.push_str("\\ ");
             i += 4;
-            i += kept[i..].len() - kept[i..].trim_start_matches(' ').len();
+            i += kept[i..].len() - kept[i..].trim_start_matches(BLANK).len();
             fixes += 1;
         } else if is_dots(kept, i) && !scan.is_protected(i, i + 3) {
             i += 3;
             let spaced = if i == kept.len() { text_follows } else { kept[i..].starts_with(BLANK) };
-            out.push_str(if spaced && !scan.in_math(i - 3) { "\\dots{}" } else { "\\dots" });
+            out.push_str(if spaced { "\\dots{}" } else { "\\dots" });
             fixes += 1;
         } else if c == '\\' {
             let (name, after) = read_command_name(bytes, i);

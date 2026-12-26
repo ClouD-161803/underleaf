@@ -4,6 +4,7 @@ mod run;
 mod source;
 
 pub use root::{figure, find_root};
+pub(crate) use source::{end_of_false, end_of_line};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

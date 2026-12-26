@@ -2,6 +2,7 @@
 enum Group {
     Literal,
     Text,
+    Message,
     List,
 }
 
@@ -31,12 +32,25 @@ pub struct LineScan {
 
 impl LineScan {
     pub fn in_math(&self, at: usize) -> bool {
-        let switches = self.math_switches.iter().filter(|switch| **switch <= at).count();
+        let switches = self.math_switches.partition_point(|switch| *switch <= at);
         self.math_at_start ^ (switches % 2 == 1)
     }
 
     pub fn is_protected(&self, start: usize, end: usize) -> bool {
-        self.protected.iter().any(|range| start < range.end && end > range.start)
+        let at = self.protected.partition_point(|range| range.end <= start);
+        self.protected.get(at).is_some_and(|range| range.start < end)
+    }
+
+    fn merge(&mut self) {
+        self.protected.retain(|range| range.start < range.end);
+        self.protected.sort_by_key(|range| range.start);
+        self.protected.dedup_by(|next, last| {
+            let joined = next.start <= last.end;
+            if joined {
+                last.end = last.end.max(next.end);
+            }
+            joined
+        });
     }
 
     fn protect(&mut self, start: usize, end: usize) {
@@ -88,7 +102,17 @@ pub fn is_verbatim_env(name: &str) -> bool {
 pub fn is_math_env(name: &str) -> bool {
     matches!(
         name.trim_end_matches('*'),
-        "equation" | "align" | "gather" | "multline" | "flalign" | "alignat" | "eqnarray" | "math" | "displaymath"
+        "equation"
+            | "align"
+            | "gather"
+            | "multline"
+            | "flalign"
+            | "alignat"
+            | "eqnarray"
+            | "IEEEeqnarray"
+            | "dmath"
+            | "math"
+            | "displaymath"
     )
 }
 
@@ -96,7 +120,11 @@ fn protected_argument(name: &str) -> Option<Group> {
     match name {
         "url" | "nolinkurl" | "path" | "href" => Some(Group::Literal),
         "texttt" | "includegraphics" | "input" | "include" | "bibliography" | "addbibresource" | "externaldocument"
-        | "lstinputlisting" => Some(Group::Text),
+        | "lstinputlisting" | "ensuremath" => Some(Group::Text),
+        "PackageWarning" | "PackageWarningNoLine" | "PackageError" | "PackageInfo" | "ClassWarning"
+        | "ClassWarningNoLine" | "ClassError" | "ClassInfo" | "typeout" | "message" | "errmessage" => {
+            Some(Group::Message)
+        }
         "pgfplotsinvokeforeach" => Some(Group::List),
         _ => None,
     }
@@ -135,7 +163,11 @@ pub fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn skip_group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+pub fn skip_group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+    group(bytes, i, open, close, true)
+}
+
+fn group(bytes: &[u8], i: usize, open: u8, close: u8, escapes: bool) -> Option<usize> {
     let mut pos = skip_ws(bytes, i);
     if bytes.get(pos) != Some(&open) {
         return None;
@@ -143,7 +175,7 @@ fn skip_group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     while pos < bytes.len() {
         match bytes[pos] {
-            b'\\' => pos += 1,
+            b'\\' if escapes => pos += 1,
             c if c == open => depth += 1,
             c if c == close => {
                 depth -= 1;
@@ -173,16 +205,18 @@ fn delimited(line: &str, start: usize) -> usize {
 
 pub fn inline_verbatim(line: &str, name: &str, after: usize) -> Option<usize> {
     let bytes = line.as_bytes();
+    let star = after + usize::from(bytes.get(after) == Some(&b'*'));
     let start = match name {
-        "verb" => return Some(delimited(line, after + usize::from(bytes.get(after) == Some(&b'*')))),
+        "verb" => return Some(delimited(line, star)),
+        "Verb" => skip_options(bytes, star),
         "lstinline" => skip_ws(bytes, skip_options(bytes, after)),
-        "mintinline" => {
+        "mintinline" | "mint" => {
             let language = skip_options(bytes, after);
             skip_ws(bytes, skip_group(bytes, language, b'{', b'}').unwrap_or(language))
         }
         _ => return None,
     };
-    Some(skip_group(bytes, start, b'{', b'}').unwrap_or_else(|| delimited(line, start)))
+    Some(group(bytes, start, b'{', b'}', false).unwrap_or_else(|| delimited(line, start)))
 }
 
 fn environment(line: &str, after: usize) -> Option<(&str, usize)> {
@@ -211,6 +245,7 @@ pub fn scan_line(line: &str, state: &mut ScanState) -> LineScan {
     scan.math_at_start = state.math;
     scan_from(line, start, state, &mut scan);
     protect_paths(line, &mut scan);
+    scan.merge();
     scan
 }
 
@@ -233,6 +268,7 @@ fn scan_from(line: &str, mut i: usize, state: &mut ScanState, scan: &mut LineSca
                 i += 1;
             }
             state.group = (depth > 0).then_some((group, depth));
+            state.awaiting = (depth == 0 && group == Group::Message).then_some(group);
             if scan.comment_start.is_some() {
                 scan.protect(start, bytes.len());
                 return;
