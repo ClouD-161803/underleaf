@@ -522,14 +522,15 @@ fn a_long_environment_that_ends_on_a_dense_page_is_aligned() {
 
 #[test]
 fn a_short_running_head_leads_to_its_heading() {
-    let text = "\\section{Mud}\nThe first page.\nSand and stone.\n\\section{Ash}\nMore.\n";
+    let filler = "Rain fell over the hills.\n".repeat(200);
+    let text = format!("\\section{{Mud}}\n{filler}Sand and stone.\n\\section{{Ash}}\nMore.\n");
     let printed = [
-        (1, "2 1 MUD"),
-        (3, "Sand and stone."),
-        (4, "2 Ash"),
-        (5, "More."),
+        (202, "2 1 MUD"),
+        (202, "Sand and stone."),
+        (203, "2 Ash"),
+        (204, "More."),
     ];
-    let made = made("head", text, &printed);
+    let made = made("head", &text, &printed);
     for at in 0..3 {
         let origin = made
             .sync
@@ -539,7 +540,7 @@ fn a_short_running_head_leads_to_its_heading() {
         assert_eq!(origin.position, Position { line: 0, column });
         assert_eq!(origin.precision, Precision::Character);
     }
-    assert_eq!(made.forward(3, 9, None).unwrap().glyph, Some(24));
+    assert_eq!(made.forward(202, 9, None).unwrap().glyph, Some(24));
 }
 
 #[test]
