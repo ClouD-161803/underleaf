@@ -80,6 +80,7 @@ pub struct Paper {
     pdf: Option<Pdf>,
     bars: Bars,
     find_bars: Option<Task<()>>,
+    stop_bars: Cancel,
     outcome: Option<Outcome>,
     fault: Option<String>,
     state: BuildState,
@@ -156,6 +157,7 @@ impl Paper {
         });
         cx.on_release(|this, cx| {
             this.cancel.cancel();
+            this.stop_bars.cancel();
             this.publish(&[], cx);
         })
         .detach();
@@ -170,6 +172,7 @@ impl Paper {
             pdf: None,
             bars: Bars::new(),
             find_bars: None,
+            stop_bars: Cancel::default(),
             outcome: None,
             fault: None,
             state: BuildState::Building,
@@ -373,7 +376,10 @@ impl Paper {
             return;
         };
         let folder = folder.to_path_buf();
-        let bars = guarded(cx, move || changes::bars(&folder, &pdf));
+        self.stop_bars.cancel();
+        self.stop_bars = Cancel::default();
+        let stop = self.stop_bars.clone();
+        let bars = guarded(cx, move || changes::bars(&folder, &pdf, &stop));
         self.find_bars = Some(cx.spawn(async move |this, cx| {
             let bars = bars.await.unwrap_or_default();
             this.update(cx, |this, cx| {

@@ -21,7 +21,10 @@ use underleaf::{
     page::{Glyph, PageText},
     synctex::Position,
 };
-use workspace::{AppState, MultiWorkspace, Workspace, item::Item as _};
+use workspace::{
+    AppState, MultiWorkspace, Workspace,
+    item::{Item as _, SaveOptions},
+};
 
 use crate::{
     FitPage, FitText, Jump, Recompile, ShowPaper, ToggleFollow, ToggleWindow,
@@ -734,6 +737,25 @@ async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
     wait(cx, |cx| shown(cx) == (true, true)).await;
     rest(cx);
     assert_eq!(shown(cx), (true, true));
+
+    let new = figure.with_file_name("new.tex");
+    std::fs::write(&new, "").unwrap();
+    let editor = open(&workspace, &new, cx).await;
+    rest(cx);
+    editor.update_in(cx, |editor, window, cx| {
+        let text = "\\begin{tikzpicture}\\draw (0,0) -- (1,1);\\end{tikzpicture}\n";
+        editor.insert(text, window, cx)
+    });
+    rest(cx);
+    assert!(!shown(cx).0);
+    editor
+        .update_in(cx, |editor, window, cx| {
+            let project = workspace.read(cx).project().clone();
+            editor.save(SaveOptions::default(), project, window, cx)
+        })
+        .await
+        .unwrap();
+    wait(cx, |cx| shown(cx) == (true, true)).await;
 }
 
 #[gpui::test]
@@ -1044,15 +1066,7 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
             .and_then(|item| item.text())
             .unwrap_or_default()
     };
-    let at_the_end = |cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, _| {
-            let last = view.viewport().page_count() - 1;
-            view.current_page() == Some(last) && view.caret_text().is_some()
-        })
-    };
-    cx.simulate_keystrokes("g g v G");
-    wait(cx, at_the_end).await;
-    cx.simulate_keystrokes("y");
+    cx.simulate_keystrokes("g g v G y");
     wait(cx, |cx| copied(cx).contains("Sunrise")).await;
     cx.simulate_keystrokes("g g");
     write("Moonrise");
@@ -1062,9 +1076,7 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
     })
     .await;
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-    cx.simulate_keystrokes("v G");
-    wait(cx, at_the_end).await;
-    cx.simulate_keystrokes("y");
+    cx.simulate_keystrokes("v G y");
     wait(cx, |cx| !copied(cx).is_empty()).await;
     let copied = copied(cx);
     assert!(copied.contains("Moonrise") && !copied.contains("Sunrise"));
@@ -1240,7 +1252,7 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
     git(theirs, &["init", "-q", "-b", "main"]);
     commit(theirs, "coauthor@example.org");
     git(&own, &["init", "-q", "-b", "start"]);
-    git(&own, &["config", "user.email", "own@example.org"]);
+    git(&own, &["config", "user.email", "Own@Example.org"]);
     git(&own, &["remote", "add", "origin", theirs.to_str().unwrap()]);
     git(&own, &["fetch", "-q"]);
     git(&own, &["checkout", "-q", "-f", "-b", "main", "origin/main"]);
@@ -1251,10 +1263,15 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
         std::fs::write(path, text.replace(from, to)).unwrap();
     };
     edit(theirs, "Verify station timestamps", "Compare station timestamps");
+    let end = "gauges.\\label{item:stations} % Study";
+    edit(theirs, "neighboring gauges.", &format!("neighboring {end}"));
+    std::fs::write(theirs.join("sections/extra.tex"), "Extra\n").unwrap();
     commit(theirs, "coauthor@example.org");
     edit(theirs, "Inspect the residual", "Study the residual");
     commit(theirs, "own@example.org");
     git(&own, &["pull", "-q", "--ff-only"]);
+    std::fs::remove_file(own.join("sections/extra.tex")).unwrap();
+    edit(&own, "Long-term", "% Note\n\nLong-term");
     edit(&own, "Solve the least-squares", "Treat the least-squares");
 
     let project = real_project(&folder, cx).await;

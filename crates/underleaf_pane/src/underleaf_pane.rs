@@ -164,15 +164,33 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
         &cx.entity(),
         window,
         move |editor, this, event: &EditorEvent, window, cx| {
-            if let EditorEvent::Edited { .. } = event
-                && let Some(path) = tex_path(editor, cx)
-            {
-                focus_figure(path, window, cx);
-            }
-            if !matches!(event, EditorEvent::SelectionsChanged { local: true }) {
+            let edited = matches!(event, EditorEvent::Edited { .. });
+            let saved = matches!(event, EditorEvent::Saved);
+            let moved = matches!(event, EditorEvent::SelectionsChanged { local: true });
+            if !edited && !saved && !moved {
                 return;
             }
-            _following = tex_path(editor, cx).map(|path| follow_cursor(path, window, cx));
+            let Some(path) = tex_path(editor, cx) else {
+                return;
+            };
+            if edited || saved {
+                let workspace = editor.workspace();
+                let view = workspace.and_then(|workspace| shown_view(workspace.read(cx), cx));
+                let first = view.is_some_and(|view| {
+                    view.update(cx, |view, _| {
+                        if saved {
+                            view.saved(&path)
+                        } else {
+                            view.first_edit(&path)
+                        }
+                    })
+                });
+                if first {
+                    focus_figure(path, window, cx);
+                }
+                return;
+            }
+            _following = Some(follow_cursor(path, window, cx));
             let word = match editor.selections.pending_mode() {
                 Some(SelectMode::Word(word)) => Some(word),
                 _ => None,
@@ -183,9 +201,7 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             };
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let selected = editor.selections.newest_anchor().range();
-            if selected.to_offset(&snapshot) != word.to_offset(&snapshot)
-                || tex_path(editor, cx).is_none()
-            {
+            if selected.to_offset(&snapshot) != word.to_offset(&snapshot) {
                 return;
             }
             let Some(workspace) = editor.workspace() else {
@@ -232,17 +248,25 @@ fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -
                 line: point.row,
                 column: point.column,
             };
+            let paper = view.read(cx).paper().clone();
             let spot = view.update(cx, |view, cx| {
                 view.find(path, position, || editor.text(cx), cx)
             })?;
-            Some((view, spot))
+            Some((view, paper, spot))
         });
-        let Some((view, spot)) = found.ok().flatten() else {
+        let Some((view, paper, spot)) = found.ok().flatten() else {
             return;
         };
-        if let Some((spot, text, revision)) = spot.await {
-            view.update(cx, |view, cx| view.follow(spot, text, revision, cx));
-        }
+        let Some((spot, text, revision)) = spot.await else {
+            return;
+        };
+        editor
+            .update_in(cx, |editor, window, cx| {
+                if editor.focus_handle(cx).is_focused(window) && *view.read(cx).paper() == paper {
+                    view.update(cx, |view, cx| view.follow(spot, text, revision, cx));
+                }
+            })
+            .ok();
     })
 }
 
@@ -252,8 +276,10 @@ fn file_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
 }
 
 fn tex_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
-    let path = file_path(editor, cx)?;
-    (path.extension()? == "tex").then_some(path)
+    let buffer = editor.buffer().read(cx).as_singleton()?;
+    let file = buffer.read(cx).file()?;
+    let latex = file.file_name(cx).ends_with(".tex");
+    latex.then(|| Some(file.as_local()?.abs_path(cx)))?
 }
 
 fn active_tex(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
@@ -281,10 +307,6 @@ fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
             return Ok(());
         };
         let target = workspace.update(cx, |workspace, cx| {
-            let view = shown_view(workspace, cx)?;
-            if !view.update(cx, |view, _| view.first_edit(&path)) {
-                return None;
-            }
             let shown = shown_target(workspace, cx)?;
             let path = path.clone();
             Some(guarded(cx, move || {
@@ -295,10 +317,14 @@ fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
         let Some(target) = target else {
             return Ok(());
         };
-        let Some(target) = target.await else {
-            return Ok(());
-        };
+        let target = target.await;
         workspace.update_in(cx, |workspace, window, cx| {
+            let Some(target) = target else {
+                if let Some(view) = shown_view(workspace, cx) {
+                    view.update(cx, |view, _| view.has_no_figure(&path));
+                }
+                return;
+            };
             if active_tex(workspace, cx).as_ref() == Some(&path) {
                 show_paper(workspace, target, window, cx);
             }
@@ -741,6 +767,9 @@ fn open_log(
         tell(workspace, text::NO_LOG.into(), cx);
         return;
     };
+    if workspace.pane_for(&view).is_none() {
+        window.activate_window();
+    }
     open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);
 }
 

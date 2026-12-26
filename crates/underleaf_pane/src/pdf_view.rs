@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -170,9 +170,11 @@ pub struct PdfView {
     links: Option<Task<()>>,
     search: Option<Search>,
     waiting: Option<(usize, Waiting)>,
+    queued: VecDeque<Command>,
     unseen: Option<Spot>,
     places: HashMap<Key, Place>,
     edited: Option<PathBuf>,
+    no_figure: bool,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
     follows: bool,
@@ -209,9 +211,11 @@ impl PdfView {
             links: None,
             search: None,
             waiting: None,
+            queued: VecDeque::new(),
             unseen: None,
             places: HashMap::new(),
             edited: None,
+            no_figure: false,
             gesture: None,
             pressed: false,
             follows: follows(cx),
@@ -283,6 +287,9 @@ impl PdfView {
         self.texts = Texts::default();
         self.search = None;
         self.waiting = None;
+        self.queued.clear();
+        self.pressed = false;
+        self.settle = None;
         self.unseen = None;
         self.rendering.clear();
         self.failed.clear();
@@ -311,14 +318,29 @@ impl PdfView {
         if let Some(slot) = self.texts.pages.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
+        self.queued.clear();
         self.arrive(spot, cx);
         true
     }
 
     pub fn first_edit(&mut self, path: &Path) -> bool {
         let first = self.edited.as_deref() != Some(path);
-        self.edited = Some(path.to_path_buf());
+        if first {
+            self.edited = Some(path.to_path_buf());
+            self.no_figure = false;
+        }
         first
+    }
+
+    pub fn has_no_figure(&mut self, path: &Path) {
+        self.no_figure = self.edited.as_deref() == Some(path);
+    }
+
+    pub fn saved(&mut self, path: &Path) -> bool {
+        self.no_figure && self.edited.as_deref() == Some(path) && {
+            self.edited = None;
+            self.first_edit(path)
+        }
     }
 
     pub fn activated(&mut self, path: &Path) {
@@ -355,7 +377,7 @@ impl PdfView {
         revision: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.paper.read(cx).revision() != Some(revision) {
+        if self.paper.read(cx).revision() != Some(revision) || self.view.is_selecting() {
             return;
         }
         if let Some(slot) = self.texts.pages.get_mut(spot.page) {
@@ -366,6 +388,7 @@ impl PdfView {
                 .arrive_from_source(spot.page, spot.glyph, spot.rect, false, &this.texts)
         });
         self.waiting = None;
+        self.queued.clear();
         self.place_changed(cx);
         cx.notify();
     }
@@ -392,8 +415,14 @@ impl PdfView {
     fn motion(&mut self, motion: &Motion, _: &mut Window, cx: &mut Context<Self>) {
         if *motion == Motion::Escape {
             self.end_search();
+            self.waiting = None;
+            self.queued.clear();
         }
-        self.run(motion.command(), cx);
+        if self.waiting.is_some() {
+            self.queued.push_back(motion.command());
+        } else {
+            self.run(motion.command(), cx);
+        }
     }
 
     fn run(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -432,6 +461,11 @@ impl PdfView {
             Some((_, Waiting::Arrive(spot))) => self.arrive(spot, cx),
             Some((_, Waiting::Match)) => self.first_match(cx),
             None => {}
+        }
+        while self.waiting.is_none()
+            && let Some(command) = self.queued.pop_front()
+        {
+            self.run(command, cx);
         }
         cx.notify();
     }
@@ -1061,11 +1095,14 @@ impl PdfView {
         let task = cx.spawn(async move |this, cx| {
             let text = pending.await.log_err();
             this.update(cx, |this, cx| {
+                this.text_tasks.remove(&page);
                 let Some(text) = text else {
                     this.waiting.take_if(|(waiting, _)| *waiting == page);
+                    if this.waiting.is_none() {
+                        this.queued.clear();
+                    }
                     return;
                 };
-                this.text_tasks.remove(&page);
                 if let Some(slot) = this.texts.pages.get_mut(page) {
                     let old = slot.replace(Text {
                         revision: pdf.revision,
