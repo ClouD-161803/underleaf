@@ -112,7 +112,9 @@ const PLAIN: &str = "\\documentclass{article}\n\\begin{document}\nhello\n\\end{d
 fn root_by_include_graph() {
     let folder = Folder::with(&[
         ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{sections/a}\n%\\input{sections/c}\n\\bibliography{refs}\\end{document}"),
-        ("other.tex", "\\documentclass{article}\n\\usepackage{own}\\begin{document}\n\\input sections/c \n\\graphicspath{{figures/}}\\includegraphics[width=1cm]{plot}\\end{document}"),
+        ("other.tex", "\\documentclass{article}\n\\usepackage{own}\\begin{document}\n\\input sections/c \n\\graphicspath{{figures/}}\\includegraphics[width=1cm]{plot}\\includegraphics{figures/map.pdf}\\end{document}"),
+        ("figures/map.tex", "\\documentclass{standalone}\n\\begin{document}x\\end{document}"),
+        ("figures/map.pdf", ""),
         ("own.sty", ""),
         ("sections/a.tex", "\\input{sections/b.tex}"),
         ("sections/b.tex", "b"),
@@ -129,6 +131,7 @@ fn root_by_include_graph() {
     assert_eq!(folder.root("sections/d.tex").unwrap(), "main.tex");
     assert_eq!(folder.shown("sections/d.tex", Some("other.tex")).unwrap(), "other.tex");
     assert_eq!(folder.root("figures/plot.tex").unwrap(), "other.tex");
+    assert_eq!(folder.root("figures/map.tex").unwrap(), "other.tex");
     assert_eq!(folder.root("refs.bib").unwrap(), "main.tex");
     assert_eq!(folder.root("own.sty").unwrap(), "other.tex");
     assert_eq!(folder.root("").unwrap(), "main.tex");
@@ -488,6 +491,17 @@ fn labels_are_not_undefined_when_the_build_stops_early() {
 }
 
 #[test]
+fn paths_stay_under_the_folder_as_given() {
+    let folder = Folder::testdoc("broken/undefined-cmd-child");
+    std::os::unix::fs::symlink(folder.path("paper"), folder.path("link")).unwrap();
+    let (link, real) = (folder.target("link/main.tex"), folder.target("paper/main.tex"));
+    assert_eq!(link.folder(), real.folder());
+    assert_eq!(run(&link).findings[0].file, folder.path("link/child.tex"));
+    assert_eq!(real.last().unwrap().findings[0].file, folder.path("paper/child.tex"));
+    assert_eq!(run(&real).findings[0].file, folder.path("paper/child.tex"));
+}
+
+#[test]
 fn bibliography_that_is_a_source() {
     let folder = Folder::with(&[
         ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
@@ -532,6 +546,19 @@ fn private_papers() {
         let same = folder.listing("papers") == before;
         println!("  folder unchanged {same}");
         failed |= !changed.ok || !same;
+        for path in before.iter().filter(|path| path.starts_with(root.parent().unwrap())) {
+            if find_root(path, None).as_ref() != Some(&root) {
+                continue;
+            }
+            let Some(target) = figure(path, &root) else { continue };
+            let outcome = run(&target.within(&folder.path("cache")));
+            println!("  figure {} ok={} {:.1}s {:?}", path.file_name().unwrap().display(), outcome.ok, outcome.seconds, outcome.findings);
+            if let (Some(to), Some(pdf)) = (std::env::var_os("UNDERLEAF_FIGURES"), &outcome.pdf) {
+                std::fs::create_dir_all(&to).unwrap();
+                std::fs::copy(pdf, Path::new(&to).join(pdf.file_name().unwrap())).unwrap();
+            }
+            failed |= !outcome.ok || folder.listing("papers") != before;
+        }
     }
     assert!(!failed);
 }

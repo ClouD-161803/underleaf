@@ -56,9 +56,10 @@ fn reads(command: &Command, root: &Path, here: &Path, graphics: &[PathBuf]) -> V
             let mut out = Vec::new();
             for folder in graphics {
                 let image = resolve(folder, name, IMAGE);
-                let source = resolve(folder, name, TEX)
-                    .or_else(|| image.as_ref().map(|image| image.with_extension("tex")))
-                    .filter(|path| path.is_file());
+                let source = match &image {
+                    Some(image) => Some(image.with_extension("tex")).filter(|path| path.is_file()),
+                    None => resolve(folder, name, TEX),
+                };
                 out.extend(image);
                 out.extend(source);
             }
