@@ -190,8 +190,8 @@ fn place(
                     kind: raw.kind,
                     input: raw.input,
                     line: raw.line,
-                    x: ((raw.point.0 + origin.0) as f64 * scale + shift.0) as f32,
-                    y: ((raw.point.1 + origin.1) as f64 * scale + shift.1) as f32,
+                    x: (raw.point.0.saturating_add(origin.0) as f64 * scale + shift.0) as f32,
+                    y: (raw.point.1.saturating_add(origin.1) as f64 * scale + shift.1) as f32,
                     width: size(raw.size.0),
                     height: size(raw.size.1),
                     depth: size(raw.size.2),
@@ -199,7 +199,10 @@ fn place(
             }
             Item::Form(tag, point) => {
                 if let Some(items) = forms.get(tag).filter(|_| depth < 8) {
-                    let origin = (origin.0 + point.0, origin.1 + point.1);
+                    let origin = (
+                        origin.0.saturating_add(point.0),
+                        origin.1.saturating_add(point.1),
+                    );
                     place(items, forms, origin, scale, shift, depth + 1, records);
                 }
             }
@@ -296,4 +299,33 @@ pub(super) fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "SyncTeX Version:1\nInput:1:/a/b.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n<7\ng1,2:9223372036854775807,9223372036854775807\nf7:9223372036854775807,-9223372036854775808\n>\n{1\n[1,1:0,0:100,200,300\nf7:9223372036854775807,9223372036854775807\nx1,3:5,=\n]\n}1\nPostamble:\n";
+
+    #[test]
+    fn extreme_places_stay_finite() {
+        let records = parse(FILE.as_bytes()).unwrap();
+        assert!(records.pages[0].len() > 2);
+        for record in &records.pages[0] {
+            assert!(record.x.is_finite() && record.y.is_finite());
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_is_refused() {
+        let end = FILE.find("Postamble:").unwrap();
+        for at in 0..end {
+            assert!(parse(&FILE.as_bytes()[..at]).is_err(), "{at}");
+        }
+        for at in 0..end {
+            let mut bytes = FILE.as_bytes().to_vec();
+            bytes.remove(at);
+            parse(&bytes).ok();
+        }
+    }
 }
