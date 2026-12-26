@@ -439,7 +439,7 @@ fn jump_to_pdf(
     let root = find_root(workspace, path.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(root) = root.await else {
-            return Ok(());
+            return anyhow::Ok(());
         };
         let view = workspace.update_in(cx, |workspace, window, cx| {
             show_paper(workspace, root, window, cx)

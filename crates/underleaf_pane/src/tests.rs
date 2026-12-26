@@ -10,7 +10,7 @@ use editor::Editor;
 use gpui::{
     AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
     NoopTextSystem, Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext, Window, canvas, div, point, prelude::*, px, size,
+    VisualTestContext, Window, canvas, point, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
@@ -20,7 +20,7 @@ use underleaf::{
     page::{Glyph, PageText},
     synctex::Position,
 };
-use workspace::{AppState, ItemHandle as _, MultiWorkspace, Workspace};
+use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::{
     Jump,
@@ -303,11 +303,11 @@ async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestCo
     }
 }
 
-async fn open_source(
+async fn open_source<'a>(
     project: Entity<Project>,
     path: &Path,
-    cx: &mut TestAppContext,
-) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, Entity<Editor>, &'a mut VisualTestContext) {
     let (windows, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
@@ -336,14 +336,14 @@ fn go_to(editor: &Entity<Editor>, row: u32, cx: &mut VisualTestContext) {
     });
 }
 
-async fn jump_in_the_first_build(
+async fn jump_in_the_first_build<'a>(
     folder: &Folder,
-    cx: &mut TestAppContext,
+    cx: &'a mut TestAppContext,
 ) -> (
     Entity<Workspace>,
     Entity<Editor>,
     Entity<PdfView>,
-    &mut VisualTestContext,
+    &'a mut VisualTestContext,
 ) {
     let project = real_project(folder, cx).await;
     let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
@@ -493,7 +493,7 @@ async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) 
         crate::show_paper(workspace, "/dir/a.tex".into(), window, cx)
     });
     cx.run_until_parked();
-    workspace.read_with(cx, |workspace, cx| {
+    workspace.read_with(cx, |workspace, _| {
         assert_ne!(
             workspace.pane_for(&view).as_ref(),
             Some(workspace.active_pane())
