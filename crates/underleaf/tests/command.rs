@@ -72,3 +72,15 @@ fn words_of_a_paper_are_counted() {
     assert_eq!(value["files"].as_array().unwrap().len(), 6);
     assert!(value["root"].as_str().unwrap().ends_with("main.tex"));
 }
+
+#[test]
+fn help_is_printed_on_stdout() {
+    let folder = std::env::temp_dir();
+    let wrong = command(&folder, &["none"], "");
+    assert_eq!((wrong.status.code(), wrong.stdout.len()), (Some(64), 0));
+    for flag in ["-h", "--help"] {
+        let help = command(&folder, &[flag], "");
+        assert_eq!((help.status.code(), help.stderr.len()), (Some(0), 0));
+        assert_eq!(help.stdout, wrong.stderr);
+    }
+}
