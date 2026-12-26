@@ -6,7 +6,7 @@ use super::symbols::{environment, fold, hidden, symbol};
 
 const DEPTH: usize = 24;
 const ATOMS: usize = 4_000_000;
-const GROUP: usize = 400;
+pub(super) const GROUP: usize = 400;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Atom {
@@ -142,13 +142,13 @@ impl Source {
         self.line(line).contains(command) || before.is_some_and(|line| line.contains(command))
     }
 
-    pub fn band(&self, low: usize, high: usize, slack: usize) -> (u32, u32) {
+    pub fn band(&self, low: usize, high: usize, slack: usize, reach: usize) -> (u32, u32) {
         let count = self.lines.len();
         let low = low.min(count - 1);
         let high = high.min(count - 1).max(low);
         let mut start = low.saturating_sub(slack);
-        for open in &self.open[low..=high.min(low + GROUP)] {
-            start = start.min(*open as usize);
+        for (line, open) in (low..=high.min(low + GROUP)).zip(&self.open[low..]) {
+            start = start.min((*open as usize).max(line.saturating_sub(reach)));
         }
         let end = (high + slack).min(count - 1);
         (self.first[start], self.last[end].max(self.first[start]))

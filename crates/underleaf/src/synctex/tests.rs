@@ -477,6 +477,50 @@ fn a_short_entry_of_the_contents_leads_to_its_heading() {
 }
 
 #[test]
+fn a_long_environment_that_ends_on_a_dense_page_is_aligned() {
+    let mut seed = 7u32;
+    let mut word = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let letter = |at: u32| char::from(b'a' + (seed >> (8 + 4 * at)) as u8 % 26);
+        (0..2 + seed / 65536 % 4).map(letter).collect::<String>()
+    };
+    let lines: Vec<String> = (0..380)
+        .map(|_| (0..18).map(|_| word()).collect::<Vec<_>>().join(" "))
+        .collect();
+    let text = format!(
+        "\\begin{{enumerate}}\n\\item {}\n\\end{{enumerate}}\n",
+        lines.join("\n\\item ")
+    );
+    let mut printed: Vec<(u32, &str)> = lines
+        .iter()
+        .enumerate()
+        .map(|(line, text)| (line as u32 + 2, text.as_str()))
+        .skip(290)
+        .collect();
+    printed.last_mut().unwrap().0 = 382;
+    let mut made = made("dense", &text, &printed);
+    for row in made.sync.records.pages[0].chunks_mut(2).take(89) {
+        row[1].line += 1;
+    }
+    let map = made.sync.map(0, &made.page);
+    let direct = map
+        .inks
+        .iter()
+        .filter(|ink| ink.hit.is_some_and(|hit| hit.direct));
+    assert_eq!(direct.count(), map.inks.len());
+    let mut glyph = 0;
+    for (row, (_, text)) in printed.iter().enumerate() {
+        let origin = made
+            .sync
+            .inverse(0, &made.page, At::Glyph(glyph), &[])
+            .unwrap();
+        let line = row as u32 + 291;
+        assert_eq!(origin.position, Position { line, column: 6 });
+        glyph += text.len();
+    }
+}
+
+#[test]
 fn a_letter_beyond_the_basic_plane_is_one_character() {
     let made = made("plane", TEX, &PRINTED);
     let first = PRINTED[0].1.chars().count();

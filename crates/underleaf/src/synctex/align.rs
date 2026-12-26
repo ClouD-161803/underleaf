@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use super::parse::{Kind, Record};
-use super::source::{Atom, Source, Style};
+use super::source::{Atom, GROUP, Source, Style};
 use super::symbols::fold;
 use crate::page::{PageText, Rect};
 
 const UNKNOWN: char = '\0';
 const GRAM: usize = 7;
-const CELLS: usize = 60_000_000;
+const CELLS: usize = 12_000_000;
 const LOW: i32 = i32::MIN / 4;
 
 #[derive(Clone, Copy, Debug)]
@@ -112,7 +112,7 @@ impl PageMap {
             ink.loose = hints[ink.glyph as usize].is_some_and(|hint| hint.loose);
         }
         let mut matched: Vec<Option<(u32, u32)>> = vec![None; inks.len()];
-        for task in tasks(&inks, &hints, context) {
+        for task in plan(&inks, &hints, context) {
             solve(&task, &mut inks, &mut matched, context.sources);
         }
         entries(&mut inks, &mut matched, &hints, context);
@@ -364,12 +364,12 @@ fn fill_hints(
     }
 }
 
-fn bands(hint: &Hint, context: &Context<'_>) -> Option<(usize, (u32, u32), bool)> {
+fn bands(hint: &Hint, context: &Context<'_>, reach: usize) -> Option<(usize, (u32, u32), bool)> {
     match context.files.get(&hint.file)? {
         File::Source(index) => {
             let source = &context.sources[*index];
             let slack = if hint.sure { 0 } else { 1 };
-            let band = source.band(hint.low as usize, hint.high as usize, slack);
+            let band = source.band(hint.low as usize, hint.high as usize, slack, reach);
             Some((*index, band, true))
         }
         File::Contents(lines) => {
@@ -384,12 +384,34 @@ fn bands(hint: &Hint, context: &Context<'_>) -> Option<(usize, (u32, u32), bool)
     }
 }
 
-fn tasks(inks: &[Ink], hints: &[Option<Hint>], context: &Context<'_>) -> Vec<Task> {
+impl Task {
+    fn reach(&self, ink: usize) -> u32 {
+        self.bands[(ink + 1).min(self.bands.len() - 1)].1
+    }
+
+    fn cells(&self) -> usize {
+        (0..self.bands.len())
+            .map(|ink| (self.reach(ink) - self.bands[ink].0) as usize + 1)
+            .sum()
+    }
+}
+
+fn plan(inks: &[Ink], hints: &[Option<Hint>], context: &Context<'_>) -> Vec<Task> {
+    for reach in [GROUP, 40] {
+        let tasks = tasks(inks, hints, context, reach);
+        if tasks.iter().map(Task::cells).sum::<usize>() <= CELLS {
+            return tasks;
+        }
+    }
+    tasks(inks, hints, context, 0)
+}
+
+fn tasks(inks: &[Ink], hints: &[Option<Hint>], context: &Context<'_>, reach: usize) -> Vec<Task> {
     let mut tasks: Vec<Task> = Vec::new();
     let mut open = false;
     let mut limit = 0u32;
     for (index, ink) in inks.iter().enumerate() {
-        let found = hints[ink.glyph as usize].and_then(|hint| bands(&hint, context));
+        let found = hints[ink.glyph as usize].and_then(|hint| bands(&hint, context, reach));
         let Some((source, band, direct)) = found.filter(|(_, band, _)| band.1 > band.0) else {
             continue;
         };
@@ -410,6 +432,15 @@ fn tasks(inks: &[Ink], hints: &[Option<Hint>], context: &Context<'_>) -> Vec<Tas
             bands: vec![band],
             direct,
         });
+    }
+    for task in &mut tasks {
+        let bands = &mut task.bands;
+        for i in 1..bands.len() {
+            bands[i].1 = bands[i].1.max(bands[i - 1].1);
+        }
+        for i in (1..bands.len()).rev() {
+            bands[i - 1].0 = bands[i - 1].0.min(bands[i].0);
+        }
     }
     tasks
 }
@@ -436,21 +467,8 @@ fn score(ink: &Ink, atom: &Atom) -> i32 {
 fn solve(task: &Task, inks: &mut [Ink], matched: &mut [Option<(u32, u32)>], sources: &[Source]) {
     let count = task.inks.len();
     let atoms = &sources[task.source].atoms;
-    let mut bands = task.bands.clone();
-    for i in 1..count {
-        bands[i].1 = bands[i].1.max(bands[i - 1].1);
-    }
-    for i in (1..count).rev() {
-        bands[i - 1].0 = bands[i - 1].0.min(bands[i].0);
-    }
-    let reach: Vec<u32> = (0..count)
-        .map(|i| bands[(i + 1).min(count - 1)].1)
-        .collect();
-    let cells: usize = bands
-        .iter()
-        .zip(&reach)
-        .map(|(band, reach)| (reach - band.0) as usize + 1)
-        .sum();
+    let bands = &task.bands;
+    let cells = task.cells();
     if cells > CELLS {
         return;
     }
@@ -464,7 +482,7 @@ fn solve(task: &Task, inks: &mut [Ink], matched: &mut [Option<(u32, u32)>], sour
     for i in 0..count {
         let ink = &inks[task.inks[i] as usize];
         let (next_low, next_high) = bands[i];
-        let width = (reach[i] - next_low) as usize + 1;
+        let width = (task.reach(i) - next_low) as usize + 1;
         let mut next_run = vec![LOW; width];
         let mut next_gap = vec![LOW; width];
         offsets.push(trace.len());
@@ -558,7 +576,7 @@ fn solve(task: &Task, inks: &mut [Ink], matched: &mut [Option<(u32, u32)>], sour
         }
     }
     keep(task, inks, &mut found);
-    words(task, inks, &mut found, &bands, atoms);
+    words(task, inks, &mut found, bands, atoms);
     let source = task.source as u32;
     for (i, atom) in found.iter().enumerate() {
         if let Some(atom) = atom {
@@ -932,7 +950,7 @@ fn find_run(
     let anchor = inks[start..end]
         .iter()
         .find_map(|ink| hints[ink.glyph as usize])
-        .and_then(|hint| bands(&hint, context));
+        .and_then(|hint| bands(&hint, context, GROUP));
     votes.sort_by_cached_key(|(at, index, atom)| {
         let source = &context.sources[*index as usize];
         let line = source.line_of(source.atoms[*atom as usize].start);
