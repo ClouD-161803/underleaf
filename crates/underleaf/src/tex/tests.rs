@@ -676,3 +676,248 @@ fn word_count_str_excludes_preamble_comments_math_commands_and_splits_buckets() 
     assert_eq!(wc.body, 18);
     assert_eq!(wc.total(), 24);
 }
+
+fn may_fail(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_AUTHOR_NAME", "Test Coauthor")
+        .env("GIT_AUTHOR_EMAIL", "coauthor@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test Coauthor")
+        .env("GIT_COMMITTER_EMAIL", "coauthor@example.invalid")
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn commit(dir: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+        run_git(dir, &["add", name]);
+    }
+    run_git(dir, &["commit", "-m", "change"]);
+}
+
+fn untouched(file: &Path, buffer: &str) {
+    let result = fix_buffer_for_file(file, buffer);
+    assert_eq!((result.text.as_str(), result.fixes), (buffer, 0));
+}
+
+const TIDE: &str = "Spring tides, e.g. at new moon, see Section \\ref{sec:moon}   \n";
+
+#[test]
+fn a_file_that_head_does_not_have_is_left_alone() {
+    let repo = TempDir::new("rename");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", TIDE)]);
+    run_git(repo.path(), &["mv", "tide.tex", "surge.tex"]);
+    untouched(&repo.path().join("surge.tex"), TIDE);
+    std::fs::write(repo.path().join("new.tex"), TIDE).unwrap();
+    run_git(repo.path(), &["add", "new.tex"]);
+    untouched(&repo.path().join("new.tex"), TIDE);
+}
+
+#[test]
+fn a_file_that_left_the_index_is_left_alone() {
+    let repo = TempDir::new("unindexed");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", "One\n")]);
+    run_git(repo.path(), &["rm", "--cached", "tide.tex"]);
+    untouched(&repo.path().join("tide.tex"), TIDE);
+}
+
+#[test]
+fn a_blob_that_git_cannot_read_leaves_the_file_alone() {
+    let repo = TempDir::new("lost-blob");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", TIDE)]);
+    let out = Command::new("git").arg("-C").arg(repo.path()).args(["rev-parse", "HEAD:tide.tex"]).output().unwrap();
+    let id = String::from_utf8(out.stdout).unwrap();
+    let object = repo.path().join(".git/objects").join(&id[..2]).join(id[2..].trim());
+    std::fs::remove_file(object).unwrap();
+    untouched(&repo.path().join("tide.tex"), TIDE);
+}
+
+#[test]
+fn lines_of_a_coauthor_in_an_unfinished_merge_are_left_alone() {
+    let repo = TempDir::new("merge");
+    run_git(repo.path(), &["init"]);
+    let lines = |second: &str, last: &str| format!("One\n{second}Three\nFour\nFive\n{last}");
+    commit(repo.path(), &[("tide.tex", &lines("Two\n", "Six\n"))]);
+    run_git(repo.path(), &["branch", "mine"]);
+    commit(repo.path(), &[("tide.tex", &lines(TIDE, "Six, his\n")), ("new.tex", TIDE)]);
+    run_git(repo.path(), &["branch", "his"]);
+    run_git(repo.path(), &["checkout", "mine"]);
+    commit(repo.path(), &[("tide.tex", &lines("Two\n", "Six, mine\n"))]);
+    let file = repo.path().join("tide.tex");
+    for command in [vec!["merge", "his"], vec!["cherry-pick", "his"], vec!["rebase", "his"], vec!["merge", "--squash", "his"]] {
+        assert!(!may_fail(repo.path(), &command));
+        let merged = std::fs::read_to_string(&file).unwrap();
+        assert!(merged.contains(TIDE) && merged.contains("<<<<<<<"), "{command:?}");
+        untouched(&file, &merged);
+        untouched(&file, &lines(TIDE, "Six, both\n"));
+        untouched(&repo.path().join("new.tex"), TIDE);
+        if command[0] == "rebase" {
+            run_git(repo.path(), &["rebase", "--abort"]);
+        } else {
+            run_git(repo.path(), &["reset", "--hard"]);
+        }
+    }
+}
+
+#[test]
+fn a_line_that_was_moved_or_copied_is_left_alone() {
+    let repo = TempDir::new("move");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", &format!("One\n{TIDE}Three\nFour\n"))]);
+    let file = repo.path().join("tide.tex");
+    untouched(&file, &format!("One\nThree\nFour\n{TIDE}"));
+    untouched(&file, &format!("One\n{TIDE}Three\n{TIDE}Four\n"));
+}
+
+#[test]
+fn dots_in_a_list_after_an_equals_sign_stay() {
+    let text = concat!(
+        "\\begin{axis}[xtick={0, 1, ..., 5}, ytick = {0, 2, ..., 8},\n",
+        "  extra x ticks={\n",
+        "    0, 3, % hours {\n",
+        "    ..., 12},\n",
+        "  xticklabels=\n",
+        "    {a, ..., c}, title={Tide}]\n",
+        "\\addplot[domain=0:1, samples at={0, 0.1, ..., 1}] {x};\n",
+        "\\path[steps/.list={1, 2, ..., 9}] node foreach \\k in {1, ..., 4} {};\n",
+        "\\pgfplotsinvokeforeach{1, 2, ..., 5}{}\n",
+    );
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("Waves $a = {b}$ and ..., more\n").text, "Waves $a = {b}$ and \\dots, more\n");
+}
+
+#[test]
+fn a_tie_without_a_space_needs_a_word_before_it() {
+    let text = "Assumption A\\ref{as:1}, Fig.~S\\ref{fig:s1}, 3\\ref{sub:a}, and claim\\footcite{k} or claim \\footcite{k}.\n";
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("Section\\ref{a}\n").text, "Section~\\ref{a}\n");
+}
+
+#[test]
+fn a_tie_is_not_put_where_it_prints_a_space() {
+    let text = concat!(
+        "\\item[(a)] \\ref{a} rises\\\\[2pt] \\ref{b}\n",
+        "\\begin{proof} \\ref{a} \\end{proof}\n",
+        "\\begin{lemma}[Tide] \\cite{a}\n",
+        "\\paragraph{Surge} \\cite{a} \\label{b} \\ref{c}\n",
+        "\\section[S]{Surge {in} town} \\cite{a}\n",
+    );
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("\\emph{Surge} \\cite{a} or $x$ \\ref{b}\n").text, "\\emph{Surge}~\\cite{a} or $x$~\\ref{b}\n");
+}
+
+#[test]
+fn delimiters_outside_ascii_do_not_panic() {
+    let text = "\\verb§e.g. a§ and \\verb*éxé, \\lstinline§x ...§, \\mintinline{c}«x« e.g. b\n";
+    let fixed = "\\verb§e.g. a§ and \\verb*éxé, \\lstinline§x ...§, \\mintinline{c}«x« e.g.\\ b\n";
+    assert_eq!(fix_all(text).text, fixed);
+    assert!(check_file(Path::new("a.tex"), text).is_empty());
+    assert_eq!(count_words_str(text).body, 4);
+    assert_eq!(find_key_column("\\verb§\\ref{a}§ \\ref{a}", KeyKind::Reference, "a"), Some((20, 21)));
+}
+
+#[test]
+fn dots_keep_the_space_after_them() {
+    let cases = [
+        ("...\u{e9}t\u{e9} and ...tide\n", "...\u{e9}t\u{e9} and ...tide\n"),
+        ("wait ... then\n", "wait \\dots{} then\n"),
+        ("wait ...\nthen\n", "wait \\dots{}\nthen\n"),
+        ("wait ...\n\nThen\n", "wait \\dots\n\nThen\n"),
+        ("wait ..., then ...; so\n", "wait \\dots, then \\dots; so\n"),
+        ("$a + ... + b$ or ... so\n", "$a + \\dots + b$ or \\dots{} so\n"),
+        ("\\[ a + ... + b\n + ... \\] ... c\n", "\\[ a + \\dots + b\n + \\dots \\] \\dots{} c\n"),
+        ("\\begin{align}\na ... b\n\\end{align}\nc ... d\n", "\\begin{align}\na \\dots b\n\\end{align}\nc \\dots{} d\n"),
+        ("so on ... \\ref{a}\n", "so on \\dots{}~\\ref{a}\n"),
+        ("key=... \\label{a...b} \\cite{a...b}\n", "key=... \\label{a...b} \\cite{a...b}\n"),
+    ];
+    for (text, fixed) in cases {
+        assert_eq!(fix_all(text).text, fixed);
+        assert_eq!(fix_all(fixed).fixes, 0);
+    }
+}
+
+#[test]
+fn a_missing_blob_is_not_fetched() {
+    let full = TempDir::new("full");
+    run_git(full.path(), &["init"]);
+    run_git(full.path(), &["config", "uploadpack.allowFilter", "true"]);
+    run_git(full.path(), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    commit(full.path(), &[("tide.tex", "One\n")]);
+    let partial = TempDir::new("partial");
+    let from = format!("file://{}", full.path().display());
+    run_git(partial.path(), &["clone", "--filter=blob:none", &from, "copy"]);
+    let copy = partial.path().join("copy");
+    commit(full.path(), &[("tide.tex", "One\nTwo\n")]);
+    run_git(&copy, &["fetch"]);
+    run_git(&copy, &["update-ref", "HEAD", "FETCH_HEAD"]);
+    assert!(!may_fail(&copy, &["cat-file", "-e", "HEAD:tide.tex"]));
+    untouched(&copy.join("tide.tex"), TIDE);
+    assert!(!may_fail(&copy, &["cat-file", "-e", "HEAD:tide.tex"]));
+}
+
+#[test]
+fn lines_that_a_reset_took_out_of_head_are_left_alone() {
+    let repo = TempDir::new("reset");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", "One\n")]);
+    commit(repo.path(), &[("tide.tex", &format!("One\n{TIDE}"))]);
+    run_git(repo.path(), &["reset", "HEAD~1"]);
+    untouched(&repo.path().join("tide.tex"), &format!("One\n{TIDE}"));
+}
+
+#[test]
+fn text_of_another_encoding_in_head_leaves_the_file_alone() {
+    let repo = TempDir::new("encoding");
+    run_git(repo.path(), &["init"]);
+    let file = repo.path().join("tide.tex");
+    let wide: Vec<u8> = TIDE.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for bytes in [wide, b"Mar\xe9e\n".to_vec()] {
+        std::fs::write(&file, bytes).unwrap();
+        run_git(repo.path(), &["add", "tide.tex"]);
+        run_git(repo.path(), &["commit", "-m", "change"]);
+        untouched(&file, TIDE);
+    }
+    commit(repo.path(), &[("tide.tex", &format!("One\r{TIDE}"))]);
+    untouched(&file, &format!("One\n{TIDE}"));
+}
+
+#[test]
+fn random_text_never_panics_and_is_fixed_once() {
+    let parts = [
+        "e.g. ", "i.e. ", "...", " ", "\t", "\\ref{a}", "\\cite[b]{c}", "\\verb§", "§", "\\verb|", "|", "\\lstinline",
+        "\\mintinline{c}", "{", "}", "[", "]", "$", "%", "\\", "\u{e9}", "=", "\\url", "\\foreach \\k", " in ", "\n",
+        "\r\n", "ab", "a", "/", ",", "\\begin{verbatim}", "\\end{verbatim}", "\\dots", "\\(", "\\]", "\\label", "\u{1f30a}",
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |limit: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % limit
+    };
+    for _ in 0..20000 {
+        let text: String = (0..next(16) + 1).map(|_| parts[next(parts.len())]).collect();
+        let first = fix_all(&text);
+        let second = fix_all(&first.text);
+        assert_eq!((&second.text, second.fixes), (&first.text, 0), "{text:?}");
+        assert_eq!(fix_lines(&text, &BTreeSet::new()).text, text);
+        let line = next(3) + 1;
+        let one = fix_lines(&text, &BTreeSet::from([line])).text;
+        assert_eq!(one.split('\n').count(), text.split('\n').count());
+        for (index, (old, new)) in text.split('\n').zip(one.split('\n')).enumerate() {
+            assert!(index + 1 == line || old == new, "{text:?}");
+        }
+        check_file(Path::new("a.tex"), &text);
+        count_words_str(&text);
+        find_key_column(&text, KeyKind::Citation, "c");
+    }
+}
