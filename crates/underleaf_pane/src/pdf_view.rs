@@ -487,7 +487,7 @@ impl PdfView {
         }));
     }
 
-    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         let search = self.search.get_or_insert_with(|| {
             let input = cx.new(|cx| {
                 let mut input = Editor::single_line(window, cx);
@@ -1553,7 +1553,7 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
-            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::open_find))
             .w_full()
             .flex_1()
             .min_h_0()
