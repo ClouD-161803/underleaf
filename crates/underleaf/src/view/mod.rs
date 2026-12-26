@@ -206,6 +206,7 @@ impl View {
         if let Some((x0, x1)) = compute_text_box(loaded) {
             self.viewport.set_text_box(x0, x1);
         }
+        self.keep_caret_on_page(source);
     }
 
     pub fn caret(&self) -> Option<Caret> {
@@ -609,6 +610,18 @@ impl View {
         }
     }
 
+    fn keep_caret_on_page(&mut self, source: &impl PageSource) {
+        if let Some(caret) = &mut self.caret
+            && let Some(pt) = source.page_text(caret.page)
+        {
+            let last = pt.glyphs.len().saturating_sub(1);
+            if caret.glyph > last {
+                caret.glyph = last;
+                self.desired_x = None;
+            }
+        }
+    }
+
     fn search_origin(&self) -> Caret {
         self.caret.unwrap_or(Caret {
             page: self.viewport.place().page,
@@ -622,6 +635,7 @@ impl View {
         count: usize,
         source: &impl PageSource,
     ) -> CommandOutcome {
+        self.keep_caret_on_page(source);
         let origin = self.search_origin();
         let skip = self.caret.is_some();
         let Some(idx) = search::step_index(&self.search_matches, origin, skip, forward, count)

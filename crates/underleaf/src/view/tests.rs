@@ -2462,6 +2462,42 @@ fn document_start_shows_the_top_of_the_page() {
     assert!(y0 >= 0.0 && y1 <= 600.0);
 }
 
+#[test]
+fn caret_stays_on_its_page_when_a_build_makes_the_page_shorter() {
+    let long = twenty_page_doc();
+    let mut short = long.clone();
+    short[1] = letter_page(&[&[line(90.0, 100.0, &["only", "a", "few", "words"])]]);
+    let last = short[1].glyphs.len() - 1;
+    let rebuilt = || {
+        let mut view = View::new(sizes_of(&long));
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.set_caret(
+            Caret {
+                page: 1,
+                glyph: 400,
+            },
+            &long,
+        );
+        view.set_pages(sizes_of(&short));
+        view
+    };
+    let end = Some(Caret {
+        page: 1,
+        glyph: last,
+    });
+
+    let mut view = rebuilt();
+    view.update_text_box(&short);
+    assert_eq!(view.caret(), end);
+
+    let mut view = rebuilt();
+    view.set_search_matches(vec![match_at(1, 4, vec![]), match_at(1, last, vec![])]);
+    view.run(Command::PrevMatch, &short);
+    assert_eq!(view.caret(), Some(Caret { page: 1, glyph: 4 }));
+    view.run(Command::JumpBack, &short);
+    assert_eq!(view.caret(), end);
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,
