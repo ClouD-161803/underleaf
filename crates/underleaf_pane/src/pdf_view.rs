@@ -11,7 +11,10 @@ use gpui::{
     TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
-use ui::{ButtonLike, ButtonStyle, CommonAnimationExt as _, TintColor, Tooltip, prelude::*};
+use ui::{
+    ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, PopoverMenu, TintColor, Tooltip,
+    prelude::*,
+};
 use underleaf::{
     page::{PageText, Rect},
     pdf::{Bitmap, Palette, RenderRequest, Theme},
@@ -25,7 +28,8 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, Recompile, ToggleDark, open_origin,
+    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark,
+    ToggleDraft, ToggleStopAtFirstError, open_origin,
     paper::{BuildState, Paper, PaperEvent},
     text,
 };
@@ -773,6 +777,31 @@ impl PdfView {
         }));
     }
 
+    fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let options = self.paper.read(cx).options().clone();
+        let focus = self.focus_handle.clone();
+        PopoverMenu::new("build-menu")
+            .trigger(
+                IconButton::new("build-options", IconName::ChevronDown).icon_size(IconSize::Small),
+            )
+            .menu(move |window, cx| {
+                let options = options.clone();
+                let focus = focus.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.context(focus)
+                        .action_checked(text::DRAFT, Box::new(ToggleDraft), options.draft)
+                        .action_checked(
+                            text::STOP,
+                            Box::new(ToggleStopAtFirstError),
+                            options.stop_at_first_error,
+                        )
+                        .separator()
+                        .action(text::LOG, Box::new(OpenLog))
+                        .action(text::COPY, Box::new(SaveCopy))
+                }))
+            })
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.paper.read(cx);
         let state = paper.state();
@@ -804,6 +833,7 @@ impl PdfView {
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().toolbar_background)
             .child(recompile)
+            .child(self.menu(cx))
             .child(div().flex_1())
             .child(
                 ButtonLike::new("dark")

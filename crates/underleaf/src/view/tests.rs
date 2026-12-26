@@ -869,3 +869,66 @@ fn paragraph_motions_stop_at_distinct_next_page_paragraph() {
     view.run(Command::ParagraphBackward, &doc);
     assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 0 }));
 }
+
+#[test]
+fn arrive_from_source_keeps_scroll_when_in_view_and_scrolls_when_outside() {
+    let doc = multi_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.viewport_mut().set_mode(Mode::Free);
+    let s = view.viewport().scale();
+    view.viewport_mut().zoom_at(1.0 / s, 0.0, 0.0);
+    view.viewport_mut().scroll_to(0.0, 50.0);
+
+    let g0 = doc[0].glyphs[6].rect;
+    assert_eq!(
+        view.arrive_from_source(0, Some(6), g0, true, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 6 }));
+    assert_close(view.viewport().scroll().1, 50.0, 1e-4);
+
+    let g2 = doc[2].glyphs[4].rect;
+    assert_eq!(
+        view.arrive_from_source(2, Some(4), g2, true, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), Some(Caret { page: 2, glyph: 4 }));
+    assert!(view.viewport().scroll().1 > 1000.0);
+    let win = view.viewport().rect_to_window(2, g2).unwrap();
+    assert!(win.y0 >= 0.0 && win.y1 <= 600.0);
+}
+
+#[test]
+fn follow_source_respects_toggle_and_resolves_rect_without_glyph() {
+    let doc = multi_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    assert!(!view.follow_cursor());
+
+    let target_rect = doc[2].glyphs[3].rect;
+    assert_eq!(
+        view.follow_source(2, None, target_rect, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), None);
+    assert_close(view.viewport().scroll().1, 0.0, 1e-4);
+
+    assert!(view.toggle_follow_cursor());
+    assert!(view.follow_cursor());
+    assert_eq!(
+        view.follow_source(2, None, target_rect, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), Some(Caret { page: 2, glyph: 3 }));
+    assert!(view.viewport().scroll().1 > 0.0);
+
+    let partial: Vec<Option<PageText>> = vec![Some(doc[0].clone()), Some(doc[1].clone()), None];
+    assert_eq!(
+        view.arrive_from_source(2, None, target_rect, true, &partial),
+        CommandOutcome::NeedPage(2)
+    );
+
+    view.set_follow_cursor(false);
+    assert!(!view.follow_cursor());
+}

@@ -67,6 +67,7 @@ pub struct Paper {
     pdf: Option<Pdf>,
     outcome: Option<Outcome>,
     state: BuildState,
+    options: Options,
     dark: Option<bool>,
     running: bool,
     revision: usize,
@@ -137,6 +138,7 @@ impl Paper {
             pdf: None,
             outcome: None,
             state: BuildState::Building,
+            options: Options::default(),
             dark,
             running: false,
             revision: 0,
@@ -191,6 +193,19 @@ impl Paper {
         self.state
     }
 
+    pub fn outcome(&self) -> Option<&Outcome> {
+        self.outcome.as_ref()
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    pub fn change_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
+        change(&mut self.options);
+        self.build(cx);
+    }
+
     pub fn is_dark(&self, cx: &App) -> bool {
         self.dark
             .unwrap_or_else(|| !cx.theme().appearance().is_light())
@@ -221,9 +236,10 @@ impl Paper {
         self.set_state(BuildState::Building, cx);
         let target = self.target.clone();
         let cancel = self.cancel.clone();
+        let options = self.options.clone();
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
         let build = cx.background_spawn(async move {
-            let outcome = target.build(&Options::default(), &cancel)?;
+            let outcome = target.build(&options, &cancel)?;
             let pdf = load(&outcome, seen);
             anyhow::Ok((outcome, pdf))
         });
