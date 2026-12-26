@@ -7,6 +7,7 @@ const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.0;
 const REVEAL_MARGIN: f32 = 32.0;
 const MAX_PAGE_SIDE: f32 = 1e6;
+const SLIVER: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
@@ -79,7 +80,6 @@ pub struct Place {
 struct VerticalAnchor {
     page: usize,
     frac_y: f32,
-    at_top: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -141,7 +141,6 @@ impl Viewport {
                 let anchor = anchor.unwrap_or(VerticalAnchor {
                     page: 0,
                     frac_y: 0.0,
-                    at_top: true,
                 });
                 self.refit_with_anchor(anchor);
             }
@@ -198,6 +197,9 @@ impl Viewport {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        if let Some(pending) = &mut self.pending_restore {
+            pending.mode = mode;
+        }
         if !self.has_window() || self.page_sizes.is_empty() {
             return;
         }
@@ -205,13 +207,7 @@ impl Viewport {
             Mode::FitPage => {
                 let mid_doc_y = self.scroll_y + self.window.height * 0.5;
                 let page = self.nearest_page_at_doc_y(mid_doc_y);
-                let anchor = VerticalAnchor {
-                    page,
-                    frac_y: 0.0,
-                    at_top: page == 0,
-                };
-                self.refit_with_anchor(anchor);
-                self.scroll_to_page(page);
+                self.refit_with_anchor(VerticalAnchor { page, frac_y: 0.0 });
             }
             Mode::FitText => {
                 let anchor = self.vertical_anchor();
@@ -440,14 +436,12 @@ impl Viewport {
                 mode: self.mode,
             };
         }
-        let page = self.nearest_page_at_doc_y(self.scroll_y);
+        let VerticalAnchor {
+            page,
+            frac_y: y_frac,
+        } = self.vertical_anchor();
         let size = self.page_sizes[page];
-        let (doc_x, doc_y) = self.page_doc_origin(page);
-        let y_frac = if size.height > 0.0 {
-            ((self.scroll_y - doc_y) / (size.height * self.scale)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (doc_x, _) = self.page_doc_origin(page);
         let x_frac = if size.width > 0.0 && self.has_window() {
             ((self.scroll_x + self.window.width * 0.5 - doc_x) / (size.width * self.scale))
                 .clamp(0.0, 1.0)
@@ -485,12 +479,16 @@ impl Viewport {
         if page >= self.page_sizes.len() {
             return;
         }
-        if page == 0 {
-            self.scroll_y = 0.0;
-        } else {
-            self.scroll_y = (self.page_tops[page] - PAGE_PADDING).max(0.0);
-        }
+        self.scroll_y = self.scroll_y_at(page, 0.0);
         self.clamp_scroll();
+    }
+
+    fn scroll_y_at(&self, page: usize, frac_y: f32) -> f32 {
+        if frac_y <= 0.0 {
+            self.page_tops[page] - PAGE_PADDING
+        } else {
+            self.page_tops[page] + frac_y * self.page_sizes[page].height * self.scale
+        }
     }
 
     fn has_window(&self) -> bool {
@@ -516,12 +514,10 @@ impl Viewport {
         };
         match self.mode {
             Mode::FitText | Mode::FitPage => {
-                let anchor = VerticalAnchor {
+                self.refit_with_anchor(VerticalAnchor {
                     page,
                     frac_y: y_frac,
-                    at_top: page == 0 && y_frac <= 0.0,
-                };
-                self.refit_with_anchor(anchor);
+                });
             }
             Mode::Free => {
                 if place.zoom.is_finite() && place.zoom > 0.0 {
@@ -529,13 +525,9 @@ impl Viewport {
                 }
                 self.rebuild_layout();
                 let size = self.page_sizes[page];
-                let (doc_x, doc_y) = self.page_doc_origin(page);
+                let (doc_x, _) = self.page_doc_origin(page);
                 self.scroll_x = doc_x + x_frac * size.width * self.scale - self.window.width * 0.5;
-                self.scroll_y = if page == 0 && y_frac <= 0.0 {
-                    0.0
-                } else {
-                    doc_y + y_frac * size.height * self.scale
-                };
+                self.scroll_y = self.scroll_y_at(page, y_frac);
                 self.clamp_scroll();
             }
         }
@@ -570,13 +562,8 @@ impl Viewport {
         }
         self.rebuild_layout();
 
-        let (doc_x, doc_y) = self.page_doc_origin(page);
-        let size = self.page_sizes[page];
-        self.scroll_y = if anchor.at_top {
-            0.0
-        } else {
-            doc_y + anchor.frac_y * size.height * self.scale
-        };
+        let (doc_x, _) = self.page_doc_origin(page);
+        self.scroll_y = self.scroll_y_at(page, anchor.frac_y);
 
         match self.mode {
             Mode::FitText => {
@@ -596,26 +583,22 @@ impl Viewport {
     }
 
     fn vertical_anchor(&self) -> VerticalAnchor {
-        if self.page_sizes.is_empty() || self.scroll_y <= 0.0 {
+        if self.page_sizes.is_empty() {
             return VerticalAnchor {
                 page: 0,
                 frac_y: 0.0,
-                at_top: true,
             };
         }
-        let page = self.nearest_page_at_doc_y(self.scroll_y);
-        let size = self.page_sizes[page];
-        let doc_y = self.page_tops[page];
-        let frac_y = if size.height > 0.0 {
-            ((self.scroll_y - doc_y) / (size.height * self.scale)).clamp(0.0, 1.0)
+        let page = self
+            .first_visible_page(self.scroll_y + SLIVER)
+            .min(self.page_sizes.len() - 1);
+        let height = self.page_sizes[page].height * self.scale;
+        let frac_y = if height > 0.0 {
+            ((self.scroll_y - self.page_tops[page]) / height).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        VerticalAnchor {
-            page,
-            frac_y,
-            at_top: false,
-        }
+        VerticalAnchor { page, frac_y }
     }
 
     fn rebuild_layout(&mut self) {

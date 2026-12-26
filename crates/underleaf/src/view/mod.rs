@@ -206,6 +206,7 @@ impl View {
         if let Some((x0, x1)) = compute_text_box(loaded) {
             self.viewport.set_text_box(x0, x1);
         }
+        self.keep_caret_on_page(source);
     }
 
     pub fn caret(&self) -> Option<Caret> {
@@ -370,6 +371,9 @@ impl View {
         let Some(pt) = self.viewport.hit(x, y) else {
             return Ok(None);
         };
+        if pt.page >= source.page_count() {
+            return Ok(None);
+        }
         let page_text = source.page_text(pt.page).ok_or(pt.page)?;
         Ok(caret_at(page_text, pt.x, pt.y).map(|glyph| Caret {
             page: pt.page,
@@ -425,7 +429,8 @@ impl View {
 
     pub fn set_search_matches(&mut self, mut matches: Vec<SearchMatch>) {
         matches.sort_by_key(|m| (m.page, m.glyphs.start));
-        self.current_match = search::match_index_from(&matches, self.search_origin());
+        let skip = self.caret.is_some();
+        self.current_match = search::step_index(&matches, self.search_origin(), skip, true, 1);
         self.search_matches = matches;
     }
 
@@ -475,6 +480,9 @@ impl View {
             return CommandOutcome::Done;
         }
         let target_page = page.min(self.viewport.page_count() - 1);
+        if target_page >= source.page_count() {
+            return CommandOutcome::Done;
+        }
         let page_text = source.page_text(target_page);
 
         let (new_caret, new_desired_x, reveal_rect) = match (page_text, glyph) {
@@ -566,43 +574,57 @@ impl View {
         count: usize,
         source: &impl PageSource,
     ) -> CommandOutcome {
-        let (base, desired_x) = match self.caret {
-            Some(c)
-                if c.page < source.page_count()
-                    && motion::caret_is_visible(c, &self.viewport, source) =>
-            {
-                match motion::ensure_caret(Some(c), &self.viewport, source) {
-                    Ok(Some(valid)) => (valid, self.desired_x),
-                    Ok(None) => return CommandOutcome::Done,
-                    Err(missing) => return CommandOutcome::NeedPage(missing),
-                }
-            }
-            _ => match motion::visible_caret(&self.viewport, source) {
-                Ok(Some(vis)) => (vis, None),
-                Ok(None) => {
-                    let dy = motion::half_page_delta(&self.viewport, down, count);
-                    self.viewport.scroll_by(0.0, dy);
-                    if let Ok(Some(vis)) = motion::visible_caret(&self.viewport, source) {
-                        self.caret = Some(vis);
-                        if let Some(pt) = source.page_text(vis.page) {
-                            self.desired_x = Some(motion::glyph_center_x(pt, vis.glyph));
-                        }
-                    }
-                    return CommandOutcome::Done;
-                }
+        let before = &self.viewport;
+        let mut after = before.clone();
+        let delta = motion::half_page_delta(before, down, count);
+        after.scroll_by(0.0, delta);
+
+        let caret = self
+            .caret
+            .filter(|c| c.page < source.page_count())
+            .filter(|&c| motion::caret_is_visible(c, before, source));
+        let base = match caret {
+            Some(c) => Some((c, self.desired_x)),
+            None => match motion::visible_caret(before, source) {
+                Ok(found) => found.map(|c| (c, None)),
                 Err(missing) => return CommandOutcome::NeedPage(missing),
             },
         };
-
-        match motion::move_half_page(base, down, count, desired_x, &self.viewport, source) {
-            Ok((res, dy)) => {
-                self.viewport.scroll_by(0.0, dy);
-                self.caret = Some(res.caret);
-                self.desired_x = res.desired_x;
-                self.reveal_caret(source);
+        let moved = match base {
+            Some((base, desired_x)) => {
+                motion::half_page_caret(base, desired_x, delta, before, &after, source)
+            }
+            None => motion::visible_caret(&after, source).map(|found| {
+                found.map(|caret| motion::MotionResult {
+                    caret,
+                    desired_x: source
+                        .page_text(caret.page)
+                        .map(|pt| motion::glyph_center_x(pt, caret.glyph)),
+                })
+            }),
+        };
+        match moved {
+            Ok(moved) => {
+                self.viewport = after;
+                if let Some(moved) = moved {
+                    self.caret = Some(moved.caret);
+                    self.desired_x = moved.desired_x;
+                }
                 CommandOutcome::Done
             }
             Err(missing) => CommandOutcome::NeedPage(missing),
+        }
+    }
+
+    fn keep_caret_on_page(&mut self, source: &impl PageSource) {
+        if let Some(caret) = &mut self.caret
+            && let Some(pt) = source.page_text(caret.page)
+        {
+            let last = pt.glyphs.len().saturating_sub(1);
+            if caret.glyph > last {
+                caret.glyph = last;
+                self.desired_x = None;
+            }
         }
     }
 
@@ -619,6 +641,7 @@ impl View {
         count: usize,
         source: &impl PageSource,
     ) -> CommandOutcome {
+        self.keep_caret_on_page(source);
         let origin = self.search_origin();
         let skip = self.caret.is_some();
         let Some(idx) = search::step_index(&self.search_matches, origin, skip, forward, count)
@@ -627,7 +650,7 @@ impl View {
         };
         let found = &self.search_matches[idx];
         let (page, glyph, rect) = (found.page, found.glyphs.start, found.rects.first().copied());
-        if page >= self.viewport.page_count() {
+        if page >= self.viewport.page_count() || page >= source.page_count() {
             return CommandOutcome::Done;
         }
         let Some(pt) = source.page_text(page) else {
@@ -792,7 +815,8 @@ impl View {
             Ok(Some(page)) => {
                 if let Some(pt) = source.page_text(page) {
                     self.jump_caret(Caret { page, glyph: 0 }, pt);
-                    self.reveal_caret(source);
+                    self.viewport.scroll_to_page(page);
+                    self.viewport.reveal_if_outside(page, pt.glyphs[0].rect);
                 }
                 CommandOutcome::Done
             }
