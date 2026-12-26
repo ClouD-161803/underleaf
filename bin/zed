@@ -44,6 +44,7 @@ build() {
   path+=(~/.cargo/bin)
   (( $+commands[cargo] )) || fail "Rust (cargo) was not found. Install it from rustup.rs and run the command again."
   (cd $zed && { unset -m 'ZED_*' || true } && CARGO_TARGET_DIR=$target CARGO_PROFILE_RELEASE_FAST_DEBUG=false \
+    ZED_UPDATE_EXPLANATION="This Zed is updated by building underleaf again." \
     cargo build --locked --profile release-fast -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders)
 }
 
