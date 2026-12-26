@@ -2462,6 +2462,149 @@ fn document_start_shows_the_top_of_the_page() {
     assert!(y0 >= 0.0 && y1 <= 600.0);
 }
 
+#[test]
+fn caret_stays_on_its_page_when_a_build_makes_the_page_shorter() {
+    let long = twenty_page_doc();
+    let mut short = long.clone();
+    short[1] = letter_page(&[&[line(90.0, 100.0, &["only", "a", "few", "words"])]]);
+    let last = short[1].glyphs.len() - 1;
+    let rebuilt = || {
+        let mut view = View::new(sizes_of(&long));
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.set_caret(
+            Caret {
+                page: 1,
+                glyph: 400,
+            },
+            &long,
+        );
+        view.set_pages(sizes_of(&short));
+        view
+    };
+    let end = Some(Caret {
+        page: 1,
+        glyph: last,
+    });
+
+    let mut view = rebuilt();
+    view.update_text_box(&short);
+    assert_eq!(view.caret(), end);
+
+    let mut view = rebuilt();
+    view.set_search_matches(vec![match_at(1, 4, vec![]), match_at(1, last, vec![])]);
+    view.run(Command::PrevMatch, &short);
+    assert_eq!(view.caret(), Some(Caret { page: 1, glyph: 4 }));
+    view.run(Command::JumpBack, &short);
+    assert_eq!(view.caret(), end);
+}
+
+#[test]
+fn link_target_prefers_its_own_column_over_a_nearer_line() {
+    let source = letter_page(&[&[line(90.0, 100.0, &["see", "one"])]]);
+    let target = letter_page(&[
+        &[
+            line(54.0, 100.0, &["left", "column", "words"]),
+            line(54.0, 114.0, &["left", "again"]),
+            line(54.0, 229.0, &["below", "a", "formula"]),
+            line(54.0, 689.0, &["last", "left"]),
+        ],
+        &[
+            line(318.0, 100.0, &["right", "column", "words"]),
+            line(318.0, 199.0, &["right", "again"]),
+            line(318.0, 689.0, &["more", "text"]),
+            line(318.0, 704.0, &["last", "right"]),
+        ],
+    ]);
+    let doc = [source, target];
+    let at = |li: usize| {
+        Some(Caret {
+            page: 1,
+            glyph: doc[1].lines[li].start,
+        })
+    };
+    assert_eq!(follow_to(&doc, Some(54.0), Some(200.0)), at(2));
+    assert_eq!(follow_to(&doc, Some(54.0), Some(700.0)), at(3));
+    assert_eq!(follow_to(&doc, Some(318.0), Some(190.0)), at(5));
+    assert_eq!(follow_to(&doc, Some(318.0), Some(700.0)), at(7));
+}
+
+#[test]
+fn link_target_in_one_column_takes_the_first_line_below() {
+    let wide: &'static [&'static str] =
+        &["wwwwwwwwwwwwwwwwwwww", "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"];
+    let source = letter_page(&[&[line(90.0, 100.0, &["see", "one"])]]);
+    let target = letter_page(&[&[
+        line(90.0, 100.0, wide),
+        line(90.0, 114.0, wide),
+        line(90.0, 200.0, &["a", "short", "line"]),
+        line(90.0, 212.0, wide),
+        line(500.0, 260.0, &["(3)"]),
+    ]]);
+    let doc = [source, target];
+    let caret = follow_to(&doc, Some(300.0), Some(190.0)).unwrap();
+    assert!(doc[1].lines[2].contains(&caret.glyph));
+}
+
+#[test]
+fn pages_that_the_source_does_not_have_are_not_asked_for() {
+    let doc = vec![letter_page(&[&[line(90.0, 100.0, &["one", "page"])]])];
+    let make = || {
+        let mut view = View::new(vec![Size::new(612.0, 792.0); 3]);
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.viewport_mut().scroll_to(0.0, 1500.0);
+        view
+    };
+    let mut view = make();
+    assert_eq!(view.hit_glyph(400.0, 300.0, &doc), Ok(None));
+    assert_eq!(
+        view.arrive_from_source(2, None, Rect::default(), true, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), None);
+    view.set_search_matches(vec![match_at(2, 0, vec![])]);
+    assert_eq!(view.jump_to_current_match(&doc), CommandOutcome::Done);
+    for command in ALL_COMMANDS.iter().copied() {
+        let outcome = make().run(command, &doc);
+        assert!(
+            !matches!(outcome, CommandOutcome::NeedPage(_)),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn mode_that_is_set_before_the_pages_arrive_is_kept() {
+    let mut vp = Viewport::new(vec![]);
+    vp.set_window(800.0, 600.0);
+    vp.restore(Place {
+        page: 2,
+        x: 0.5,
+        y: 0.0,
+        zoom: 1.5,
+        mode: Mode::Free,
+    });
+    vp.set_mode(Mode::FitPage);
+    vp.set_pages(vec![Size::new(612.0, 792.0); 4]);
+    assert_eq!(vp.mode(), Mode::FitPage);
+    assert_eq!(vp.place().page, 2);
+    assert_close(vp.scale(), 576.0 / 792.0, 1e-3);
+}
+
+#[test]
+fn caret_at_a_point_that_is_not_finite_is_none() {
+    let page = two_column_page();
+    for (x, y) in [
+        (f32::NAN, f32::NAN),
+        (f32::NAN, 100.0),
+        (60.0, f32::NAN),
+        (f32::INFINITY, 100.0),
+        (60.0, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(caret_at(&page, x, y), None);
+    }
+    assert!(caret_at(&page, -50.0, 5000.0).is_some());
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,

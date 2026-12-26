@@ -197,6 +197,9 @@ impl Viewport {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        if let Some(pending) = &mut self.pending_restore {
+            pending.mode = mode;
+        }
         if !self.has_window() || self.page_sizes.is_empty() {
             return;
         }

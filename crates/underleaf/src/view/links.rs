@@ -2,9 +2,7 @@ use std::ops::Range;
 
 use crate::page::{PageText, Rect};
 
-use super::motion;
-
-const COLUMN_WEIGHT: f32 = 0.1;
+use super::motion::{self, ASIDE_WEIGHT};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -59,21 +57,21 @@ pub(crate) fn target_glyph_for_destination(
         return (!pt.glyphs.is_empty()).then_some(0);
     }
     let top = y.unwrap_or(0.0);
+    let lines: Vec<(Range<usize>, Rect)> = motion::page_lines(pt)
+        .into_iter()
+        .filter_map(|line| motion::range_rect(pt, &line).map(|r| (line, r)))
+        .collect();
+    let column = x.and_then(|x| column_at(pt.width * 0.5, x, &lines));
     let mut below: Option<(Range<usize>, f32)> = None;
     let mut nearest: Option<(Range<usize>, f32)> = None;
-    for line in motion::page_lines(pt) {
-        let Some(r) = motion::range_rect(pt, &line) else {
+    for (line, r) in lines {
+        if column.is_some_and(|(x0, x1)| r.x1 <= x0 || r.x0 >= x1) {
             continue;
-        };
+        }
         let dy = (r.y0 + r.y1) * 0.5 - top;
         let dx = x.map_or(0.0, |x| motion::axis_distance(x, r.x0, r.x1));
-        let left_of_target = x.is_some_and(|x| r.x1 <= x);
-        let score = dy.abs() + dx * COLUMN_WEIGHT;
-        let slot = if dy >= 0.0 && !left_of_target {
-            &mut below
-        } else {
-            &mut nearest
-        };
+        let score = dy.abs() + (dx * ASIDE_WEIGHT).min((r.y1 - r.y0) * 0.5);
+        let slot = if dy >= 0.0 { &mut below } else { &mut nearest };
         if slot.as_ref().is_none_or(|(_, best)| score < *best) {
             *slot = Some((line, score));
         }
@@ -83,4 +81,16 @@ pub(crate) fn target_glyph_for_destination(
         Some(x) => motion::nearest_glyph_in_line(pt, &line, x, None),
         None => Some(line.start),
     }
+}
+
+fn column_at(middle: f32, x: f32, lines: &[(Range<usize>, Rect)]) -> Option<(f32, f32)> {
+    let left = lines.iter().filter(|(_, r)| r.x1 <= middle).count();
+    let right = lines.iter().filter(|(_, r)| r.x0 >= middle).count();
+    let across = lines.len().saturating_sub(left + right);
+    let column = if x < middle {
+        (f32::NEG_INFINITY, middle)
+    } else {
+        (middle, f32::INFINITY)
+    };
+    (3 * left.min(right) > across).then_some(column)
 }
