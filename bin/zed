@@ -36,7 +36,7 @@ prepare_source() {
   if (( ! clean )) || [[ $current != $applied ]] || git -C $zed symbolic-ref -q HEAD >/dev/null; then
     fail "$zed has changes not in patches/zed, so nothing was built. Save those changes or delete $zed, then run the command again."
   fi
-  git -C $zed read-tree --reset -u $tree
+  git -C $zed read-tree --reset -u $tree || exit
   git -C $zed update-ref refs/underleaf/tree $tree
 }
 
@@ -45,7 +45,7 @@ build() {
   (( $+commands[cargo] )) || fail "Rust (cargo) was not found. Install it from rustup.rs and run the command again."
   (cd $zed && { unset -m 'ZED_*' || true } && CARGO_TARGET_DIR=$target CARGO_PROFILE_RELEASE_FAST_DEBUG=false \
     ZED_UPDATE_EXPLANATION="This Zed is updated by building underleaf again." \
-    cargo build --locked --profile release-fast -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders)
+    cargo build --locked --profile release-fast -p zed -p cli --bin zed --bin cli --features gpui_platform/runtime_shaders) || exit
 }
 
 bundle() {
