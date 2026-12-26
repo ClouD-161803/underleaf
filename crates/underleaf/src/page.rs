@@ -14,6 +14,7 @@ pub struct Glyph {
     pub rect: Rect,
     pub baseline: f32,
     pub size: f32,
+    pub order: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
