@@ -25,7 +25,9 @@ fn fold(text: &str, exact: bool, mut push: impl FnMut(char)) {
             '\u{3d5}' => '\u{3c6}',
             c => c,
         };
-        if is_combining_mark(c) || matches!(c, '\u{b4}' | '\u{a8}' | '\u{2c6}' | '\u{2dc}' | '\u{af}') {
+        if is_combining_mark(c)
+            || matches!(c, '\u{b4}' | '\u{a8}' | '\u{2c6}' | '\u{2dc}' | '\u{af}')
+        {
             continue;
         }
         if exact {
@@ -179,7 +181,12 @@ mod tests {
             .map(|q| q.find(0, page))
             .unwrap_or_default()
             .iter()
-            .map(|m| page.glyphs[m.glyphs.clone()].iter().map(|g| &*g.text).collect())
+            .map(|m| {
+                page.glyphs[m.glyphs.clone()]
+                    .iter()
+                    .map(|g| &*g.text)
+                    .collect()
+            })
             .collect()
     }
 
@@ -193,7 +200,11 @@ mod tests {
 
     #[test]
     fn lines_and_hyphens_are_crossed() {
-        let page = page(&[&["a", "conver-"], &["gence", "of", "the", "well-"], &["known", "sum"]]);
+        let page = page(&[
+            &["a", "conver-"],
+            &["gence", "of", "the", "well-"],
+            &["known", "sum"],
+        ]);
         assert_eq!(found("convergence of", &page), ["conver-genceof"]);
         assert_eq!(found("well-known", &page), ["well-known"]);
         assert_eq!(found("known sum", &page), ["knownsum"]);

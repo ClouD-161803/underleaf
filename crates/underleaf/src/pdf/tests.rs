@@ -42,7 +42,11 @@ fn latexmk(folder: &Path) -> Vec<u8> {
         .current_dir(folder)
         .output()
         .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
     let bytes = std::fs::read(folder.join("main.pdf")).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
     bytes
@@ -65,7 +69,10 @@ fn paper() -> &'static Document {
     static PAPER: OnceLock<Document> = OnceLock::new();
     PAPER.get_or_init(|| {
         let folder = folder("paper");
-        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper"), &folder);
+        copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper"),
+            &folder,
+        );
         Document::from_bytes(latexmk(&folder)).unwrap()
     })
 }
@@ -89,23 +96,48 @@ fn sound(document: &Document, name: &str) {
         let size = document.page_size(page);
         let bitmap = document.render(request(page, 1.0)).wait().unwrap();
         assert_eq!(bitmap.width, size.width.ceil() as u32, "{at}");
-        assert!(bitmap.bgra.chunks_exact(4).any(|p| p[..3] != [255; 3]), "{at}");
+        assert!(
+            bitmap.bgra.chunks_exact(4).any(|p| p[..3] != [255; 3]),
+            "{at}"
+        );
         let text = document.text(page).wait().unwrap();
         for spans in [&text.lines, &text.paragraphs] {
             let ends = spans.iter().map(|s| s.end);
-            assert!(spans.iter().map(|s| s.start).eq(std::iter::once(0).chain(ends).take(spans.len())), "{at}");
+            assert!(
+                spans
+                    .iter()
+                    .map(|s| s.start)
+                    .eq(std::iter::once(0).chain(ends).take(spans.len())),
+                "{at}"
+            );
             assert_eq!(spans.last().map_or(0, |s| s.end), text.glyphs.len(), "{at}");
         }
         for word in &text.words {
-            assert!(text.lines.iter().any(|l| l.start <= word.start && word.end <= l.end), "{at}");
+            assert!(
+                text.lines
+                    .iter()
+                    .any(|l| l.start <= word.start && word.end <= l.end),
+                "{at}"
+            );
         }
-        assert!(text.words.windows(2).all(|pair| pair[0].end <= pair[1].start), "{at}");
+        assert!(
+            text.words
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start),
+            "{at}"
+        );
         let orders: HashSet<u32> = text.glyphs.iter().map(|g| g.order).collect();
         assert_eq!(orders.len(), text.glyphs.len(), "{at}");
         for figure in document.figures(page).wait().unwrap().iter() {
             let rect = figure.rect;
-            assert!(rect.x0 >= 0.0 && rect.x1 <= size.width && rect.x1 > rect.x0, "{at}");
-            assert!(rect.y0 >= 0.0 && rect.y1 <= size.height && rect.y1 > rect.y0, "{at}");
+            assert!(
+                rect.x0 >= 0.0 && rect.x1 <= size.width && rect.x1 > rect.x0,
+                "{at}"
+            );
+            assert!(
+                rect.y0 >= 0.0 && rect.y1 <= size.height && rect.y1 > rect.y0,
+                "{at}"
+            );
         }
         for glyph in &text.glyphs {
             let rect = glyph.rect;
@@ -146,9 +178,18 @@ fn a_document_is_shared_between_threads() {
 
 #[test]
 fn broken_files_are_errors() {
-    assert!(matches!(Document::from_bytes(Vec::new()), Err(Error::Invalid)));
-    assert!(matches!(Document::from_bytes(b"%PDF-1.5\n1 0 obj".to_vec()), Err(Error::Invalid)));
-    assert!(matches!(Document::open("/nonexistent.pdf"), Err(Error::Io(_))));
+    assert!(matches!(
+        Document::from_bytes(Vec::new()),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        Document::from_bytes(b"%PDF-1.5\n1 0 obj".to_vec()),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        Document::open("/nonexistent.pdf"),
+        Err(Error::Io(_))
+    ));
 }
 
 #[test]
@@ -163,9 +204,18 @@ fn pages_are_opaque_on_white() {
     assert_eq!(&bitmap.bgra[..4], [255; 4]);
     assert!(bitmap.bgra.chunks_exact(4).all(|p| p[3] == 255));
     assert!(bitmap.bgra.chunks_exact(4).any(|p| p[..3] == [0; 3]));
-    assert!(matches!(document.render(request(9, 1.0)).wait(), Err(Error::Page)));
-    assert!(matches!(document.render(request(0, 100.0)).wait(), Err(Error::Size)));
-    assert!(matches!(document.render(request(0, f32::NAN)).wait(), Err(Error::Size)));
+    assert!(matches!(
+        document.render(request(9, 1.0)).wait(),
+        Err(Error::Page)
+    ));
+    assert!(matches!(
+        document.render(request(0, 100.0)).wait(),
+        Err(Error::Size)
+    ));
+    assert!(matches!(
+        document.render(request(0, f32::NAN)).wait(),
+        Err(Error::Size)
+    ));
 }
 
 #[test]
@@ -187,13 +237,22 @@ fn a_clip_has_the_pixels_of_the_page() {
         .unwrap();
     assert!(part.rect.x0 <= clip.x0 && part.rect.y0 <= clip.y0);
     assert!(part.rect.x1 >= clip.x1 && part.rect.y1 >= clip.y1);
-    let (x, y) = ((part.rect.x0 * 3.0).round() as usize, (part.rect.y0 * 3.0).round() as usize);
+    let (x, y) = (
+        (part.rect.x0 * 3.0).round() as usize,
+        (part.rect.y0 * 3.0).round() as usize,
+    );
     let mut worst = 0;
     for row in 0..part.height as usize {
         let from = ((y + row) * whole.width as usize + x) * 4;
         let a = &whole.bgra[from..from + part.width as usize * 4];
         let b = &part.bgra[row * part.width as usize * 4..][..part.width as usize * 4];
-        worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap().max(worst);
+        worst = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap()
+            .max(worst);
     }
     assert!(worst <= 8, "{worst}");
     assert!(part.bgra.chunks_exact(4).any(|p| p[..3] == [0; 3]));
@@ -202,17 +261,36 @@ fn a_clip_has_the_pixels_of_the_page() {
 #[test]
 fn text_is_in_reading_order() {
     let text = sample().text(0).wait().unwrap();
-    let words: Vec<String> = text.words.iter().map(|w| joined(&text.glyphs[w.clone()])).collect();
+    let words: Vec<String> = text
+        .words
+        .iter()
+        .map(|w| joined(&text.glyphs[w.clone()]))
+        .collect();
     let has = |run: &[&str]| words.windows(run.len()).any(|w| w == run);
     assert!(has(&["1", "First"]), "{words:?}");
-    assert!(has(&["The", "convergence", "of", "the", "series", "is"]), "{words:?}");
+    assert!(
+        has(&["The", "convergence", "of", "the", "series", "is"]),
+        "{words:?}"
+    );
     assert!(has(&["See", "equation", "(1)."]), "{words:?}");
-    let lines: Vec<String> = text.lines.iter().map(|l| joined(&text.glyphs[l.clone()])).collect();
-    assert!(lines.iter().any(|l| l.starts_with("y=a+bc+") && l.ends_with("(1)")), "{lines:?}");
+    let lines: Vec<String> = text
+        .lines
+        .iter()
+        .map(|l| joined(&text.glyphs[l.clone()]))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("y=a+bc+") && l.ends_with("(1)")),
+        "{lines:?}"
+    );
     let last = words.iter().position(|w| w == "Last").unwrap();
     assert!(last > words.iter().position(|w| w == "series").unwrap());
     for glyph in &text.glyphs {
-        assert!(glyph.rect.x1 > glyph.rect.x0 && glyph.rect.y1 > glyph.rect.y0, "{glyph:?}");
+        assert!(
+            glyph.rect.x1 > glyph.rect.x0 && glyph.rect.y1 > glyph.rect.y0,
+            "{glyph:?}"
+        );
         assert!(glyph.size > 0.0);
     }
     let mut orders: Vec<u32> = text.glyphs.iter().map(|g| g.order).collect();
@@ -241,14 +319,22 @@ fn glyph_boxes_are_over_their_ink() {
 fn links_are_resolved() {
     let document = sample();
     let links = document.links(0).wait().unwrap();
-    assert!(links.iter().any(|l| l.target == Target::Uri("https://example.org/a".into())));
+    assert!(
+        links
+            .iter()
+            .any(|l| l.target == Target::Uri("https://example.org/a".into()))
+    );
     let text = document.text(0).wait().unwrap();
     let under = |rect: Rect| {
         let inside = |g: &&Glyph| {
             let x = (g.rect.x0 + g.rect.x1) / 2.0;
             x > rect.x0 && x < rect.x1 && g.baseline > rect.y0 && g.baseline < rect.y1 + 1.0
         };
-        text.glyphs.iter().filter(inside).map(|g| &*g.text).collect::<String>()
+        text.glyphs
+            .iter()
+            .filter(inside)
+            .map(|g| &*g.text)
+            .collect::<String>()
     };
     let last = links.iter().find(|l| under(l.rect) == "2").unwrap();
     let title = document.search("Last").wait().unwrap()[0].rects[0];
@@ -296,8 +382,14 @@ fn a_paper_is_read() {
     let document = paper();
     assert_eq!(document.page_count(), 7);
     sound(document, "paper");
-    let links: Vec<Link> = (0..7).flat_map(|p| document.links(p).wait().unwrap().to_vec()).collect();
-    assert!(links.iter().any(|l| matches!(l.target, Target::Page { .. })));
+    let links: Vec<Link> = (0..7)
+        .flat_map(|p| document.links(p).wait().unwrap().to_vec())
+        .collect();
+    assert!(
+        links
+            .iter()
+            .any(|l| matches!(l.target, Target::Page { .. }))
+    );
     assert!(links.iter().any(|l| matches!(l.target, Target::Uri(_))));
 }
 
@@ -323,12 +415,17 @@ fn assemble(objects: &[&str]) -> Vec<u8> {
     let start = out.len();
     let size = objects.len() + 1;
     out.extend(table.bytes());
-    out.extend(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").bytes());
+    out.extend(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").bytes(),
+    );
     out
 }
 
 fn stream(content: &str) -> String {
-    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+    format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    )
 }
 
 const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
@@ -336,7 +433,8 @@ const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
 #[test]
 fn a_damaged_tree_of_names_ends() {
-    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [null 9 0 R 5 0 R 6 0 R] >>";
+    let page =
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [null 9 0 R 5 0 R 6 0 R] >>";
     let bytes = assemble(&[
         "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 4 0 R >> >>",
         PAGES,
@@ -345,7 +443,11 @@ fn a_damaged_tree_of_names_ends() {
         "<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /Dest (there) >>",
         "<< /Type /Annot /Subtype /Link /Rect [30 10 40 20] /A << /S /URI /URI (https://example.org) >> >>",
     ]);
-    let links = Document::from_bytes(bytes).unwrap().links(0).wait().unwrap();
+    let links = Document::from_bytes(bytes)
+        .unwrap()
+        .links(0)
+        .wait()
+        .unwrap();
     let target = Target::Page {
         page: 0,
         x: None,
@@ -359,7 +461,13 @@ fn a_damaged_tree_of_names_ends() {
 fn outlined_text_is_read_once() {
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>";
     let content = stream("BT /F 12 Tf 2 Tr 20 100 Td (both) Tj 1 Tr 0 -20 Td (line) Tj ET");
-    let bytes = assemble(&["<< /Type /Catalog /Pages 2 0 R >>", PAGES, page, &content, FONT]);
+    let bytes = assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        PAGES,
+        page,
+        &content,
+        FONT,
+    ]);
     let text = Document::from_bytes(bytes).unwrap().text(0).wait().unwrap();
     assert_eq!(joined(&text.glyphs), "bothline");
 }
@@ -370,9 +478,15 @@ fn a_file_that_is_still_written_is_an_error() {
     assert!(Document::from_bytes(bytes.clone()).is_ok());
     for part in 1..40 {
         let cut = bytes[..bytes.len() * part / 40].to_vec();
-        assert!(matches!(Document::from_bytes(cut), Err(Error::Invalid)), "{part}");
+        assert!(
+            matches!(Document::from_bytes(cut), Err(Error::Invalid)),
+            "{part}"
+        );
     }
-    assert!(matches!(Document::from_bytes(bytes[..bytes.len() - 6].to_vec()), Err(Error::Invalid)));
+    assert!(matches!(
+        Document::from_bytes(bytes[..bytes.len() - 6].to_vec()),
+        Err(Error::Invalid)
+    ));
 }
 
 #[test]
@@ -381,14 +495,33 @@ fn a_region_is_rounded_outward_and_bounded() {
     let ask = |scale: f32, clip: [f32; 4]| {
         let [x0, y0, x1, y1] = clip;
         let clip = Some(Rect { x0, y0, x1, y1 });
-        document.render(RenderRequest { page: 0, scale, clip, ..Default::default() }).wait()
+        document
+            .render(RenderRequest {
+                page: 0,
+                scale,
+                clip,
+                ..Default::default()
+            })
+            .wait()
     };
     let rect = ask(2.0, [99.996, 0.0, 200.004, 100.0]).unwrap().rect;
     assert!(rect.x0 <= 99.996 && rect.x1 >= 200.004, "{rect:?}");
-    assert!(matches!(ask(2.0, [f32::NAN, 0.0, 10.0, 10.0]), Err(Error::Size)));
-    assert!(matches!(ask(2.0, [0.0, 0.0, f32::INFINITY, 10.0]), Err(Error::Size)));
-    assert!(matches!(ask(1e8, [100.0, 100.0, 100.00001, 100.00001]), Err(Error::Size)));
-    assert!(matches!(document.render(request(0, 20.0)).wait(), Err(Error::Size)));
+    assert!(matches!(
+        ask(2.0, [f32::NAN, 0.0, 10.0, 10.0]),
+        Err(Error::Size)
+    ));
+    assert!(matches!(
+        ask(2.0, [0.0, 0.0, f32::INFINITY, 10.0]),
+        Err(Error::Size)
+    ));
+    assert!(matches!(
+        ask(1e8, [100.0, 100.0, 100.00001, 100.00001]),
+        Err(Error::Size)
+    ));
+    assert!(matches!(
+        document.render(request(0, 20.0)).wait(),
+        Err(Error::Size)
+    ));
     let far = ask(20.0, [500.0, 700.0, 510.0, 710.0]).unwrap();
     assert_eq!((far.width, far.height), (200, 200));
 }
@@ -397,7 +530,15 @@ fn a_region_is_rounded_outward_and_bounded() {
 fn figures_are_found_with_their_labels() {
     let document = paper();
     let found: Vec<(usize, Figure)> = (0..7)
-        .flat_map(|p| document.figures(p).wait().unwrap().iter().map(|f| (p, *f)).collect::<Vec<_>>())
+        .flat_map(|p| {
+            document
+                .figures(p)
+                .wait()
+                .unwrap()
+                .iter()
+                .map(|f| (p, *f))
+                .collect::<Vec<_>>()
+        })
         .collect();
     let kinds: Vec<FigureKind> = found.iter().map(|(_, f)| f.kind).collect();
     assert_eq!(kinds, [FigureKind::Vector, FigureKind::Raster], "{found:?}");
@@ -408,7 +549,10 @@ fn figures_are_found_with_their_labels() {
             .iter()
             .find(|l| joined(&text.glyphs[(*l).clone()]).starts_with("Figure"))
             .unwrap();
-        assert!(figure.rect.y1 <= text.glyphs[caption.start].rect.y0 + 1.0, "{figure:?}");
+        assert!(
+            figure.rect.y1 <= text.glyphs[caption.start].rect.y0 + 1.0,
+            "{figure:?}"
+        );
         for glyph in &text.glyphs[..caption.start] {
             let (x, y) = ((glyph.rect.x0 + glyph.rect.x1) / 2.0, glyph.baseline);
             let rect = figure.rect;
@@ -441,7 +585,10 @@ fn tiles_meet_without_a_seam() {
         for row in 0..tile.height as usize {
             let from = ((200 + row) * whole.width as usize + x as usize) * 4;
             let part = tile.width as usize * 4;
-            let (a, b) = (&whole.bgra[from..from + part], &tile.bgra[row * part..(row + 1) * part]);
+            let (a, b) = (
+                &whole.bgra[from..from + part],
+                &tile.bgra[row * part..(row + 1) * part],
+            );
             assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 8));
         }
         covered = x + tile.width;
@@ -494,7 +641,13 @@ fn threads_end_with_the_document() {
 fn an_encrypted_file_is_named_as_such() {
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>";
     let bytes = assemble(&["<< /Type /Catalog /Pages 2 0 R >>", PAGES, page]);
-    let lock = "/Encrypt << /Filter /Standard /V 9 /R 9 /Length 128 /P 0 /O () /U () >> /ID [(a) (b)]";
-    let text = String::from_utf8(bytes).unwrap().replace("/Root 1 0 R", &format!("/Root 1 0 R {lock}"));
-    assert!(matches!(Document::from_bytes(text.into_bytes()), Err(Error::Encrypted)));
+    let lock =
+        "/Encrypt << /Filter /Standard /V 9 /R 9 /Length 128 /P 0 /O () /U () >> /ID [(a) (b)]";
+    let text = String::from_utf8(bytes)
+        .unwrap()
+        .replace("/Root 1 0 R", &format!("/Root 1 0 R {lock}"));
+    assert!(matches!(
+        Document::from_bytes(text.into_bytes()),
+        Err(Error::Encrypted)
+    ));
 }

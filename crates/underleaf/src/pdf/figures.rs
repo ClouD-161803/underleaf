@@ -184,7 +184,10 @@ impl<'a> Device<'a> for Sketch {
             return;
         }
         let flat = path.elements().len() <= 6 && straight(&(props.transform * path.clone()));
-        self.shape(props.transform.transform_rect_bbox(path.control_box()), flat);
+        self.shape(
+            props.transform.transform_rect_bbox(path.control_box()),
+            flat,
+        );
     }
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, _: &DrawMode) {

@@ -2,7 +2,9 @@ use super::{Link, Target};
 use crate::page::Rect;
 use hayro::hayro_interpret::TransformExt;
 use hayro::hayro_syntax::Pdf;
-use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, Object, Rect as Box, String as Text};
+use hayro::hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, ObjRef, Object, Rect as Box, String as Text,
+};
 use hayro::hayro_syntax::page::Page;
 use hayro::kurbo::Point;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +51,9 @@ impl Destinations {
     }
 
     fn walk(&mut self, pdf: &Pdf, node: &Dict<'_>, depth: usize, seen: &mut HashSet<(u32, i32)>) {
-        let fresh = node.obj_id().is_none_or(|id| seen.insert((id.obj_number, id.gen_number)));
+        let fresh = node
+            .obj_id()
+            .is_none_or(|id| seen.insert((id.obj_number, id.gen_number)));
         if depth > DEPTH || !fresh {
             return;
         }
@@ -94,7 +98,13 @@ impl Destinations {
         let mut rest = array.raw_iter().skip(1).map(|item| resolve(pdf, item));
         let kind = match rest.next().flatten() {
             Some(Object::Name(name)) => name,
-            _ => return Some(Target::Page { page: index, x: None, y: None }),
+            _ => {
+                return Some(Target::Page {
+                    page: index,
+                    x: None,
+                    y: None,
+                });
+            }
         };
         let numbers: Vec<Option<f64>> = rest
             .map(|item| match item {

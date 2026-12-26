@@ -279,7 +279,10 @@ fn region(size: (f32, f32), request: &RenderRequest) -> Result<(u32, u32, u32, u
     let (x0, y0, x1, y1) = match request.clip {
         None => (0.0, 0.0, width, height),
         Some(clip) => {
-            if ![clip.x0, clip.y0, clip.x1, clip.y1].iter().all(|v| v.is_finite()) {
+            if ![clip.x0, clip.y0, clip.x1, clip.y1]
+                .iter()
+                .all(|v| v.is_finite())
+            {
                 return Err(Error::Size);
             }
             let x0 = low(clip.x0).clamp(0.0, width - 1.0);
@@ -291,7 +294,9 @@ fn region(size: (f32, f32), request: &RenderRequest) -> Result<(u32, u32, u32, u
     };
     let (wide, tall) = (x1 - x0, y1 - y0);
     let side = MAX_SIDE as f64;
-    if !(wide <= side && tall <= side && wide * tall <= MAX_PIXELS as f64) || x1.max(y1) > u32::MAX as f64 {
+    if !(wide <= side && tall <= side && wide * tall <= MAX_PIXELS as f64)
+        || x1.max(y1) > u32::MAX as f64
+    {
         return Err(Error::Size);
     }
     Ok((x0 as u32, y0 as u32, wide as u32, tall as u32))
@@ -425,7 +430,12 @@ impl<'a> Device<'a> for Collector<'_> {
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
         let first = run.glyphs().first();
-        let place = first.map(|g| (run.glyphs().len(), (props.transform * g.transform()).as_coeffs()));
+        let place = first.map(|g| {
+            (
+                run.glyphs().len(),
+                (props.transform * g.transform()).as_coeffs(),
+            )
+        });
         match mode {
             DrawMode::Fill(_) => self.filled = place,
             DrawMode::Stroke(_) if self.filled.take() == place => return,
@@ -443,7 +453,8 @@ impl<'a> Device<'a> for Collector<'_> {
             let along = transform * Point::new(1000.0, 0.0) - origin;
             let up = transform * Point::new(0.0, 1000.0) - origin;
             let (em, size) = (along.hypot(), up.hypot());
-            if !(em > 0.0 && size > 0.0 && em.is_finite() && size.is_finite() && origin.is_finite()) {
+            if !(em > 0.0 && size > 0.0 && em.is_finite() && size.is_finite() && origin.is_finite())
+            {
                 continue;
             }
             let (x, y) = (origin.x as f32, origin.y as f32);
@@ -452,7 +463,9 @@ impl<'a> Device<'a> for Collector<'_> {
             }
             let size = size as f32;
             let width = advance.filter(|a| a.is_finite()).unwrap_or(0.0).abs() * em as f32 / 1000.0;
-            let ink = self.ink(glyph).map(|(top, bottom)| (top * size, bottom * size));
+            let ink = self
+                .ink(glyph)
+                .map(|(top, bottom)| (top * size, bottom * size));
             self.raws.push(Raw {
                 text: unicode(glyph),
                 x,

@@ -239,11 +239,15 @@ fn lines(raws: &[Raw]) -> Vec<Line> {
         };
         let open = |k: usize| {
             let parts = &lines[k + 1..];
-            parts.iter().all(|part| part.segments.iter().any(|s| lines[k].touches(s)))
+            parts
+                .iter()
+                .all(|part| part.segments.iter().any(|s| lines[k].touches(s)))
         };
         let near: Vec<usize> = (count.saturating_sub(6)..count)
             .rev()
-            .filter(|&k| !turned(&lines[k]) && lines[k].accepts(&segment, k + 1 == count) && open(k))
+            .filter(|&k| {
+                !turned(&lines[k]) && lines[k].accepts(&segment, k + 1 == count) && open(k)
+            })
             .collect();
         let level = near.iter().find(|&&k| lines[k].level(&segment));
         let found = level.or(near.first()).copied();
@@ -259,7 +263,10 @@ fn lines(raws: &[Raw]) -> Vec<Line> {
             let (host, part) = (&lines[home], &lines[between]);
             let em = host.size;
             let inside = part.u0 > host.u0 - 0.5 * em && part.u1 < host.u1 + 0.5 * em;
-            let touches = part.segments.iter().any(|s| s.overlap(host.top, host.bottom) > 0.15);
+            let touches = part
+                .segments
+                .iter()
+                .any(|s| s.overlap(host.top, host.bottom) > 0.15);
             if inside && touches && part.size <= host.size * 1.05 {
                 let part = lines.remove(between);
                 for segment in part.segments {
@@ -378,10 +385,7 @@ pub(super) fn layout(width: f32, height: f32, raws: &[Raw]) -> PageText {
                     Some(ink) => ink,
                     None if main => {
                         let shift = raw.v() - line.v;
-                        (
-                            ASCENT * line.size + shift,
-                            shift - DESCENT * line.size,
-                        )
+                        (ASCENT * line.size + shift, shift - DESCENT * line.size)
                     }
                     None => (ASCENT * raw.size, -DESCENT * raw.size),
                 };
@@ -456,10 +460,18 @@ mod tests {
         all(&page.lines);
         all(&page.paragraphs);
         for word in &page.words {
-            assert!(page.lines.iter().any(|l| l.start <= word.start && word.end <= l.end));
+            assert!(
+                page.lines
+                    .iter()
+                    .any(|l| l.start <= word.start && word.end <= l.end)
+            );
         }
         for line in &page.lines {
-            assert!(page.paragraphs.iter().any(|p| p.start <= line.start && line.end <= p.end));
+            assert!(
+                page.paragraphs
+                    .iter()
+                    .any(|p| p.start <= line.start && line.end <= p.end)
+            );
         }
     }
 
@@ -474,7 +486,10 @@ mod tests {
         let page = layout(600.0, 800.0, &raws);
         sound(&page);
         assert_eq!(strings(&page, &page.lines).len(), 5);
-        assert_eq!(strings(&page, &page.words)[..4], ["the", "first", "line", "second"]);
+        assert_eq!(
+            strings(&page, &page.words)[..4],
+            ["the", "first", "line", "second"]
+        );
         assert_eq!(
             strings(&page, &page.paragraphs),
             [
@@ -561,7 +576,13 @@ mod tests {
         let mut raws = Vec::new();
         for x in [70.0, 310.0] {
             for row in 0..12 {
-                raws.extend(run("some words in a column", x, 100.0 + 12.0 * row as f32, 10.0, &mut n));
+                raws.extend(run(
+                    "some words in a column",
+                    x,
+                    100.0 + 12.0 * row as f32,
+                    10.0,
+                    &mut n,
+                ));
             }
         }
         let page = layout(600.0, 800.0, &raws);
