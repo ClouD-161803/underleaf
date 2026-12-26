@@ -392,9 +392,10 @@ fn attempts(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Er
     attempt(&Job { force: true, ..job.clone() }, place, cancel)
 }
 
-fn copy_folder(from: &Path, to: &Path, cancel: &Cancel, until: Instant) -> Result<(), Error> {
+pub fn copy_folder(from: &Path, to: &Path, log: &Path, cancel: &Cancel, until: Instant) -> Result<bool, Error> {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to)?;
+    let log = File::options().create(true).append(true).open(log)?;
     let mut command = Command::new("/bin/cp");
     command.arg("-cR");
     for entry in std::fs::read_dir(from)?.flatten() {
@@ -402,38 +403,33 @@ fn copy_folder(from: &Path, to: &Path, cancel: &Cancel, until: Instant) -> Resul
             command.arg(entry.path());
         }
     }
-    command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    supervise(command, cancel, until)?;
-    Ok(())
+    command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    supervise(command, cancel, until)
 }
 
-fn works_in_place(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
-    if cancel.cancelled() {
-        return Err(Error::Cancelled);
-    }
+fn works_in_place(job: &Job, cancel: &Cancel) -> Result<Option<bool>, Error> {
     let copy = job.home.join("copy");
-    if let Err(error) = copy_folder(&job.folder, &copy, cancel, job.until) {
-        let _ = std::fs::remove_dir_all(&copy);
-        return Err(error);
+    let result = trial(job, &copy, cancel);
+    let _ = std::fs::remove_dir_all(&copy);
+    result
+}
+
+fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error> {
+    if !copy_folder(&job.folder, copy, &job.transcript, cancel, job.until)? {
+        return Ok(None);
     }
-    let source = match job.source.strip_prefix(&job.folder) {
-        Ok(rest) => copy.join(rest),
-        Err(_) => job.source.clone(),
-    };
-    let copy = real(&copy);
+    let copy = real(copy);
     let trial = Job {
+        source: job.source.file_name().map(PathBuf::from).unwrap_or(job.source.clone()),
         folder: copy.clone(),
-        source: source.file_name().map(PathBuf::from).unwrap_or(source),
         out: copy.clone(),
         force: false,
         transcript: job.home.join("copy.txt"),
         ..job.clone()
     };
     let passed = run(&trial, cancel);
-    let made = copy.join(format!("{}.pdf", job.stem)).is_file();
-    let _ = std::fs::remove_dir_all(&copy);
     let _ = std::fs::remove_file(&trial.transcript);
-    Ok(passed? && made)
+    Ok(Some(passed? && copy.join(format!("{}.pdf", job.stem)).is_file()))
 }
 
 fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -511,8 +507,10 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     let hopeful = !result.report.missing.is_empty() || !work.join(format!("{stem}.log")).is_file();
     if !result.ok && !in_place && target.figure.is_none() && hopeful && Instant::now() < job.until {
         let reason = format!("{:?}", result.report.missing);
-        if tried.as_ref() != Some(&reason) {
-            in_place = works_in_place(&job, cancel)?;
+        if tried.as_ref() != Some(&reason)
+            && let Some(works) = works_in_place(&job, cancel)?
+        {
+            in_place = works;
             tried = Some(reason);
         }
         if in_place {

@@ -725,6 +725,115 @@ fn nothing_is_deleted_in_the_folder_of_a_paper() {
 }
 
 #[test]
+fn a_fault_in_an_included_file_is_put_there() {
+    let main = "\\documentclass{article}\n\\usepackage{amsmath}\n\n\\begin{document}\n\\input{child}\n\\end{document}\n";
+    let figure = "\\documentclass{article}\n\\begin{document}\n\\begin{center}\n\\input{child}\n\\end{center}\n\\end{document}\n";
+    let cases = [
+        (main, "a\n\\begin{itemize}\n\\item b\n", 2, "\\begin{itemize}"),
+        (main, "a\n{b} c\n{\\bf d\ne\n", 3, "{"),
+        (main, "a\n\\end{itemize}\nb\n", 2, "\\end{itemize}"),
+        (figure, "a\n\\begin{itemize}\n\\item b\n", 2, "\\begin{itemize}"),
+    ];
+    let mut wrong = Vec::new();
+    for (main, child, line, token) in cases {
+        let folder = Folder::with(&[("p/main.tex", main), ("p/child.tex", child)]);
+        let outcome = run(&folder.target("p/main.tex"));
+        let right = |finding: &Finding| {
+            finding.file == folder.path("p/child.tex") && finding.line == line && finding.kind == Kind::Unbalanced
+        };
+        let named = outcome.findings.iter().any(|finding| right(finding) && marked(finding) == token);
+        if !named || !outcome.findings.first().is_some_and(right) {
+            wrong.push(format!("{line}: {:?}", outcome.findings));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_undefined_reference_is_not_hidden() {
+    let text = "\\documentclass{article}
+\\usepackage{comment}
+\\newcommand{\\axis}[1][]{}\\newenvironment{algorithm}[1][]{}{}
+\\begin{document}
+\\ref{x} \\ref{dup} \\label{dup} \\ref{lst} \\label
+{far} \\ref{far}
+\\axis[xlabel={x}, ylabel=x] %\\label{x}
+\\begin{comment}
+\\label{x}
+\\end{comment}
+\\begin{verbatim}
+\\label{x}
+\\end{verbatim}
+\\iffalse \\ifnum1=1 \\fi \\label{x} \\fi
+\\verb|\\label{x}|
+\\begin{algorithm}[caption={c},
+  label=lst]
+a
+\\end{algorithm}
+\\nope
+\\end{document}
+\\label{x}
+";
+    let folder = Folder::with(&[("p/main.tex", text)]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert_eq!(brief(&outcome), [("main.tex".into(), 20, Kind::Error), ("main.tex".into(), 5, Kind::Reference)]);
+    assert_eq!(marked(&outcome.findings[1]), "x");
+}
+
+#[test]
+fn a_label_defined_twice_on_a_line_with_its_reference() {
+    let text = "\\documentclass{article}\n\\begin{document}\n\\ref{a} \\label{a}\n\n\\label{a}\n\\begin{verbatim}\n\\label{a}\n\\end{verbatim}\n\\end{document}\n";
+    let folder = Folder::with(&[("p/main.tex", text)]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert_eq!(brief(&outcome), [("main.tex".into(), 3, Kind::Label), ("main.tex".into(), 5, Kind::Label)]);
+}
+
+#[test]
+fn a_copy_that_fails_is_no_trial() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN), ("p/a/b.tex", "b"), ("p/.git/HEAD", "")]);
+    let (cancel, until) = (Cancel::default(), Instant::now() + Duration::from_secs(60));
+    let log = folder.path("log");
+    let copied = |to: &str| super::run::copy_folder(&folder.path("p"), &folder.path(to), &log, &cancel, until).unwrap();
+    assert!(copied("to"));
+    assert_eq!(std::fs::read(folder.path("to/a/b.tex")).unwrap(), b"b");
+    assert!(!folder.path("to/.git").exists());
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
+    std::fs::set_permissions(folder.path("p/a/b.tex"), closed).unwrap();
+    assert!(!copied("again"));
+    assert!(std::fs::read_to_string(&log).unwrap().contains("b.tex"));
+}
+
+#[test]
+fn trial_in_place_reads_the_rc_above() {
+    let folder = Folder::with(&[
+        ("r/.git/HEAD", ""),
+        ("r/latexmkrc", NEEDS_ITS_FOLDER),
+        ("r/p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{made}\n\\end{document}\n"),
+    ]);
+    let outcome = run(&folder.target("r/p/main.tex"));
+    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
+}
+
+#[test]
+fn root_through_links() {
+    let folder = Folder::with(&[
+        ("p/article.tex", "\\documentclass{article}\\input{shared}"),
+        ("p/other.tex", "\\documentclass{article}\\input{shared}\\input{alias/a}"),
+        ("p/shared.tex", "x"),
+        ("p/sections/a.tex", "a"),
+        ("p/sections/b.tex", "b"),
+    ]);
+    std::os::unix::fs::symlink(folder.path("p"), folder.path("link")).unwrap();
+    std::os::unix::fs::symlink("sections", folder.path("p/alias")).unwrap();
+    assert_eq!(folder.shown("p/shared.tex", Some("link/other.tex")).unwrap(), "p/other.tex");
+    assert_eq!(folder.shown("link/shared.tex", Some("p/other.tex")).unwrap(), "link/other.tex");
+    assert_eq!(folder.root("p/sections/a.tex").unwrap(), "p/other.tex");
+    assert_eq!(folder.root("link/sections/a.tex").unwrap(), "link/other.tex");
+    assert_eq!(folder.shown("p/sections/b.tex", Some("link/other.tex")).unwrap(), "p/other.tex");
+    assert_eq!(folder.shown("p", Some("link/other.tex")).unwrap(), "p/other.tex");
+}
+
+#[test]
 fn private_papers() {
     let Some(papers) = std::env::var_os("UNDERLEAF_PAPERS").map(PathBuf::from) else { return };
     let folder = Folder::new();

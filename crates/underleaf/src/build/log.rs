@@ -1,4 +1,4 @@
-use super::source::{Cache, clean, commands, uncomment, utf16};
+use super::source::{self, Cache, clean, commands, uncomment, utf16};
 use super::{Finding, Kind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,7 @@ struct Raw {
     token: Option<String>,
     before: String,
     start: bool,
+    opened: Option<(String, u32)>,
 }
 
 impl Place {
@@ -181,17 +182,31 @@ fn is_text(path: &Path) -> bool {
 fn labels(cache: &mut Cache, place: &Place, key: &str) -> Vec<(PathBuf, u32, u32, u32)> {
     let mut out = Vec::new();
     for path in place.sources.iter().filter(|path| is_text(path)) {
-        for (index, text) in cache.lines(path).iter().enumerate() {
-            let text = uncomment(text);
-            let Some(at) = key_at(text, key) else { continue };
-            let head = text[..at].trim_end().trim_end_matches('{').trim_end();
-            if head.ends_with("label") || head.trim_end_matches('=').trim_end().ends_with("label") {
-                let (start, end) = between(text, at, at + key.len());
-                out.push((path.clone(), index as u32 + 1, start, end));
-            }
+        let live = cache.live(path);
+        let found: Vec<(usize, usize)> = source::labels(live)
+            .into_iter()
+            .filter(|(_, label)| label == key)
+            .map(|(at, _)| (live[..at].matches('\n').count(), at - live[..at].rfind('\n').map_or(0, |end| end + 1)))
+            .collect();
+        for (index, at) in found {
+            let (start, end) = between(&cache.lines(path)[index], at, at + key.len());
+            out.push((path.clone(), index as u32 + 1, start, end));
         }
     }
     out
+}
+
+fn opener(cache: &mut Cache, place: &Place, first: &Path, number: u32, token: &str, sure: bool) -> Option<PathBuf> {
+    let mut files = vec![first.to_path_buf()];
+    files.extend(place.sources.iter().filter(|path| is_text(path)).cloned());
+    let open = files.iter().find(|path| source::left_open(cache.live(path), token).contains(&number)).cloned();
+    if sure {
+        return open;
+    }
+    open.or_else(|| {
+        let index = number.max(1) as usize - 1;
+        files.into_iter().find(|path| cache.lines(path).get(index).is_some_and(|text| uncomment(text).contains(token)))
+    })
 }
 
 fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
@@ -227,7 +242,7 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
                 text = reason.trim_end_matches(')').to_string();
             }
         }
-        let mut raw = Raw { file, line: number, message: text, token: None, before: String::new(), start: false };
+        let mut raw = Raw { file, line: number, message: text, token: None, before: String::new(), start: false, opened: None };
         if let Some(found) = context.iter().find(|line| line.starts_with("l.")) {
             let rest = found[2..].trim_start_matches(|c: char| c.is_ascii_digit());
             raw.before = rest.trim().to_string();
@@ -244,6 +259,7 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         } else if let Some(at) = raw.message.find("\\begin{") {
             raw.token = raw.message[at..].find('}').map(|end| raw.message[at..=at + end].to_string());
             if let Some(from) = number_after(&raw.message, "on input line ") {
+                raw.opened = raw.token.clone().map(|token| (token, from));
                 if raw.message.contains("ended by \\end{document}") {
                     raw.line = from;
                 } else {
@@ -338,6 +354,12 @@ fn settle(cache: &mut Cache, place: &Place, raw: &Raw) -> (PathBuf, u32, u32, u3
     let mut file = raw.file.clone().unwrap_or_else(|| place.root.clone());
     let mut line = raw.line.max(1);
     let mut token = raw.token.as_deref();
+    if let Some((begin, from)) = &raw.opened {
+        let last = raw.message.contains("ended by \\end{document}");
+        if let Some(path) = opener(cache, place, &file, *from, begin, !last).filter(|path| last || *path != file) {
+            (file, line, token) = (path, *from, Some(begin.as_str()));
+        }
+    }
     if let Some(wrapper) = place.wrapper.as_ref().filter(|wrapper| wrapper.path == file) {
         if line <= wrapper.preamble {
             file = place.root.clone();
@@ -413,12 +435,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
             let Some(number) = number_after(rest, "entered at line ") else { continue };
             let open = rest.rsplit_once('(').map(|(_, open)| open.trim_end_matches(')')).unwrap_or("{");
             let token = if open == "\\begingroup" { "\\begin{" } else { open };
-            let mut files = vec![place.root.clone()];
-            files.extend(place.sources.iter().filter(|path| is_text(path)).cloned());
-            let file = files
-                .into_iter()
-                .find(|path| cache.lines(path).get(number as usize - 1).is_some_and(|text| uncomment(text).contains(token)));
-            let Some(file) = file else { continue };
+            let Some(file) = opener(&mut cache, place, &place.root, number, token, false) else { continue };
             let text = cache.lines(&file)[number as usize - 1].clone();
             let (start, end) = span(&text, Some(token), "");
             let message = lines[..index].iter().rev().find(|line| line.contains("occurred")).unwrap_or(line);

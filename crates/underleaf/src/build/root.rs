@@ -182,12 +182,20 @@ pub fn ancestors(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn choose(roots: &[PathBuf], shown: Option<&Path>) -> Option<PathBuf> {
-    let shown = shown.map(clean);
-    roots.iter().find(|root| Some(*root) == shown.as_ref()).or(roots.first()).cloned()
+    let shown = shown.map(real);
+    roots.iter().find(|root| Some(real(root)) == shown).or(roots.first()).cloned()
+}
+
+fn under(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let path = clean(path);
+    if path.starts_with(folder) {
+        return Some(path);
+    }
+    real(&path).strip_prefix(real(folder)).ok().map(|rest| folder.join(rest))
 }
 
 fn in_folder(folder: &Path, shown: Option<&Path>, depth: usize) -> Option<PathBuf> {
-    if let Some(shown) = shown.map(clean).filter(|shown| shown.starts_with(folder) && shown.is_file()) {
+    if let Some(shown) = shown.and_then(|shown| under(folder, shown)).filter(|shown| shown.is_file()) {
         return Some(shown);
     }
     if let Some(root) = defaults(folder).into_iter().next() {
@@ -229,11 +237,12 @@ pub fn find_root(path: &Path, shown: Option<&Path>) -> Option<PathBuf> {
         return Some(root);
     }
     let above = ancestors(folder);
+    let actual = real(&path);
+    let uses = |root: &PathBuf| real(root) != actual && members(root).iter().any(|member| real(member) == actual);
     let mut nearest = Vec::new();
     for folder in &above {
         let found = candidates(folder);
-        let users: Vec<PathBuf> =
-            found.iter().filter(|root| **root != path && members(root).contains(&path)).cloned().collect();
+        let users: Vec<PathBuf> = found.iter().filter(|root| uses(root)).cloned().collect();
         if !users.is_empty() {
             return choose(&users, shown);
         }
@@ -244,9 +253,11 @@ pub fn find_root(path: &Path, shown: Option<&Path>) -> Option<PathBuf> {
     if own.is_some() {
         return Some(path);
     }
-    if let Some(shown) = shown.map(clean)
-        && shown.parent().is_some_and(|folder| above.iter().any(|above| above == folder))
-    {
+    let beside = |shown: PathBuf| {
+        let mut paths = above.iter().map(|folder| folder.join(shown.file_name().unwrap_or_default()));
+        paths.find(|path| real(path) == real(&shown))
+    };
+    if let Some(shown) = shown.map(clean).and_then(beside) {
         return Some(shown);
     }
     above.iter().find_map(|folder| defaults(folder).into_iter().next()).or_else(|| choose(&nearest, shown))
