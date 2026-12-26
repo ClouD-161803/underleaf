@@ -5,6 +5,8 @@ use crate::page::{PageText, Rect};
 use super::viewport::Viewport;
 use super::{Caret, CaretRects, PageSource};
 
+const ASIDE_WEIGHT: f32 = 0.1;
+
 pub(crate) struct MotionResult {
     pub caret: Caret,
     pub desired_x: Option<f32>,
@@ -712,98 +714,71 @@ fn logical_paragraph_start(
     }
 }
 
-pub(crate) fn move_half_page(
-    caret: Caret,
-    down: bool,
-    count: usize,
+pub(crate) fn half_page_caret(
+    base: Caret,
     desired_x: Option<f32>,
-    viewport: &Viewport,
+    delta: f32,
+    before: &Viewport,
+    after: &Viewport,
     source: &impl PageSource,
-) -> Result<(MotionResult, f32), usize> {
-    let cur_pt = source.page_text(caret.page).ok_or(caret.page)?;
-    let target_x = desired_x.unwrap_or_else(|| glyph_center_x(cur_pt, caret.glyph));
-    let cur_lines = page_lines(cur_pt);
-    let cur_li = find_range_index(&cur_lines, caret.glyph).unwrap_or(0);
-    let cur_doc_y = line_doc_mid_y(viewport, caret.page, cur_pt, &cur_lines[cur_li]);
-    let win_h = if viewport.window_size().height > 0.0 {
-        viewport.window_size().height
-    } else {
-        600.0
+) -> Result<Option<MotionResult>, usize> {
+    let base_pt = source.page_text(base.page).ok_or(base.page)?;
+    let Some(last) = base_pt.glyphs.len().checked_sub(1) else {
+        return Ok(None);
     };
-    let delta = win_h * 0.5 * (count.max(1) as f32);
-    let signed_delta = if down { delta } else { -delta };
-    let target_doc_y = cur_doc_y + signed_delta;
-
-    let mut page = caret.page;
-    let mut li = cur_li;
-    let mut best = (page, li, f32::INFINITY);
-
-    if down {
-        loop {
-            let pt = source.page_text(page).ok_or(page)?;
-            let lines = page_lines(pt);
-            if li + 1 < lines.len() {
-                li += 1;
-            } else if let Some(next_p) = next_text_page(page, source)? {
-                page = next_p;
-                li = 0;
-            } else {
-                break;
-            }
-            let pt = source.page_text(page).ok_or(page)?;
-            let lines = page_lines(pt);
-            let y = line_doc_mid_y(viewport, page, pt, &lines[li]);
-            let dist = (y - target_doc_y).abs();
-            if dist < best.2 {
-                best = (page, li, dist);
-            }
-            if y >= target_doc_y {
-                break;
-            }
-        }
+    let base_glyph = base.glyph.min(last);
+    let base_x = glyph_center_x(base_pt, base_glyph);
+    let target_x = desired_x.unwrap_or(base_x);
+    let column_x = if target_x.is_finite() {
+        target_x
     } else {
-        loop {
-            if li > 0 {
-                li -= 1;
-            } else if let Some(prev_p) = prev_text_page(page, source)? {
-                page = prev_p;
-                let prev_pt = source.page_text(page).ok_or(page)?;
-                li = page_lines(prev_pt).len() - 1;
-            } else {
-                break;
+        base_x
+    };
+    let lines = page_lines(base_pt);
+    let Some(line) = find_range_index(&lines, base_glyph).map(|i| &lines[i]) else {
+        return Ok(None);
+    };
+    let target_y = line_doc_mid_y(before, base.page, base_pt, line) + delta;
+    let top = after.scroll().1;
+    let bottom = top + after.window_size().height;
+
+    let mut best: Option<(Caret, bool, f32)> = None;
+    for visible in after.visible() {
+        let page = visible.page;
+        if page >= source.page_count() {
+            break;
+        }
+        let pt = source.page_text(page).ok_or(page)?;
+        let page_top = after.page_doc_top(page).unwrap_or(0.0);
+        for line in page_lines(pt) {
+            let Some(r) = range_rect(pt, &line) else {
+                continue;
+            };
+            let y0 = page_top + r.y0 * after.scale();
+            let y1 = page_top + r.y1 * after.scale();
+            if y1 <= top || y0 >= bottom {
+                continue;
             }
-            let pt = source.page_text(page).ok_or(page)?;
-            let lines = page_lines(pt);
-            let y = line_doc_mid_y(viewport, page, pt, &lines[li]);
-            let dist = (y - target_doc_y).abs();
-            if dist < best.2 {
-                best = (page, li, dist);
-            }
-            if y <= target_doc_y {
-                break;
+            let cut = y0 < top || y1 > bottom;
+            let aside = axis_distance(column_x, r.x0, r.x1) * after.scale();
+            let distance = ((y0 + y1) * 0.5 - target_y).abs() + aside * ASIDE_WEIGHT;
+            let better = best.is_none_or(|(_, best_cut, best_distance)| {
+                (cut, distance) < (best_cut, best_distance)
+            });
+            if better {
+                let glyph = if target_x == f32::INFINITY {
+                    line.end - 1
+                } else {
+                    nearest_glyph_in_line(pt, &line, target_x, None).unwrap_or(line.start)
+                };
+                best = Some((Caret { page, glyph }, cut, distance));
             }
         }
     }
-
-    let (dest_page, dest_li, _) = best;
-    let dest_pt = source.page_text(dest_page).ok_or(dest_page)?;
-    let dest_lines = page_lines(dest_pt);
-    let line = &dest_lines[dest_li];
-    let glyph = if target_x.is_infinite() && target_x.is_sign_positive() {
-        line.end - 1
-    } else {
-        nearest_glyph_in_line(dest_pt, line, target_x, None).unwrap_or(line.start)
-    };
-    Ok((
-        MotionResult {
-            caret: Caret {
-                page: dest_page,
-                glyph,
-            },
-            desired_x: Some(target_x),
-        },
-        signed_delta,
-    ))
+    Ok(best.map(|(caret, _, _)| MotionResult {
+        caret,
+        desired_x: Some(target_x),
+    }))
 }
 
 pub(crate) fn half_page_delta(viewport: &Viewport, down: bool, count: usize) -> f32 {

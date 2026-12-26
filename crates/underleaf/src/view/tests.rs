@@ -2052,6 +2052,154 @@ fn place_after_a_jump_to_a_page_is_the_top_of_that_page() {
     }
 }
 
+fn zoomed(doc: &[PageText], zoom: f32, scroll: f32) -> View {
+    let mut view = View::new(sizes_of(doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    let scale = view.viewport().scale();
+    view.viewport_mut().zoom_at(zoom / scale, 0.0, 0.0);
+    view.viewport_mut().scroll_to(300.0, scroll);
+    view
+}
+
+fn body_lines(y0: f32, count: usize) -> Vec<LineSpec<'static>> {
+    (0..count)
+        .map(|i| {
+            line(
+                200.0,
+                y0 + i as f32 * 14.0,
+                &["half", "a", "window", "of", "lines"],
+            )
+        })
+        .collect()
+}
+
+fn caret_window_y(view: &View, doc: &[PageText]) -> (f32, f32) {
+    let caret = view.caret().unwrap();
+    let rect = doc[caret.page].glyphs[caret.glyph].rect;
+    let win = view.viewport().rect_to_window(caret.page, rect).unwrap();
+    (win.y0, win.y1)
+}
+
+#[test]
+fn half_pages_pass_a_figure_page_without_a_leap() {
+    let doc = vec![
+        build_page(612.0, 792.0, &[&body_lines(60.0, 49)]),
+        empty_page(612.0, 792.0),
+        build_page(612.0, 792.0, &[&body_lines(60.0, 49)]),
+    ];
+    let mut view = zoomed(&doc, 2.0, 1000.0);
+    let last = Caret {
+        page: 0,
+        glyph: doc[0].lines[48].start,
+    };
+    view.set_caret(last, &doc);
+    let mut scroll = 1000.0;
+    for step in 1..=9 {
+        assert_eq!(view.run(Command::HalfPageDown, &doc), CommandOutcome::Done);
+        scroll += 300.0;
+        assert_close(view.viewport().scroll().1, scroll, 0.1);
+        if (2..=5).contains(&step) {
+            assert_eq!(view.caret().unwrap().page, 0, "step {step}");
+        } else {
+            let (y0, y1) = caret_window_y(&view, &doc);
+            assert!(y0 >= -0.1 && y1 <= 600.1, "step {step}: {y0}..{y1}");
+        }
+    }
+    assert_eq!(view.caret().unwrap().page, 2);
+    for step in 1..=9 {
+        assert_eq!(view.run(Command::HalfPageUp, &doc), CommandOutcome::Done);
+        scroll -= 300.0;
+        assert_close(view.viewport().scroll().1, scroll, 0.1);
+        assert!(view.caret().is_some(), "step {step}");
+    }
+    assert_eq!(view.caret().unwrap().page, 0);
+}
+
+#[test]
+fn half_pages_pass_a_tall_figure_inside_a_page() {
+    let mut lines = body_lines(60.0, 5);
+    lines.extend(body_lines(620.0, 8));
+    let doc = vec![build_page(612.0, 792.0, &[&lines])];
+    let mut view = zoomed(&doc, 2.0, 0.0);
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    for scroll in [300.0, 600.0, 900.0, 1008.0] {
+        view.run(Command::HalfPageDown, &doc);
+        assert_close(view.viewport().scroll().1, scroll, 0.1);
+    }
+    let (y0, y1) = caret_window_y(&view, &doc);
+    assert!(y0 >= 0.0 && y1 <= 600.0);
+    for scroll in [708.0, 408.0, 108.0, 0.0] {
+        view.run(Command::HalfPageUp, &doc);
+        assert_close(view.viewport().scroll().1, scroll, 0.1);
+    }
+    let (y0, y1) = caret_window_y(&view, &doc);
+    assert!(y0 >= 0.0 && y1 <= 600.0);
+}
+
+#[test]
+fn half_page_waits_for_the_page_that_comes_into_view() {
+    let doc = vec![
+        build_page(612.0, 792.0, &[&body_lines(60.0, 49)]),
+        build_page(612.0, 792.0, &[&body_lines(60.0, 49)]),
+    ];
+    let mut partial = vec![Some(doc[0].clone()), None];
+    let mut view = zoomed(&doc, 2.0, 900.0);
+    let from = Caret {
+        page: 0,
+        glyph: doc[0].lines[40].start,
+    };
+    view.set_caret(from, &partial);
+    view.push_digit(2);
+    assert_eq!(
+        view.run(Command::HalfPageDown, &partial),
+        CommandOutcome::NeedPage(1)
+    );
+    assert_eq!(view.caret(), Some(from));
+    assert_eq!(view.pending_count(), Some(2));
+    assert_close(view.viewport().scroll().1, 900.0, 0.1);
+    partial[1] = Some(doc[1].clone());
+    assert_eq!(
+        view.run(Command::HalfPageDown, &partial),
+        CommandOutcome::Done
+    );
+    assert_close(view.viewport().scroll().1, 1500.0, 0.1);
+    assert_eq!(view.caret().unwrap().page, 1);
+}
+
+#[test]
+fn half_page_keeps_the_column_of_the_caret() {
+    let column = |x: f32, shift: f32| -> Vec<LineSpec<'static>> {
+        (0..50)
+            .map(|i| line(x, 60.0 + shift + i as f32 * 14.0, &["column", "of", "text"]))
+            .collect()
+    };
+    let doc = vec![build_page(
+        612.0,
+        792.0,
+        &[&column(54.0, 5.0), &column(318.0, 0.0)],
+    )];
+    for li in [3, 53] {
+        let mut view = zoomed(&doc, 1.0, 0.0);
+        view.viewport_mut().set_window(800.0, 400.0);
+        view.set_caret(
+            Caret {
+                page: 0,
+                glyph: doc[0].lines[li].start + 4,
+            },
+            &doc,
+        );
+        view.run(Command::HalfPageDown, &doc);
+        let glyph = view.caret().unwrap().glyph;
+        let now = doc[0]
+            .lines
+            .iter()
+            .position(|l| l.contains(&glyph))
+            .unwrap();
+        assert_eq!(now / 50, li / 50);
+        assert!(now > li + 10);
+    }
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,

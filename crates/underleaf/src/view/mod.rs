@@ -566,40 +566,42 @@ impl View {
         count: usize,
         source: &impl PageSource,
     ) -> CommandOutcome {
-        let (base, desired_x) = match self.caret {
-            Some(c)
-                if c.page < source.page_count()
-                    && motion::caret_is_visible(c, &self.viewport, source) =>
-            {
-                match motion::ensure_caret(Some(c), &self.viewport, source) {
-                    Ok(Some(valid)) => (valid, self.desired_x),
-                    Ok(None) => return CommandOutcome::Done,
-                    Err(missing) => return CommandOutcome::NeedPage(missing),
-                }
-            }
-            _ => match motion::visible_caret(&self.viewport, source) {
-                Ok(Some(vis)) => (vis, None),
-                Ok(None) => {
-                    let dy = motion::half_page_delta(&self.viewport, down, count);
-                    self.viewport.scroll_by(0.0, dy);
-                    if let Ok(Some(vis)) = motion::visible_caret(&self.viewport, source) {
-                        self.caret = Some(vis);
-                        if let Some(pt) = source.page_text(vis.page) {
-                            self.desired_x = Some(motion::glyph_center_x(pt, vis.glyph));
-                        }
-                    }
-                    return CommandOutcome::Done;
-                }
+        let before = &self.viewport;
+        let mut after = before.clone();
+        let delta = motion::half_page_delta(before, down, count);
+        after.scroll_by(0.0, delta);
+
+        let caret = self
+            .caret
+            .filter(|c| c.page < source.page_count())
+            .filter(|&c| motion::caret_is_visible(c, before, source));
+        let base = match caret {
+            Some(c) => Some((c, self.desired_x)),
+            None => match motion::visible_caret(before, source) {
+                Ok(found) => found.map(|c| (c, None)),
                 Err(missing) => return CommandOutcome::NeedPage(missing),
             },
         };
-
-        match motion::move_half_page(base, down, count, desired_x, &self.viewport, source) {
-            Ok((res, dy)) => {
-                self.viewport.scroll_by(0.0, dy);
-                self.caret = Some(res.caret);
-                self.desired_x = res.desired_x;
-                self.reveal_caret(source);
+        let moved = match base {
+            Some((base, desired_x)) => {
+                motion::half_page_caret(base, desired_x, delta, before, &after, source)
+            }
+            None => motion::visible_caret(&after, source).map(|found| {
+                found.map(|caret| motion::MotionResult {
+                    caret,
+                    desired_x: source
+                        .page_text(caret.page)
+                        .map(|pt| motion::glyph_center_x(pt, caret.glyph)),
+                })
+            }),
+        };
+        match moved {
+            Ok(moved) => {
+                self.viewport = after;
+                if let Some(moved) = moved {
+                    self.caret = Some(moved.caret);
+                    self.desired_x = moved.desired_x;
+                }
                 CommandOutcome::Done
             }
             Err(missing) => CommandOutcome::NeedPage(missing),
