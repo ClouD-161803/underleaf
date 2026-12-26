@@ -1,0 +1,38 @@
+\section{Rotating Shallow-Water Dynamics}\label{sec:dynamics}
+
+Because ocean depths $D \approx 4\,\mathrm{km}$ are tiny compared to tidal wavelengths of thousands of kilometers, tidal currents behave as long hydrostatic gravity waves. In a locally tangent Cartesian coordinate frame $(x, y)$ pointing east and north, with depth-averaged velocity components $(u, v)$ and free-surface displacement $\eta$, the linearized Laplace tidal equations~\cite{laplace1799mecanique,lamb1932hydrodynamics} read
+\begin{align}
+\frac{\partial u}{\partial t} - f v + g \frac{\partial \eta}{\partial x} &= g \frac{\partial \eta_{\mathrm{eq}}}{\partial x} - \frac{\tau_{bx}}{\rho D}, \label{eq:mom-x} \\
+\frac{\partial v}{\partial t} + f u + g \frac{\partial \eta}{\partial y} &= g \frac{\partial \eta_{\mathrm{eq}}}{\partial y} - \frac{\tau_{by}}{\rho D}, \label{eq:mom-y} \\
+\frac{\partial \eta}{\partial t} + \frac{\partial (D u)}{\partial x} + \frac{\partial (D v)}{\partial y} &= 0, \label{eq:continuity}
+\end{align}
+where $f = 2\Omega \sin\phi$ is the Coriolis parameter, $\rho$ is seawater density, $\eta_{\mathrm{eq}}$ is the equilibrium elevation from Equation~\eqref{eq:equilibrium-tide}, and $(\tau_{bx}, \tau_{by})$ is the bottom stress vector.
+
+For a single harmonic constituent of angular frequency $\omega$ over a basin of uniform depth $D$ with linear friction coefficient $\gamma$, we write $(u, v, \eta) = \operatorname{Re}\bigl\{(\hat{u}, \hat{v}, \hat{\eta}) e^{-i\omega t}\bigr\}$. Assuming plane-wave spatial dependence $e^{i(k_x x + k_y y)}$, Equations~\eqref{eq:mom-x}--\eqref{eq:continuity} reduce to the algebraic system
+\begin{equation}\label{eq:matrix-system}
+\begin{pmatrix}
+\gamma - i\omega & -f & i g k_x \\
+f & \gamma - i\omega & i g k_y \\
+i D k_x & i D k_y & -i\omega
+\end{pmatrix}
+\begin{pmatrix}
+\hat{u} \\
+\hat{v} \\
+\hat{\eta}
+\end{pmatrix}
+=
+\begin{pmatrix}
+i g k_x \hat{\eta}_{\mathrm{eq}} \\
+i g k_y \hat{\eta}_{\mathrm{eq}} \\
+0
+\end{pmatrix}.
+\end{equation}
+In the unforced, frictionless limit ($\gamma = 0$ and $\hat{\eta}_{\mathrm{eq}} = 0$), setting the determinant of the $3 \times 3$ matrix in Equation~\eqref{eq:matrix-system} to zero yields the dispersion relation for inertia--gravity waves, also known as Poincaré waves:
+\begin{equation}\label{eq:poincare-disp}
+\omega^2 = f^2 + g D \bigl(k_x^2 + k_y^2\bigr).
+\end{equation}
+Equation~\eqref{eq:poincare-disp} shows that free Poincaré waves propagate only at super-inertial frequencies $\omega > |f|$. Along a coastal boundary where the normal velocity vanishes, the system also supports a trapped Kelvin wave that propagates cyclonically around the basin at the non-rotating gravity wave speed $c = \sqrt{g D}$, decaying offshore over the Rossby deformation radius $R_d = c / |f|$~\cite{pugh1987tides}.
+
+When tidal waves enter shallow continental shelves and estuaries, two additional effects become important. First, the quadratic bottom stress $\boldsymbol{\tau}_b = \rho C_d |\mathbf{u}| \mathbf{u}$ and the nonlinear advection terms $(\mathbf{u} \cdot \nabla)\mathbf{u}$ generate compound tides and higher harmonics such as the quarter-diurnal $M_4$ listed in Table~\ref{tab:constituents}. Second, slowly modulated surface wave packets riding on tidal currents evolve according to a weakly nonlinear dispersive envelope equation closely related to the cubic Schrödinger equation, in which phase speed shifts interact with ambient current shear.
+
+In an idealized uniform channel, an affine transformation of the horizontal coordinates maps an oblique coastline onto a standard boundary-aligned grid, simplifying both analytical reflection solutions and finite-difference discretizations. Real ocean basins, however, contain midocean ridges, continental slopes, and narrow straits that scatter barotropic tidal energy into internal tides and dissipate roughly $3.5\,\mathrm{TW}$ globally.

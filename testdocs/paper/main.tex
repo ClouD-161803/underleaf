@@ -1,0 +1,38 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=teal!70!black,urlcolor=blue!70!black]{hyperref}
+
+\title{Harmonic Analysis and Hydrodynamics of Ocean Tides}
+\author{Underleaf Public Test Corpus}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We present a self-contained overview of the equilibrium potential, harmonic decomposition, and rotating shallow-water dynamics of ocean tides. Starting from the differential gravitational acceleration of the Moon and the Sun, we derive the principal semidiurnal and diurnal constituents, formulate the linearized Laplace tidal equations in matrix form, and describe least-squares spectral estimation from coastal tide-gauge records. The discussion combines analytical expressions, tabulated constituent parameters, geometric diagrams, and practical considerations for long-term sea-level observation.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+\input{sections/introduction}
+\input{sections/equilibrium}
+\input{sections/harmonics}
+\input{sections/dynamics}
+\input{sections/observations}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

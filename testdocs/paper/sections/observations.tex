@@ -1,0 +1,26 @@
+\section{Coastal Observations and Estimation}\label{sec:observations}
+
+Extracting accurate harmonic constants $(H_k, g_k)$ from real coastal gauges requires careful quality control and statistical estimation. Given a time series of $N$ sea-level observations $y(t_j)$ measured relative to a fixed chart datum, one rewrites the harmonic model in Equation~\eqref{eq:harmonic-sum} as a linear regression in the unknown cosine and sine amplitudes $a_k = H_k \cos g_k$ and $b_k = H_k \sin g_k$. Minimizing the sum of squared residuals
+\begin{equation}\label{eq:lsq}
+J(z_0, \mathbf{a}, \mathbf{b}) = \sum_{j=1}^{N} \left[ y(t_j) - z_0 - \sum_{k=1}^{K} \bigl( a_k \cos(\omega_k t_j) + b_k \sin(\omega_k t_j) \bigr) \right]^2
+\end{equation}
+leads to a symmetric positive-definite normal system of dimension $2K + 1$, provided that every included pair of constituents satisfies the Rayleigh separation criterion in Equation~\eqref{eq:rayleigh}.
+
+Long-term coastal monitoring programs operate across decades so that slow variations in mean sea level $z_0$ can be separated from the $18.61$-year lunar nodal cycle and seasonal steric expansion. At a typical harbor station, an acoustic or radar sensor mounted inside a stilling well samples the water surface at one-second intervals and averages those readings over six minutes to suppress short-period wind chop while preserving shallow-water tidal asymmetry and harbor seiches. Technicians regularly level the sensor zero against a network of land-based brass benchmarks drilled into bedrock, ensuring that vertical land motion or pier settlement does not masquerade as a secular sea-level trend over multi-decadal records. During meteorological storms, barometric pressure drops and onshore winds produce a non-tidal residual, known as a storm surge, which appears clearly once the astronomical tide predicted by Equation~\eqref{eq:harmonic-sum} is subtracted from the measured hydrograph. Archiving both the raw observations and the verified harmonic constants in standardized formats allows researchers, coastal engineers, and port authorities to compare stations across ocean basins, validate global hydrodynamic models based on Equations~\eqref{eq:mom-x}--\eqref{eq:continuity}, and plan resilient coastal infrastructure for future high-tide flooding events.\footnote{Publicly archived station records and harmonic constants for United States coastal gauges are maintained at \url{https://tidesandcurrents.noaa.gov/}.}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/photo.jpg}
+\caption{Low-tide coastal flat at twilight. As the ebbing tide exposes wet intertidal sand, shallow water ripples and fine-grained reflections highlight the gentle slope that governs nearshore friction and flood--ebb asymmetry.}
+\label{fig:photo}
+\end{figure}
+
+In intertidal zones such as the gently sloping beach depicted in Figure~\ref{fig:photo}, wetting and drying of the sand flats modifies both the effective basin area and the local dissipation rate. Routine tidal analysis at such sites follows four standard steps:
+\begin{enumerate}
+\item Verify station timestamps in Coordinated Universal Time and flag isolated spikes or datum offsets against neighboring gauges.
+\item Select the set of resolvable constituents from Table~\ref{tab:constituents} using Equation~\eqref{eq:rayleigh} for the available record length $T$.
+\item Solve the least-squares problem in Equation~\eqref{eq:lsq} and apply astronomical equilibrium arguments $(V_k, f_k, u_k)$ to obtain Greenwich phases $g_k$.
+\item Inspect the residual series $r(t_j) = y(t_j) - \hat{\eta}(t_j)$ for meteorological surges, unmodeled overtides, or slow drift in $z_0$.
+\end{enumerate}
+
+A fuller account of the astronomical potential is given in \hyperref[sec:equilibrium]{Section~\ref{sec:equilibrium}}, while the governing shallow-water balance is summarized in \hyperref[sec:dynamics]{Section~\ref{sec:dynamics}}. Together, the equilibrium expansion~\cite{doodson1921harmonic}, hydrodynamic theory~\cite{laplace1799mecanique,lamb1932hydrodynamics}, spectral methods~\cite{shannon1948mathematical,cooley1965algorithm}, and disciplined documentation~\cite{knuth1984texbook,lamport1994latex} form a coherent foundation for modern tidal science~\cite{pugh1987tides}.

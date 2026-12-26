@@ -1,0 +1,36 @@
+\section{Equilibrium Tidal Potential}\label{sec:equilibrium}
+
+Consider a fluid parcel of unit mass located on the surface of a spherical Earth of mean radius $a$, at geocentric angle $\psi$ measured from the sublunar point. Let $M_{\mathrm{m}}$ denote the mass of the Moon, $G$ the universal gravitational constant, and $r_{\mathrm{m}}$ the instantaneous Earth--Moon center-to-center distance. The distance $d$ between the fluid parcel and the center of the Moon satisfies the law of cosines, $d^2 = r_{\mathrm{m}}^2 + a^2 - 2 a r_{\mathrm{m}} \cos\psi$.
+
+Subtracting the uniform orbital acceleration of the Earth's center of mass from the local lunar gravitational acceleration yields the tide-generating potential $V_{\mathrm{m}}(\psi)$. Expanding $1/d$ in Legendre polynomials $P_n(\cos\psi)$ in powers of the small ratio $a/r_{\mathrm{m}} \approx 1/60$ gives
+\begin{equation}\label{eq:potential-series}
+V_{\mathrm{m}}(\psi) = -\frac{G M_{\mathrm{m}}}{r_{\mathrm{m}}} \sum_{n=2}^{\infty} \left(\frac{a}{r_{\mathrm{m}}}\right)^{n} P_n(\cos\psi),
+\end{equation}
+where the $n = 0$ constant term produces no force and the $n = 1$ dipole term cancels the translational acceleration of the Earth in its orbit~\cite{lamb1932hydrodynamics}. Because $(a/r_{\mathrm{m}})^3$ is smaller than $(a/r_{\mathrm{m}})^2$ by roughly a factor of sixty, the quadrupole term $P_2(\cos\psi) = \frac{1}{2}(3\cos^2\psi - 1)$ accounts for almost all of the lunar tidal forcing.
+
+If the ocean responded instantaneously to $V_{\mathrm{m}}$ without inertia or continents, the free-surface elevation $\eta_{\mathrm{eq}}$ above the undisturbed geoid would balance the potential against local surface gravity $g$:
+\begin{equation}\label{eq:equilibrium-tide}
+\eta_{\mathrm{eq}}(\psi) = -\frac{V_{\mathrm{m}}(\psi)}{g} \approx \frac{3}{4} \frac{M_{\mathrm{m}}}{M_{\mathrm{e}}} \frac{a^4}{r_{\mathrm{m}}^3} \left(\cos 2\psi + \frac{1}{3}\right),
+\end{equation}
+where $M_{\mathrm{e}}$ is the mass of the Earth. Evaluating Equation~\eqref{eq:equilibrium-tide} for the mean lunar distance gives a peak-to-trough lunar equilibrium range of roughly $0.54\,\mathrm{m}$. The corresponding solar tide is smaller by the factor $(M_{\mathrm{s}}/M_{\mathrm{m}})(r_{\mathrm{m}}/r_{\mathrm{s}})^3 \approx 0.46$, even though the Sun's total gravitational pull on the Earth is nearly two hundred times stronger than that of the Moon.\footnote{This contrast arises because the tidal acceleration scales as the inverse cube of distance, $r^{-3}$, rather than the inverse square $r^{-2}$ of the total gravitational force.}
+
+\begin{figure}[t]
+\centering
+\input{figures/diagram}
+\caption{Equilibrium tidal geometry in the equatorial plane. The differential gravitational field of the Moon creates symmetric sublunar and antipodal bulges on the fluid envelope, while the horizontal tractive force drives water parcels toward the line of centers.}
+\label{fig:diagram}
+\end{figure}
+
+Figure~\ref{fig:diagram} illustrates how the quadrupole potential in Equation~\eqref{eq:potential-series} produces two opposing bulges along the Earth--Moon axis. As the Earth rotates beneath this potential field with sidereal angular rate $\Omega$, a fixed coastal observer passes through both bulges in one lunar day of $24\,\mathrm{h}\,50\,\mathrm{min}$. When the Moon and Sun are aligned at new or full moon, their equilibrium bulges reinforce to form spring tides; at quadrature, they partially cancel to produce neap tides.
+
+To express the angle $\psi$ in geographic coordinates, let $\phi$ be the observer's latitude, $\delta_{\mathrm{m}}$ the lunar declination, and $H_{\mathrm{m}}$ the local lunar hour angle. Spherical trigonometry relates these angles through
+\begin{equation}\label{eq:spherical-cosine}
+\cos\psi = \sin\phi \sin\delta_{\mathrm{m}} + \cos\phi \cos\delta_{\mathrm{m}} \cos H_{\mathrm{m}}.
+\end{equation}
+Substituting Equation~\eqref{eq:spherical-cosine} into the quadrupole term of Equation~\eqref{eq:equilibrium-tide} separates the forcing into three distinct species~\cite{pugh1987tides}:
+\begin{itemize}
+\item A long-period species proportional to $(1 - 3\sin^2\phi)(1 - 3\sin^2\delta_{\mathrm{m}})$, which varies slowly over fortnightly, monthly, and semiannual cycles without depending on longitude.
+\item A diurnal species proportional to $\sin 2\phi \sin 2\delta_{\mathrm{m}} \cos H_{\mathrm{m}}$, which vanishes at the equator and poles and reaches maximum amplitude at mid-latitudes when the lunar declination is large.
+\item A semidiurnal species proportional to $\cos^2\phi \cos^2\delta_{\mathrm{m}} \cos 2H_{\mathrm{m}}$, which attains its peak along the equator and completes two full cycles per lunar day.
+\end{itemize}
+This geometric decomposition explains why mid-latitude ports often display strong diurnal inequality, where the two high waters of a single day differ noticeably in height.
