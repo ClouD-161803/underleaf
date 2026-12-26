@@ -160,6 +160,12 @@ impl SyncTex {
             }
         }
         for (tag, path) in &inputs {
+            if let ("toc", Some(text)) = (extension(path), texts.get(path)) {
+                let lines = heading_lines(text, &sources, &macros, &labels);
+                files.insert(*tag, File::Contents(lines));
+            }
+        }
+        for (tag, path) in &inputs {
             if extension(path) != "bbl" {
                 continue;
             }
@@ -320,9 +326,9 @@ impl SyncTex {
                 let indent = (start.len() - start.trim_start().len()) as u32;
                 Some(self.origin(*index, offset + indent, Precision::Line, roots))
             }
-            File::Bibliography(lines) => {
+            File::Bibliography(lines) | File::Contents(lines) => {
                 let (source, start, end) = *lines.get(hint.high as usize)?;
-                let atom = self.sources[source].atoms.get(start as usize);
+                let atom = self.sources.get(source)?.atoms.get(start as usize);
                 let atom = atom.filter(|_| end > start)?;
                 Some(self.origin(source, atom.start, Precision::Line, roots))
             }
@@ -584,6 +590,31 @@ fn under(text: &PageText, map: &PageMap, x: f32, y: f32) -> Option<(usize, f32)>
     let rect = &text.glyphs[index].rect;
     let share = (x - rect.x0) / (rect.x1 - rect.x0).max(0.01);
     Some((index, share.clamp(0.0, 0.999)))
+}
+
+fn heading_lines(
+    text: &str,
+    sources: &[Text],
+    macros: &Macros,
+    labels: &Labels,
+) -> Vec<(usize, u32, u32)> {
+    let mut headings: Vec<(String, (usize, u32, u32))> = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        for (start, end) in source.headings() {
+            let title = source.atoms[start as usize..end as usize].iter();
+            headings.push((title.map(|atom| atom.ch).collect(), (index, start, end)));
+        }
+    }
+    text.lines()
+        .map(|line| {
+            let title = source::entry_title(line)?;
+            let title = Text::new(PathBuf::new(), Style::Tex, title, macros, labels);
+            let title: String = title.atoms.iter().map(|atom| atom.ch).collect();
+            let at = headings.iter().position(|(other, _)| *other == title)?;
+            Some(headings.remove(at).1)
+        })
+        .map(Option::unwrap_or_default)
+        .collect()
 }
 
 fn spell(path: &Path, roots: &[PathBuf]) -> PathBuf {

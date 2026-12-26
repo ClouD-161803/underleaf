@@ -678,9 +678,23 @@ fn a_build_that_hangs_is_stopped() {
     assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
     assert!(!outcome.ok && !outcome.in_place && outcome.pdf.is_none() && outcome.log.is_file(), "{outcome:?}");
     assert!(is_gone(group(&folder)));
-    assert!(!target.building() && !target.stale());
+    assert!(!target.building());
+    assert!(!target.stale());
     folder.write("p/latexmkrc", "");
     assert!(run(&target).ok);
+}
+
+#[test]
+fn a_copy_of_the_lock_does_not_outlive_a_build() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let target = folder.target("p/main.tex");
+    std::fs::create_dir_all(target.folder()).unwrap();
+    let held = super::run::lock(&target, &Cancel::default()).unwrap();
+    let copy = held.0.try_clone().unwrap();
+    assert!(target.building());
+    drop(held);
+    assert!(!target.building());
+    drop(copy);
 }
 
 #[test]
