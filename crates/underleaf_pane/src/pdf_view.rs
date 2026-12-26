@@ -251,11 +251,15 @@ impl PdfView {
         text: Arc<PageText>,
         revision: usize,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if self.paper.read(cx).revision() != Some(revision) {
+            return false;
+        }
         if let Some(slot) = self.texts.0.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
         self.arrive(spot, cx);
+        true
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
@@ -883,9 +887,23 @@ impl PdfView {
     }
 
     fn jump(&mut self, _: &Jump, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(caret) = self.view.caret() {
-            self.jump_from(caret.page, At::Glyph(caret.glyph), window, cx);
-        }
+        let Some(caret) = self.view.caret() else {
+            return;
+        };
+        let known = self.texts.0.get(caret.page).and_then(Option::as_ref);
+        let at = match known {
+            Some(known) if self.paper.read(cx).revision() != Some(known.revision) => {
+                let Some(glyph) = known.text.glyphs.get(caret.glyph) else {
+                    return;
+                };
+                At::Point {
+                    x: (glyph.rect.x0 + glyph.rect.x1) / 2.0,
+                    y: (glyph.rect.y0 + glyph.rect.y1) / 2.0,
+                }
+            }
+            _ => At::Glyph(caret.glyph),
+        };
+        self.jump_from(caret.page, at, window, cx);
     }
 
     fn jump_from(&mut self, page: usize, at: At, window: &mut Window, cx: &mut Context<Self>) {

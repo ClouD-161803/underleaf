@@ -15,7 +15,10 @@ use gpui::{
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
-use underleaf::build::{Finding, Kind};
+use underleaf::{
+    build::{Finding, Kind},
+    synctex::Position,
+};
 use workspace::{AppState, ItemHandle as _, MultiWorkspace, Workspace};
 
 use crate::{
@@ -498,6 +501,19 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
     wait(cx, |cx| state(cx) == (BuildState::Ready, 2)).await;
     assert_eq!(errors(cx), 0);
+    let position = Position {
+        line: text.lines().position(|line| line == "\\maketitle").unwrap() as u32,
+        column: 3,
+    };
+    let spot = paper.read_with(cx, |paper, cx| {
+        paper.forward(root.clone(), position, None, None, cx)
+    });
+    let (spot, page, revision) = spot.await.unwrap();
+    view.update(cx, |view, cx| {
+        assert!(!view.show(spot, page.clone(), revision - 1, cx));
+        assert!(view.caret_text().is_none());
+        assert!(view.show(spot, page, revision, cx));
+    });
     std::fs::write(&root, text.replace("\\maketitle", "\\maketitl")).unwrap();
     wait(cx, |cx| state(cx).0 == BuildState::Failed).await;
     assert_eq!(state(cx), (BuildState::Failed, 2));

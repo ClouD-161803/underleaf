@@ -368,6 +368,10 @@ impl Paper {
         }
     }
 
+    pub fn revision(&self) -> Option<usize> {
+        self.pdf.as_ref().map(|pdf| pdf.revision)
+    }
+
     pub fn forward(
         &self,
         path: PathBuf,

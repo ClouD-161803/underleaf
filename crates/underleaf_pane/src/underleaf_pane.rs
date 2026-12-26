@@ -432,19 +432,33 @@ fn jump_to_pdf(
         })?;
         let paper = view.read_with(cx, |view, _| view.paper().clone());
         paper.update(cx, |paper, _| paper.loaded()).await.ok();
-        let spot = view
-            .read_with(cx, |view, cx| {
-                let page = view.current_page();
-                paper.read(cx).forward(path, position, Some(text), page, cx)
-            })
-            .await;
-        let Some((spot, text, revision)) = spot else {
-            return Ok(());
-        };
-        workspace.update_in(cx, |workspace, window, cx| {
-            view.update(cx, |view, cx| view.show(spot, text, revision, cx));
-            workspace.activate_item(&view, true, true, window, cx);
-        })
+        loop {
+            let spot = view.read_with(cx, |view, cx| {
+                (*view.paper() == paper).then(|| {
+                    let page = view.current_page();
+                    let (path, text) = (path.clone(), Some(text.clone()));
+                    paper.read(cx).forward(path, position, text, page, cx)
+                })
+            });
+            let Some(spot) = spot else {
+                return Ok(());
+            };
+            let Some((spot, page, revision)) = spot.await else {
+                return Ok(());
+            };
+            let shown = workspace.update_in(cx, |workspace, window, cx| {
+                let shown = view.update(cx, |view, cx| {
+                    *view.paper() == paper && view.show(spot, page, revision, cx)
+                });
+                if shown {
+                    workspace.activate_item(&view, true, true, window, cx);
+                }
+                shown
+            })?;
+            if shown {
+                return Ok(());
+            }
+        }
     })
     .detach_and_log_err(cx);
 }
