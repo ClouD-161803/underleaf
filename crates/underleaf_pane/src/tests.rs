@@ -23,11 +23,12 @@ use underleaf::{
 use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::{
-    FitPage, FitText, Jump, ShowPaper, ToggleFollow,
+    FitPage, FitText, Jump, ShowPaper, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::PdfView,
+    pdf_window::shown_view,
 };
 
 fn init(cx: &mut TestAppContext) {
@@ -867,4 +868,72 @@ async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(*builds.borrow(), before);
+}
+
+#[gpui::test]
+async fn the_pdf_moves_to_a_window_of_its_own_and_back(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let main = cx.update(|window, _| window.window_handle());
+    let toggle = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            crate::toggle_window(workspace, &ToggleWindow, window, cx)
+        });
+        cx.run_until_parked();
+    };
+    let state = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(shown_view(workspace, cx).as_ref(), Some(&view));
+            (workspace.pane_for(&view).is_some(), cx.windows().len())
+        })
+    };
+    let own = |cx: &mut VisualTestContext| {
+        let windows = cx.update(|_, cx| cx.windows());
+        let own = windows.into_iter().find(|window| *window != main).unwrap();
+        VisualTestContext::from_window(own, cx)
+    };
+    assert_eq!(state(cx), (true, 1));
+
+    toggle(cx);
+    assert_eq!(state(cx), (false, 2));
+    let mut apart = own(cx);
+    assert!(apart.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+    let title = std::fs::read_to_string(folder.root())
+        .unwrap()
+        .lines()
+        .position(|line| line == "\\maketitle")
+        .unwrap() as u32;
+    go_to(&editor, title, cx);
+    cx.dispatch_action(Jump);
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+    assert_eq!(state(cx), (false, 2));
+
+    go_to(&editor, 0, cx);
+    apart.dispatch_action(Jump);
+    wait(cx, |cx| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head() != Point::default()
+        })
+    })
+    .await;
+
+    apart.dispatch_action(ToggleWindow);
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, 1));
+
+    toggle(cx);
+    let mut apart = own(cx);
+    assert!(apart.simulate_close());
+    apart.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, 1));
 }

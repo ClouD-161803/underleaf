@@ -2,6 +2,7 @@ mod diagnostics;
 mod motion;
 mod paper;
 mod pdf_view;
+mod pdf_window;
 mod persistence;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ use crate::{
     motion::Motion,
     paper::{Paper, is_source},
     pdf_view::PdfView,
+    pdf_window::{reveal, shown_view},
 };
 
 actions!(
@@ -51,6 +53,7 @@ actions!(
         ToggleDraft,
         ToggleFollow,
         ToggleStopAtFirstError,
+        ToggleWindow,
         OpenLog,
         SaveCopy,
         ShowPaper,
@@ -62,6 +65,7 @@ const FOLLOW: Duration = Duration::from_millis(80);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
 const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
+const PDF_WINDOW: &str = "UnderleafPdfWindow";
 
 pub fn init(cx: &mut App) {
     shield::install(|info| log::error!("{info}"));
@@ -77,6 +81,8 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
         KeyBinding::new("cmd-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
+        KeyBinding::new("cmd-w", ToggleWindow, Some(PDF_WINDOW)),
+        KeyBinding::new("cmd-shift-w", ToggleWindow, Some(PDF_WINDOW)),
         KeyBinding::new("cmd-alt-p", ShowPaper, Some(PDF)),
         KeyBinding::new("cmd-alt-p", ShowPaper, Some("Editor && extension == tex")),
     ]);
@@ -101,16 +107,14 @@ fn watch_workspace(
     workspace.register_action(open_log);
     workspace.register_action(save_copy);
     workspace.register_action(whole_paper);
-    workspace.register_action(|workspace, _: &ToggleDraft, _, cx| {
-        change_options(workspace, |options| options.draft = !options.draft, cx)
-    });
-    workspace.register_action(|workspace, _: &ToggleStopAtFirstError, _, cx| {
-        change_options(
-            workspace,
-            |options| options.stop_at_first_error = !options.stop_at_first_error,
-            cx,
-        )
-    });
+    workspace.register_action(toggle_draft);
+    workspace.register_action(toggle_stop_at_first_error);
+    workspace.register_action(toggle_window);
+    let id = cx.entity_id();
+    cx.on_release(move |_, cx| {
+        pdf_window::close(id, cx);
+    })
+    .detach();
     let project = workspace.project().clone();
     cx.subscribe_in(&project, window, |_, project, event, window, cx| {
         if adds_folder(project.read(cx), event, cx) {
@@ -184,7 +188,7 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             let editor = this.clone();
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
-                    if workspace.item_of_type::<PdfView>(cx).is_some() {
+                    if shown_view(workspace, cx).is_some() {
                         jump_to_pdf(workspace, editor, point, window, cx);
                     }
                 });
@@ -201,7 +205,7 @@ fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -
             if !editor.focus_handle(cx).is_focused(window) {
                 return None;
             }
-            let view = editor.workspace()?.read(cx).item_of_type::<PdfView>(cx)?;
+            let view = shown_view(editor.workspace()?.read(cx), cx)?;
             let snapshot = editor.display_snapshot(cx);
             let point = editor.selections.newest::<Point>(&snapshot).head();
             let position = Position {
@@ -257,7 +261,7 @@ fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
             return Ok(());
         };
         let target = workspace.update(cx, |workspace, cx| {
-            let view = workspace.item_of_type::<PdfView>(cx)?;
+            let view = shown_view(workspace, cx)?;
             if !view.update(cx, |view, _| view.first_edit(&path)) {
                 return None;
             }
@@ -320,7 +324,7 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
                 let source = workspace
                     .items_of_type::<Editor>(cx)
                     .find_map(|editor| tex_path(editor.read(cx), cx));
-                let shown = workspace.item_of_type::<PdfView>(cx).is_some();
+                let shown = shown_view(workspace, cx).is_some();
                 (folders, source, shown)
             })?;
             if shown {
@@ -351,7 +355,7 @@ fn open_paper_folder(window: &mut Window, cx: &mut Context<Workspace>) {
             open.await?;
         }
         workspace.update_in(cx, |workspace, window, cx| {
-            if workspace.item_of_type::<PdfView>(cx).is_none() {
+            if shown_view(workspace, cx).is_none() {
                 show_paper(workspace, build::paper(&root), window, cx);
             }
         })
@@ -367,7 +371,7 @@ fn follow_active_paper(
     let Some(path) = active_tex(workspace, cx) else {
         return;
     };
-    let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
+    let Some(view) = shown_view(workspace, cx) else {
         return;
     };
     view.update(cx, |view, _| view.activated(&path));
@@ -377,7 +381,7 @@ fn follow_active_paper(
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
-            if workspace.item_of_type::<PdfView>(cx).is_some() {
+            if shown_view(workspace, cx).is_some() {
                 show_paper(workspace, target, window, cx);
             }
         })
@@ -391,7 +395,10 @@ fn show_paper(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Entity<PdfView> {
-    let views: Vec<_> = workspace.items_of_type::<PdfView>(cx).collect();
+    let views: Vec<_> = workspace
+        .items_of_type::<PdfView>(cx)
+        .chain(shown_view(workspace, cx))
+        .collect();
     let same = views
         .iter()
         .find(|view| *view.read(cx).paper().read(cx).target() == target);
@@ -404,6 +411,18 @@ fn show_paper(
         view.update(cx, |view, cx| view.set_paper(paper, window, cx));
         return view.clone();
     }
+    let weak = cx.weak_entity();
+    let view = cx.new(|cx| PdfView::new(paper, None, weak, window, cx));
+    dock(workspace, &view, window, cx);
+    view
+}
+
+fn dock(
+    workspace: &mut Workspace,
+    view: &Entity<PdfView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let source = workspace
         .items_of_type::<Editor>(cx)
         .filter(|editor| tex_path(editor.read(cx), cx).is_some())
@@ -412,12 +431,9 @@ fn show_paper(
         .unwrap_or_else(|| workspace.active_pane().clone());
     let focused = window.focused(cx);
     let pane = workspace.adjacent_pane_of(&source, window, cx);
-    let weak = cx.weak_entity();
-    let view = cx.new(|cx| PdfView::new(paper, None, weak, window, cx));
     workspace.add_item(pane, Box::new(view.clone()), None, false, false, window, cx);
     let focused = focused.unwrap_or_else(|| source.focus_handle(cx));
     window.focus(&focused, cx);
-    view
 }
 
 fn open_pdf(
@@ -426,8 +442,8 @@ fn open_pdf(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(view) = workspace.item_of_type::<PdfView>(cx) {
-        workspace.activate_item(&view, true, true, window, cx);
+    if let Some(view) = shown_view(workspace, cx) {
+        reveal(workspace, &view, window, cx);
         return;
     }
     let path = active_tex(workspace, cx).or_else(|| {
@@ -444,7 +460,7 @@ fn open_pdf(
         };
         workspace.update_in(cx, |workspace, window, cx| {
             let view = show_paper(workspace, target, window, cx);
-            workspace.activate_item(&view, true, true, window, cx);
+            reveal(workspace, &view, window, cx);
         })
     })
     .detach_and_log_err(cx);
@@ -456,7 +472,7 @@ fn recompile(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
+    let Some(view) = shown_view(workspace, cx) else {
         open_pdf(workspace, &OpenPdf, window, cx);
         return;
     };
@@ -558,7 +574,7 @@ fn jump_to_pdf(
                 }
                 let shown = view.update(cx, |view, cx| view.show(spot, page, revision, cx));
                 if shown {
-                    workspace.activate_item(&view, true, true, window, cx);
+                    reveal(workspace, &view, window, cx);
                 }
                 shown
             })?;
@@ -571,8 +587,39 @@ fn jump_to_pdf(
 }
 
 fn shown_paper(workspace: &Workspace, cx: &App) -> Option<Entity<Paper>> {
-    let view = workspace.item_of_type::<PdfView>(cx)?;
+    let view = shown_view(workspace, cx)?;
     Some(view.read(cx).paper().clone())
+}
+
+fn toggle_window(
+    workspace: &mut Workspace,
+    _: &ToggleWindow,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    pdf_window::toggle(workspace, window, cx);
+}
+
+fn toggle_draft(
+    workspace: &mut Workspace,
+    _: &ToggleDraft,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    change_options(workspace, |options| options.draft = !options.draft, cx);
+}
+
+fn toggle_stop_at_first_error(
+    workspace: &mut Workspace,
+    _: &ToggleStopAtFirstError,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    change_options(
+        workspace,
+        |options| options.stop_at_first_error = !options.stop_at_first_error,
+        cx,
+    );
 }
 
 fn change_options(
@@ -619,7 +666,7 @@ fn open_log(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
+    let Some(view) = shown_view(workspace, cx) else {
         return;
     };
     let paper = view.read(cx).paper().read(cx);
