@@ -7,13 +7,17 @@ use std::{
 
 use editor::{Editor, EditorEvent, actions::SelectAll};
 use gpui::{
-    AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context,
-    Corners, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window,
-    canvas, ease_out_quint, fill, outline, point, px, size,
+    Anchor, AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask,
+    Context, Corners, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
+    TouchPhase, WeakEntity, Window, anchored, canvas, deferred, ease_out_quint, fill, outline,
+    point, px, size,
 };
 use image::{Frame, RgbaImage};
+use settings::Settings as _;
+use theme::{Appearance, ThemeRegistry};
+use theme_settings::{ThemeSelection, ThemeSettings, default_theme};
 use ui::{
     ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, PopoverMenu, TintColor, Tooltip,
     prelude::*,
@@ -42,7 +46,9 @@ use crate::{
     motion::follow,
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
-    save_and_build, tell, text,
+    save_and_build,
+    switches::{self, Switch},
+    tell, text,
 };
 
 const SETTLE: Duration = Duration::from_millis(150);
@@ -53,7 +59,6 @@ const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
 const GESTURE: Duration = Duration::from_millis(150);
-const RECOLOR: bool = false;
 const SCHEMES: &[&str] = &["http://", "https://", "mailto:"];
 
 #[derive(Clone, PartialEq)]
@@ -127,12 +132,15 @@ struct Search {
 struct Flip {
     old: HashMap<Slot, Shown>,
     theme: Theme,
+    around: Hsla,
     from: Point<Pixels>,
     start: Option<Instant>,
 }
 
 #[derive(Default)]
 struct Layer {
+    window: Bounds<Pixels>,
+    around: Hsla,
     pages: Vec<Bounds<Pixels>>,
     paper: Hsla,
     images: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
@@ -182,6 +190,9 @@ pub struct PdfView {
     follows: bool,
     sent: Option<(PathBuf, Position)>,
     flip: Option<Flip>,
+    figures: HashMap<usize, (usize, Vec<Switch>)>,
+    figure_tasks: HashMap<usize, Task<()>>,
+    figure_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
     _paper: Subscription,
@@ -224,6 +235,9 @@ impl PdfView {
             follows: follows(cx),
             sent: None,
             flip: None,
+            figures: HashMap::new(),
+            figure_tasks: HashMap::new(),
+            figure_menu: None,
             settle: None,
             save_place: None,
             _paper: subscription,
@@ -297,6 +311,9 @@ impl PdfView {
         self.unseen = None;
         self.rendering.clear();
         self.failed.clear();
+        self.figures.clear();
+        self.figure_tasks.clear();
+        self.figure_menu = None;
         let old = self.flip.take().map(|flip| flip.old).unwrap_or_default();
         for shown in self.shown.drain().chain(old).map(|(_, shown)| shown) {
             cx.drop_image(shown.image, Some(&mut *window));
@@ -620,7 +637,7 @@ impl PdfView {
 
     #[cfg(test)]
     pub fn is_sharp(&self) -> bool {
-        self.rendering.is_empty() && !self.shown.is_empty()
+        self.rendering.is_empty() && !self.shown.is_empty() && self.flip.is_none()
     }
 
     #[cfg(test)]
@@ -684,7 +701,7 @@ impl PdfView {
                     .update(cx, |workspace, cx| tell(workspace, message.clone(), cx))
                     .ok();
             }
-            PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
+            PaperEvent::StateChanged | PaperEvent::BarsChanged | PaperEvent::LookChanged => {}
         }
         cx.notify();
     }
@@ -700,6 +717,7 @@ impl PdfView {
     fn fill(&mut self, cx: &mut Context<Self>) {
         self.text_tasks.clear();
         self.links = None;
+        self.figure_tasks.clear();
         let Some(pdf) = self.paper.read(cx).pdf() else {
             return;
         };
@@ -719,10 +737,11 @@ impl PdfView {
     }
 
     fn theme(&self, cx: &App) -> Theme {
-        if !RECOLOR || !self.paper.read(cx).is_dark(cx) {
+        if !self.paper.read(cx).is_dark(cx) {
             return Theme::Light;
         }
-        let colors = cx.theme().colors();
+        let look = look(true, cx);
+        let colors = look.colors();
         Theme::Dark(Palette {
             background: rgb(colors.editor_background),
             foreground: rgb(colors.editor_foreground),
@@ -730,11 +749,103 @@ impl PdfView {
         })
     }
 
+    fn page_theme(&mut self, page: usize, theme: &Theme, cx: &mut Context<Self>) -> Option<Theme> {
+        let Theme::Dark(palette) = theme else {
+            return Some(Theme::Light);
+        };
+        let paper = self.paper.read(cx);
+        if paper.switches().is_empty() {
+            return Some(theme.clone());
+        }
+        let revision = paper.revision()?;
+        if let Some((known, figures)) = self.figures.get(&page)
+            && *known == revision
+        {
+            return Some(Theme::Dark(Palette {
+                switched: switches::indices(figures, paper.switches()),
+                ..palette.clone()
+            }));
+        }
+        if !self.figure_tasks.contains_key(&page) {
+            let figures = paper.figures(page, cx);
+            let task = cx.spawn(async move |this, cx| {
+                let figures = figures.await.unwrap_or_default();
+                this.update(cx, |this, cx| {
+                    this.figure_tasks.remove(&page);
+                    this.figures.insert(page, (revision, figures));
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.figure_tasks.insert(page, task);
+        }
+        None
+    }
+
+    fn figure_pressed(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.theme(cx) == Theme::Light {
+            return;
+        }
+        let (x, y) = self.local(event.position);
+        let hit = self.guard(cx, |this, _| this.view.viewport().hit(x, y));
+        let Some(hit) = hit.flatten() else {
+            return;
+        };
+        let position = event.position;
+        let paper = self.paper.clone();
+        let figures = paper.read(cx).figures(hit.page, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let figures = figures.await.unwrap_or_default();
+            let under = figures.into_iter().filter(|it| it.contains(hit.x, hit.y));
+            let Some(figure) = under.min_by(|a, b| a.area().total_cmp(&b.area())) else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.paper == paper {
+                    this.open_figure_menu(figure, position, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_figure_menu(
+        &mut self,
+        figure: Switch,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.focus_handle.clone();
+        let paper = self.paper.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.context(focus).entry(text::SWITCH, None, move |_, cx| {
+                paper.update(cx, |paper, cx| paper.switch_figure(figure.clone(), cx));
+            })
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let closed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.figure_menu = None;
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        });
+        self.figure_menu = Some((menu, position, closed));
+        cx.notify();
+    }
+
     fn switch_theme(&mut self, from: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.end_flip(window);
         self.flip = Some(Flip {
             old: std::mem::take(&mut self.shown),
             theme: self.theme(cx),
+            around: surround(self.paper.read(cx).is_dark(cx), cx),
             from,
             start: None,
         });
@@ -843,6 +954,13 @@ impl PdfView {
         };
         let mut wanted = HashSet::new();
         for page in &visible {
+            let Some(theme) = self.page_theme(page.page, &theme, cx) else {
+                wanted.extend([false, true].map(|detail| Slot {
+                    page: page.page,
+                    detail,
+                }));
+                continue;
+            };
             let (base, detail) = self.want(page, scale_factor, revision, &theme);
             let slot = Slot {
                 page: page.page,
@@ -875,7 +993,9 @@ impl PdfView {
                     ..VisiblePage::default()
                 };
                 wanted.insert(slot);
-                self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
+                if let Some(theme) = self.page_theme(page.page, &theme, cx) {
+                    self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
+                }
             }
         }
         if let Some(caret) = self.view.caret() {
@@ -910,8 +1030,11 @@ impl PdfView {
             )
         };
         let radius = self.circle(&visible, window);
-        let layer = |shown: &HashMap<Slot, Shown>, theme: &Theme| {
+        let dark = self.paper.read(cx).is_dark(cx);
+        let layer = |shown: &HashMap<Slot, Shown>, theme: &Theme, around: Hsla| {
             let mut layer = Layer {
+                window: bounds,
+                around,
                 paper: paper_color(theme),
                 ..Layer::default()
             };
@@ -938,13 +1061,13 @@ impl PdfView {
             }
             layer
         };
-        frames.below = layer(&self.shown, &theme);
+        frames.below = layer(&self.shown, &theme, surround(dark, cx));
         if let (Some(flip), Some(radius)) = (&self.flip, radius) {
             let circle = Circle {
                 center: flip.from,
                 radius,
             };
-            let old = layer(&flip.old, &flip.theme);
+            let old = layer(&flip.old, &flip.theme, flip.around);
             if flip.theme == Theme::Light {
                 frames.above = Some((old, circle));
             } else {
@@ -954,13 +1077,14 @@ impl PdfView {
         }
         let caret = self.view.caret_rects(&self.texts);
         let focused = self.focus_handle.is_focused(window);
-        let player = cx.theme().players().local();
+        let look = look(dark, cx);
+        let player = look.players().local();
         let selection = self.view.selection();
-        let changed = cx.theme().colors().version_control_modified;
+        let changed = look.colors().version_control_modified;
         let matches = self.view.search_matches();
         let current = self.view.current_match();
-        let found = cx.theme().colors().search_match_background;
-        let active = cx.theme().colors().search_active_match_background;
+        let found = look.colors().search_match_background;
+        let active = look.colors().search_active_match_background;
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
             for bar in self.paper.read(cx).bars(page.page) {
@@ -1309,7 +1433,12 @@ impl PdfView {
         self.set_mode(Mode::FitPage, cx);
     }
 
-    fn toggle_dark(&mut self, _: &ToggleDarkMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_dark(
+        &mut self,
+        _: &ToggleDarkMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.switch_theme(self.bounds.top_right(), window, cx);
     }
 
@@ -1416,16 +1545,14 @@ impl PdfView {
                 )
             })
             .child(div().flex_1())
-            .when(RECOLOR, |bar| {
-                bar.child(
-                    ButtonLike::new("dark")
-                        .child(contrast(cx))
-                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDarkMode, cx))
-                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                            this.switch_theme(event.position(), window, cx)
-                        })),
-                )
-            })
+            .child(
+                ButtonLike::new("dark")
+                    .child(contrast(cx))
+                    .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDarkMode, cx))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.switch_theme(event.position(), window, cx)
+                    })),
+            )
             .child(
                 IconButton::new("fit-text", IconName::ArrowRightLeft)
                     .icon_size(IconSize::Small)
@@ -1444,6 +1571,39 @@ impl PdfView {
                         cx.listener(|this, _, window, cx| this.fit_page(&FitPage, window, cx)),
                     ),
             )
+    }
+}
+
+fn look(dark: bool, cx: &App) -> Arc<theme::Theme> {
+    let zed = cx.theme();
+    if zed.appearance().is_light() != dark {
+        return zed.clone();
+    }
+    let wanted = if dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    };
+    let name = match &ThemeSettings::get_global(cx).theme {
+        ThemeSelection::Static(name) => name,
+        ThemeSelection::Dynamic { dark: name, .. } if dark => name,
+        ThemeSelection::Dynamic { light, .. } => light,
+    };
+    let themes = ThemeRegistry::global(cx);
+    themes
+        .get(&name.0)
+        .ok()
+        .filter(|theme| theme.appearance() == wanted)
+        .or_else(|| themes.get(default_theme(wanted)).ok())
+        .unwrap_or_else(|| zed.clone())
+}
+
+fn surround(dark: bool, cx: &App) -> Hsla {
+    let look = look(dark, cx);
+    if dark {
+        look.colors().panel_background
+    } else {
+        look.colors().editor_background
     }
 }
 
@@ -1501,6 +1661,7 @@ fn paper_color(theme: &Theme) -> Hsla {
 }
 
 fn paint_layer(layer: &Layer, window: &mut Window) {
+    window.paint_quad(fill(layer.window, layer.around));
     for page in &layer.pages {
         window.paint_quad(fill(*page, layer.paper));
     }
@@ -1564,9 +1725,7 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::jump))
             .on_action(cx.listener(Self::motion))
             .on_action(cx.listener(Self::recompile))
-            .when(RECOLOR, |this| {
-                this.on_action(cx.listener(Self::toggle_dark))
-            })
+            .on_action(cx.listener(Self::toggle_dark))
             .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
@@ -1585,6 +1744,7 @@ impl Render for PdfView {
                     .on_scroll(cx.listener(Self::scroll))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::figure_pressed))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_move(cx.listener(Self::mouse_move))
@@ -1615,7 +1775,20 @@ impl Render for PdfView {
                         ),
                     }),
             );
-        v_flex().size_full().child(pages).children(search_bar)
+        let menu = self.figure_menu.as_ref().map(|(menu, position, _)| {
+            deferred(
+                anchored()
+                    .position(*position)
+                    .anchor(Anchor::TopLeft)
+                    .child(menu.clone()),
+            )
+            .with_priority(1)
+        });
+        v_flex()
+            .size_full()
+            .child(pages)
+            .children(search_bar)
+            .children(menu)
     }
 }
 

@@ -5,6 +5,7 @@ mod paper;
 mod pdf_view;
 mod pdf_window;
 mod persistence;
+mod switches;
 #[cfg(test)]
 mod tests;
 mod text;

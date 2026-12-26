@@ -7,6 +7,7 @@ use std::{
 };
 
 use editor::Editor;
+use futures::FutureExt as _;
 use gpui::{
     AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, NoopTextSystem, Pixels, PinchEvent, Render, RenderImage,
@@ -28,12 +29,13 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Recompile, ShowPaper, ToggleFollow, ToggleWindow,
+    FitPage, FitText, Jump, Recompile, ShowPaper, ToggleDarkMode, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::PdfView,
     pdf_window::shown_view,
+    switches::{self, Switch},
 };
 
 fn init(cx: &mut TestAppContext) {
@@ -263,36 +265,110 @@ fn a_page_is_drawn_in_the_pane() {
             })
         })
         .unwrap();
-    let start = Instant::now();
-    loop {
-        cx.run_until_parked();
-        cx.update(|cx| cx.refresh_windows());
-        cx.run_until_parked();
-        let state = cx.update(|cx| paper.read(cx).state());
-        let drawn = cx
-            .update(|cx| window.read_with(cx, |view, _| view.is_sharp()))
-            .unwrap();
-        if state == BuildState::Ready && drawn {
-            break;
+    let settle = |cx: &mut HeadlessAppContext| {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            cx.update(|cx| cx.refresh_windows());
+            cx.run_until_parked();
+            let state = cx.update(|cx| paper.read(cx).state());
+            let drawn = cx
+                .update(|cx| window.read_with(cx, |view, _| view.is_sharp()))
+                .unwrap();
+            if state == BuildState::Ready && drawn {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{state:?} {drawn}");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(start.elapsed() < PATIENCE, "{state:?} {drawn}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let shot = cx.capture_screenshot(window.into()).unwrap();
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let share = |shot: &RgbaImage, test: fn(u8) -> bool| {
+        let found = shot
+            .pixels()
+            .filter(|pixel| pixel.0[..3].iter().all(|channel| test(*channel)));
+        found.count() as f32 / shot.pixels().len() as f32
+    };
+    let shot = settle(&mut cx);
+    assert!(share(&shot, |channel| channel < 90) > 0.5);
+    assert!(share(&shot, |channel| channel > 250) < 0.05);
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx)
+        })
+    })
+    .unwrap();
+    let shot = settle(&mut cx);
     if let Some(path) = std::env::var_os("UNDERLEAF_SHOT") {
         shot.save(path).unwrap();
     }
-    let dark = shot
-        .pixels()
-        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel < 90))
-        .count();
-    let white = shot
-        .pixels()
-        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel > 250))
-        .count();
-    let all = shot.pixels().len();
-    assert!(white > all / 2, "{white} of {all}");
-    assert!(dark > all / 200, "{dark} of {all}");
+    assert!(share(&shot, |channel| channel > 250) > 0.5);
+    assert!(share(&shot, |channel| channel < 90) > 0.005);
+
+    let pages = cx.update(|cx| paper.read(cx).pdf().unwrap().document.page_count());
+    let mut names = Vec::new();
+    for page in 0..pages {
+        let figures = cx.update(|cx| paper.read(cx).figures(page, cx));
+        let start = Instant::now();
+        while !figures.is_ready() {
+            cx.run_until_parked();
+            assert!(start.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let figures = figures.now_or_never().flatten().unwrap();
+        names.extend(figures.into_iter().filter_map(|figure| figure.name));
+    }
+    assert!(names.contains(&"photo".to_string()), "{names:?}");
+    assert!(names.contains(&"fig:diagram".to_string()), "{names:?}");
+}
+
+fn figure(name: Option<&str>, part: usize, page: usize, rect: [f32; 4]) -> Switch {
+    Switch {
+        name: name.map(str::to_string),
+        part,
+        page,
+        rect,
+    }
+}
+
+#[test]
+fn a_switched_figure_is_found_after_one_is_added_above() {
+    let photo = figure(Some("photo"), 0, 2, [10.0, 10.0, 50.0, 50.0]);
+    let mut switches = Vec::new();
+    switches::toggle(&mut switches, photo);
+    let after = [
+        figure(Some("new"), 0, 3, [10.0, 10.0, 50.0, 50.0]),
+        figure(Some("photo"), 0, 3, [10.0, 80.0, 50.0, 120.0]),
+        figure(Some("photo"), 1, 3, [60.0, 80.0, 90.0, 120.0]),
+    ];
+    assert_eq!(switches::indices(&after, &switches), [1]);
+    switches::toggle(&mut switches, after[1].clone());
+    assert!(switches.is_empty());
+}
+
+#[test]
+fn a_figure_without_a_name_is_found_by_its_place() {
+    let switches = [figure(None, 0, 1, [10.0, 10.0, 50.0, 50.0])];
+    let after = [
+        figure(None, 0, 1, [0.0, 0.0, 15.0, 15.0]),
+        figure(None, 1, 1, [12.0, 12.0, 52.0, 52.0]),
+    ];
+    assert_eq!(switches::indices(&after, &switches), [1]);
+    let other = [figure(None, 0, 2, [10.0, 10.0, 50.0, 50.0])];
+    assert!(switches::indices(&other, &switches).is_empty());
+}
+
+#[test]
+fn a_figure_is_named_by_its_file_or_its_label() {
+    let source = "\\begin{figure}[t]\n\\includegraphics[width=1cm]{plots/wind.pdf}\n\
+        \\caption{Wind.}\n\\end{figure}\ntext\n\\begin{figure}\n\\includegraphics{a}\n\
+        \\includegraphics{b}\n\\caption{Two.}\n\\label{fig:two}\n\\end{figure}\n\\includegraphics*{c.png}\n";
+    let name = |line| switches::name(source, line);
+    assert_eq!(name(2).as_deref(), Some("wind"));
+    assert_eq!(name(4), None);
+    assert_eq!(name(8).as_deref(), Some("fig:two"));
+    assert_eq!(name(11).as_deref(), Some("c"));
+    assert_eq!(name(40), None);
 }
 
 async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {

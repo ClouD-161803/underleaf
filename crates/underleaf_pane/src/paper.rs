@@ -28,7 +28,9 @@ use worktree::PathChange;
 use crate::{
     changes::{self, Bars},
     diagnostics::Panel,
-    guarded, text,
+    guarded,
+    switches::{self, Switch},
+    text,
 };
 
 const TEXT_PAGES: usize = 8;
@@ -65,6 +67,7 @@ pub enum PaperEvent {
     Loaded,
     StateChanged,
     BarsChanged,
+    LookChanged,
     Message(String),
 }
 
@@ -87,6 +90,7 @@ pub struct Paper {
     state: BuildState,
     options: Options,
     dark: Option<bool>,
+    switches: Vec<Switch>,
     started: Option<SystemTime>,
     told_in_place: bool,
     revision: usize,
@@ -122,6 +126,12 @@ impl Paper {
             .log_err()
             .flatten()
             .and_then(|dark| dark.parse().ok());
+        let switches = KeyValueStore::global(cx)
+            .read_kvp(&switches_key(&target.root))
+            .log_err()
+            .flatten()
+            .and_then(|switches| serde_json::from_str(&switches).ok())
+            .unwrap_or_default();
         let first = guarded(cx, {
             let target = target.clone();
             move || {
@@ -179,6 +189,7 @@ impl Paper {
             state: BuildState::Building,
             options: Options::default(),
             dark,
+            switches,
             started: None,
             told_in_place: false,
             revision: 0,
@@ -294,7 +305,51 @@ impl Paper {
             }
         })
         .detach_and_log_err(cx);
+        self.share_look(cx);
+    }
+
+    pub fn switches(&self) -> &[Switch] {
+        &self.switches
+    }
+
+    pub fn switch_figure(&mut self, figure: Switch, cx: &mut Context<Self>) {
+        switches::toggle(&mut self.switches, figure);
+        let Some(switches) = serde_json::to_string(&self.switches).log_err() else {
+            return;
+        };
+        let key = switches_key(self.root());
+        let store = KeyValueStore::global(cx);
+        cx.background_spawn(async move { store.write_kvp(key, switches).await })
+            .detach_and_log_err(cx);
+        self.share_look(cx);
+    }
+
+    fn share_look(&mut self, cx: &mut Context<Self>) {
+        let own = cx.entity_id();
+        let papers = cx.default_global::<Papers>().0.iter();
+        let others: Vec<_> = papers
+            .filter(|(key, _)| key.0 == self.target.root)
+            .filter_map(|(_, paper)| paper.upgrade())
+            .filter(|paper| paper.entity_id() != own)
+            .collect();
+        for other in others {
+            let (dark, switches) = (self.dark, self.switches.clone());
+            other.update(cx, |other, cx| {
+                other.dark = dark;
+                other.switches = switches;
+                cx.emit(PaperEvent::LookChanged);
+            });
+        }
+        cx.emit(PaperEvent::LookChanged);
         cx.notify();
+    }
+
+    pub fn figures(&self, page: usize, cx: &App) -> Task<Option<Vec<Switch>>> {
+        let Some(pdf) = self.pdf.clone() else {
+            return Task::ready(None);
+        };
+        let file = self.target.figure.clone();
+        guarded(cx, move || switches::on_page(&pdf, file.as_deref(), page))
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
@@ -602,6 +657,10 @@ pub fn set_follows(follows: bool, cx: &App) {
         }
     })
     .detach_and_log_err(cx);
+}
+
+fn switches_key(root: &Path) -> String {
+    format!("underleaf-figures:{}", root.display())
 }
 
 fn dark_key(root: &Path) -> String {

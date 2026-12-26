@@ -11,6 +11,7 @@ pub const FAULT: &str =
     "The build stopped after an internal error. Check Zed's log and try recompiling.";
 pub const PAPER: &str = "Show full paper";
 pub const DARK: &str = "Toggle dark mode";
+pub const SWITCH: &str = "Switch figure colors";
 pub const DRAFT: &str = "Draft mode without images";
 pub const STOP: &str = "Stop at the first error";
 pub const FOLLOW: &str = "Follow source cursor";
