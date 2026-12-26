@@ -14,7 +14,7 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{self, Cancel, Options, Outcome, Target},
+    build::{self, Cancel, Finding, Options, Outcome, Target},
     page::PageText,
     pdf::Document,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
@@ -23,9 +23,11 @@ use underleaf::{
 use util::ResultExt as _;
 use worktree::PathChange;
 
-const TEXT_PAGES: usize = 8;
 use crate::diagnostics::Panel;
 
+const TEXT_PAGES: usize = 8;
+const GENERATED: &[&str] = &["-blx.bib", "Notes.bib"];
+const STOP: Duration = Duration::from_millis(100);
 const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
 const POLL: Duration = Duration::from_secs(2);
 
@@ -53,6 +55,7 @@ pub struct Pdf {
 pub enum PaperEvent {
     Loaded,
     StateChanged,
+    Broken(String),
 }
 
 struct Attached {
@@ -66,6 +69,7 @@ pub struct Paper {
     projects: HashMap<EntityId, Attached>,
     pdf: Option<Pdf>,
     outcome: Option<Outcome>,
+    fault: Option<String>,
     state: BuildState,
     options: Options,
     dark: Option<bool>,
@@ -127,16 +131,32 @@ impl Paper {
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                if this.update(cx, |this, cx| this.check(cx)).is_err() {
+                let checked = this.update(cx, |this, cx| {
+                    if this.fault.is_none() {
+                        this.check(cx);
+                    }
+                });
+                if checked.is_err() {
                     break;
                 }
             }
         });
+        cx.on_release(|this, cx| {
+            this.cancel.cancel();
+            this.publish(&[], cx);
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| {
+            this.cancel.cancel();
+            cx.background_executor().timer(STOP)
+        })
+        .detach();
         Self {
             target,
             projects: HashMap::new(),
             pdf: None,
             outcome: None,
+            fault: None,
             state: BuildState::Building,
             options: Options::default(),
             dark,
@@ -170,10 +190,14 @@ impl Paper {
             return;
         };
         let findings = if outcome.in_place {
-            &[]
+            Vec::new()
         } else {
-            outcome.findings.as_slice()
+            outcome.findings.clone()
         };
+        self.publish(&findings, cx);
+    }
+
+    fn publish(&mut self, findings: &[Finding], cx: &mut App) {
         for attached in self.projects.values_mut() {
             if let Some(project) = attached.project.upgrade() {
                 attached.panel.publish(&project, findings, cx);
@@ -195,6 +219,10 @@ impl Paper {
 
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
     }
 
     pub fn options(&self) -> &Options {
@@ -230,6 +258,7 @@ impl Paper {
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
         self.running = true;
+        self.fault = None;
         self.cancel.cancel();
         self.cancel = Cancel::default();
         self.check = None;
@@ -244,10 +273,16 @@ impl Paper {
             anyhow::Ok((outcome, pdf))
         });
         self.work = Some(cx.spawn(async move |this, cx| {
-            let result = build.await.log_err();
+            let result = build.await;
             this.update(cx, |this, cx| match result {
-                Some((outcome, pdf)) => this.finish(outcome, pdf, cx),
-                None => this.set_state(BuildState::Failed, cx),
+                Ok((outcome, pdf)) => this.finish(outcome, pdf, cx),
+                Err(error) => {
+                    log::error!("{error:#}");
+                    let fault = error.to_string();
+                    this.fault = Some(fault.clone());
+                    this.set_state(BuildState::Failed, cx);
+                    cx.emit(PaperEvent::Broken(fault));
+                }
             })
             .ok();
         }));
@@ -319,13 +354,11 @@ impl Paper {
             .map(|(path, _, _)| worktree.absolutize(path))
             .filter(|path| path.starts_with(folder))
             .collect();
-        let edited = paths.iter().any(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| SOURCES.contains(&extension))
-        });
+        let edited = paths.iter().any(|path| is_source(path));
         if self.state != BuildState::Building && !paths.is_empty() {
-            self.check(cx);
+            if edited || self.fault.is_none() {
+                self.check(cx);
+            }
         } else if self.state == BuildState::Building && edited && self.running {
             self.build(cx);
         }
@@ -338,7 +371,7 @@ impl Paper {
         text: Option<String>,
         near: Option<usize>,
         cx: &App,
-    ) -> Task<Option<(Spot, Arc<PageText>)>> {
+    ) -> Task<Option<(Spot, Arc<PageText>, usize)>> {
         let Some(pdf) = self.pdf.clone() else {
             return Task::ready(None);
         };
@@ -352,7 +385,7 @@ impl Paper {
                 .sync?
                 .forward(source, near, |page| pdf.document.text(page).wait().ok())?;
             let text = pdf.document.text(spot.page).wait().ok()?;
-            Some((spot, text))
+            Some((spot, text, pdf.revision))
         })
     }
 
@@ -419,6 +452,14 @@ fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
         revision: 0,
         written,
     })
+}
+
+pub fn is_source(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SOURCES.contains(&extension))
+        && !GENERATED.iter().any(|ending| name.ends_with(ending))
 }
 
 fn dark_key(root: &Path) -> String {

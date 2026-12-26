@@ -19,17 +19,24 @@ use gpui::{
     Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
+use project::Project;
 use underleaf::{
     build,
     synctex::{Origin, Position},
 };
 use util::ResultExt as _;
 use workspace::{
-    Pane, SaveIntent, SplitDirection, Toast, Workspace, notifications::NotificationId,
+    Pane, SplitDirection, Toast, Workspace,
+    item::{Item as _, SaveOptions},
+    notifications::NotificationId,
     register_serializable_item,
 };
 
-use crate::{motion::Motion, paper::Paper, pdf_view::PdfView};
+use crate::{
+    motion::Motion,
+    paper::{Paper, is_source},
+    pdf_view::PdfView,
+};
 
 actions!(
     underleaf,
@@ -50,7 +57,6 @@ actions!(
 const SETTLE: Duration = Duration::from_millis(100);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
 const PAPERS: &str = "git/overleaf";
-const TEX: &str = "Editor && extension == tex";
 const PDF: &str = "UnderleafPdf";
 
 pub fn init(cx: &mut App) {
@@ -63,7 +69,6 @@ pub fn bind_default_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Jump, Some(SOURCE)),
         KeyBinding::new("enter", Jump, Some(PDF)),
-        KeyBinding::new("cmd-r", Recompile, Some(TEX)),
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
         KeyBinding::new("cmd-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
@@ -99,8 +104,8 @@ fn watch_workspace(
         )
     });
     let project = workspace.project().clone();
-    cx.subscribe_in(&project, window, |_, _, event, window, cx| {
-        if let project::Event::WorktreeAdded(_) = event {
+    cx.subscribe_in(&project, window, |_, project, event, window, cx| {
+        if adds_folder(project.read(cx), event, cx) {
             open_paper_folder(window, cx);
         }
     })
@@ -112,6 +117,15 @@ fn watch_workspace(
     })
     .detach();
     open_paper_folder(window, cx);
+}
+
+fn adds_folder(project: &Project, event: &project::Event, cx: &App) -> bool {
+    let project::Event::WorktreeAdded(worktree) = event else {
+        return false;
+    };
+    project
+        .worktree_for_id(*worktree, cx)
+        .is_some_and(|worktree| worktree.read(cx).is_visible())
 }
 
 fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Editor>) {
@@ -155,7 +169,9 @@ fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Con
             let editor = this.clone();
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
-                    jump_to_pdf(workspace, editor, point, window, cx)
+                    if workspace.item_of_type::<PdfView>(cx).is_some() {
+                        jump_to_pdf(workspace, editor, point, window, cx);
+                    }
                 });
             });
         },
@@ -330,10 +346,40 @@ fn recompile(
         open_pdf(workspace, &OpenPdf, window, cx);
         return;
     };
-    let save = workspace.save_active_item(SaveIntent::Save, window, cx);
+    let paper = view.read(cx).paper().clone();
+    save_and_build(workspace, paper, window, cx);
+}
+
+fn save_and_build(
+    workspace: &mut Workspace,
+    paper: Entity<Paper>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let root = paper.read(cx).root().to_path_buf();
+    let folder = root.parent().unwrap_or(&root);
+    let unsaved: Vec<_> = workspace
+        .items_of_type::<Editor>(cx)
+        .filter(|editor| {
+            let editor = editor.read(cx);
+            editor.is_dirty(cx)
+                && file_path(editor, cx)
+                    .is_some_and(|path| path.starts_with(folder) && is_source(&path))
+        })
+        .collect();
+    let saves: Vec<_> = unsaved
+        .into_iter()
+        .map(|editor| {
+            editor.update(cx, |editor, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+        })
+        .collect();
     cx.spawn(async move |_, cx| {
-        save.await.log_err();
-        let paper = view.read_with(cx, |view, _| view.paper().clone());
+        for save in saves {
+            save.await.log_err();
+        }
         paper.update(cx, |paper, cx| paper.build(cx));
     })
     .detach();
@@ -361,7 +407,6 @@ fn jump_to_pdf(
         return;
     };
     let text = editor.read(cx).text(cx);
-    let opened = workspace.item_of_type::<PdfView>(cx).is_some();
     let position = Position {
         line: point.row,
         column: point.column,
@@ -375,20 +420,18 @@ fn jump_to_pdf(
             show_paper(workspace, root, window, cx)
         })?;
         let paper = view.read_with(cx, |view, _| view.paper().clone());
-        if !opened {
-            paper.update(cx, |paper, _| paper.loaded()).await.ok();
-        }
+        paper.update(cx, |paper, _| paper.loaded()).await.ok();
         let spot = view
             .read_with(cx, |view, cx| {
                 let page = view.current_page();
                 paper.read(cx).forward(path, position, Some(text), page, cx)
             })
             .await;
-        let Some((spot, text)) = spot else {
+        let Some((spot, text, revision)) = spot else {
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
-            view.update(cx, |view, cx| view.show(spot, text, cx));
+            view.update(cx, |view, cx| view.show(spot, text, revision, cx));
             workspace.activate_item(&view, true, true, window, cx);
         })
     })
@@ -445,8 +488,12 @@ fn open_log(
     let Some(view) = workspace.item_of_type::<PdfView>(cx) else {
         return;
     };
-    let outcome = view.read(cx).paper().read(cx).outcome();
-    let Some(log) = outcome.map(|outcome| outcome.log.clone()) else {
+    let paper = view.read(cx).paper().read(cx);
+    if let Some(fault) = paper.fault().map(str::to_string) {
+        tell(workspace, fault, cx);
+        return;
+    }
+    let Some(log) = paper.outcome().map(|outcome| outcome.log.clone()) else {
         return;
     };
     open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);

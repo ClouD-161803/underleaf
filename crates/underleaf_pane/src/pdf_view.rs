@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,10 +29,10 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark,
-    ToggleDraft, ToggleStopAtFirstError, open_origin,
+    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark, ToggleDraft,
+    ToggleStopAtFirstError, open_origin,
     paper::{BuildState, Paper, PaperEvent},
-    text,
+    save_and_build, tell, text,
 };
 
 const SETTLE: Duration = Duration::from_millis(150);
@@ -40,6 +41,8 @@ const LINE: Pixels = px(20.0);
 const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
+const GESTURE: Duration = Duration::from_millis(150);
+const RECOLOR: bool = false;
 
 #[derive(Clone, PartialEq)]
 struct Want {
@@ -133,10 +136,13 @@ pub struct PdfView {
     bounds: Bounds<Pixels>,
     shown: HashMap<Slot, Shown>,
     rendering: HashMap<Slot, Rendering>,
+    failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
     waiting: Option<Waiting>,
-    gesture: Option<Gesture>,
+    unseen: Option<Spot>,
+    places: HashMap<PathBuf, Place>,
+    gesture: Option<(Gesture, Instant)>,
     flip: Option<Flip>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
@@ -160,9 +166,12 @@ impl PdfView {
             bounds: Bounds::default(),
             shown: HashMap::new(),
             rendering: HashMap::new(),
+            failed: HashMap::new(),
             texts: Texts::default(),
             text_tasks: HashMap::new(),
             waiting: None,
+            unseen: None,
+            places: HashMap::new(),
             gesture: None,
             flip: None,
             settle: None,
@@ -188,23 +197,37 @@ impl PdfView {
         if self.paper == paper {
             return;
         }
+        if self.view.viewport().page_count() > 0 {
+            let root = self.paper.read(cx).root().to_path_buf();
+            self.places.insert(root, self.place());
+        }
         self._paper = cx.subscribe_in(&paper, window, Self::paper_changed);
         self.paper = paper;
         self.view = View::new(Vec::new());
         self.texts = Texts::default();
         self.waiting = None;
+        self.unseen = None;
         self.rendering.clear();
+        self.failed.clear();
         let old = self.flip.take().map(|flip| flip.old).unwrap_or_default();
         for shown in self.shown.drain().chain(old).map(|(_, shown)| shown) {
             window.drop_image(shown.image).log_err();
         }
         self.load(cx);
+        if let Some(place) = self.places.get(self.paper.read(cx).root()) {
+            self.view.viewport_mut().restore(*place);
+        }
         cx.emit(PdfViewEvent::TitleChanged);
         cx.notify();
     }
 
-    pub fn show(&mut self, spot: Spot, text: Arc<PageText>, cx: &mut Context<Self>) {
-        let revision = self.revision(cx);
+    pub fn show(
+        &mut self,
+        spot: Spot,
+        text: Arc<PageText>,
+        revision: usize,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(slot) = self.texts.0.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
@@ -212,7 +235,11 @@ impl PdfView {
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
-        self.view.viewport_mut().reveal(spot.page, spot.rect);
+        if self.view.viewport().window_size().width > 0.0 {
+            self.view.viewport_mut().reveal(spot.page, spot.rect);
+        } else {
+            self.unseen = Some(spot);
+        }
         if let Some(glyph) = spot.glyph {
             let caret = Caret {
                 page: spot.page,
@@ -254,13 +281,20 @@ impl PdfView {
         cx.notify();
     }
 
-    fn revision(&self, cx: &App) -> usize {
-        self.paper.read(cx).pdf().map_or(0, |pdf| pdf.revision)
-    }
-
     #[cfg(test)]
     pub fn is_sharp(&self) -> bool {
         self.rendering.is_empty() && !self.shown.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn viewport(&self) -> &underleaf::view::Viewport {
+        self.view.viewport()
+    }
+
+    #[cfg(test)]
+    pub fn caret_text(&self) -> Option<(&PageText, usize)> {
+        let caret = self.view.caret()?;
+        Some((self.texts.page_text(caret.page)?, caret.glyph))
     }
 
     pub fn current_page(&self) -> Option<usize> {
@@ -280,8 +314,14 @@ impl PdfView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let PaperEvent::Loaded = event {
-            self.load(cx);
+        match event {
+            PaperEvent::Loaded => self.load(cx),
+            PaperEvent::Broken(fault) => {
+                self.workspace
+                    .update(cx, |workspace, cx| tell(workspace, fault.clone(), cx))
+                    .ok();
+            }
+            PaperEvent::StateChanged => {}
         }
         cx.notify();
     }
@@ -305,7 +345,7 @@ impl PdfView {
     }
 
     fn theme(&self, cx: &App) -> Theme {
-        if !self.paper.read(cx).is_dark(cx) {
+        if !RECOLOR || !self.paper.read(cx).is_dark(cx) {
             return Theme::Light;
         }
         let colors = cx.theme().colors();
@@ -339,10 +379,11 @@ impl PdfView {
 
     fn circle(&mut self, visible: &[VisiblePage], window: &mut Window) -> Option<Pixels> {
         let ready = visible.iter().all(|page| {
-            self.shown.contains_key(&Slot {
+            let slot = Slot {
                 page: page.page,
                 detail: false,
-            })
+            };
+            self.shown.contains_key(&slot) || self.failed.contains_key(&slot)
         });
         let bounds = self.bounds;
         let flip = self.flip.as_mut()?;
@@ -405,9 +446,16 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> Frames {
         self.bounds = bounds;
-        self.view
-            .viewport_mut()
-            .set_window(bounds.size.width.into(), bounds.size.height.into());
+        let (width, height) = (bounds.size.width.into(), bounds.size.height.into());
+        let known = self.view.viewport().window_size();
+        if (known.width, known.height) != (width, height) {
+            self.view.viewport_mut().set_window(width, height);
+        }
+        if width > 0.0
+            && let Some(spot) = self.unseen.take()
+        {
+            self.view.viewport_mut().reveal(spot.page, spot.rect);
+        }
         let scale_factor = window.scale_factor();
         let visible = self.view.viewport().visible();
         let theme = self.theme(cx);
@@ -565,6 +613,7 @@ impl PdfView {
                 .rendering
                 .get(&slot)
                 .is_some_and(|rendering| satisfied(&rendering.want))
+            || self.failed.get(&slot).is_some_and(satisfied)
         {
             return;
         }
@@ -607,15 +656,16 @@ impl PdfView {
                     {
                         this.rendering.remove(&slot);
                     }
-                    if let Some(bitmap) = bitmap.log_err()
-                        && let Some((image, rect)) = to_image(bitmap)
-                    {
+                    if let Some((image, rect)) = bitmap.log_err().and_then(to_image) {
+                        this.failed.remove(&slot);
                         let old = this.shown.insert(slot, Shown { image, rect, want });
                         if let Some(old) = old {
                             cx.defer(move |cx| cx.drop_image(old.image, None));
                         }
-                        cx.notify();
+                    } else {
+                        this.failed.insert(slot, want);
                     }
+                    cx.notify();
                 })
                 .ok();
             }
@@ -635,10 +685,12 @@ impl PdfView {
         }
         let pending = pdf.document.text(page);
         let task = cx.spawn(async move |this, cx| {
-            let Some(text) = pending.await.log_err() else {
-                return;
-            };
+            let text = pending.await.log_err();
             this.update(cx, |this, cx| {
+                let Some(text) = text else {
+                    this.waiting = None;
+                    return;
+                };
                 this.text_tasks.remove(&page);
                 if let Some(slot) = this.texts.0.get_mut(page) {
                     *slot = Some(Text {
@@ -686,10 +738,16 @@ impl PdfView {
             Gesture::Scroll
         };
         let gesture = match self.gesture {
-            Some(gesture) if precise && event.touch_phase != TouchPhase::Started => gesture,
+            Some((gesture, last))
+                if precise
+                    && event.touch_phase != TouchPhase::Started
+                    && last.elapsed() < GESTURE =>
+            {
+                gesture
+            }
             _ => wanted,
         };
-        self.gesture = Some(gesture);
+        self.gesture = Some((gesture, Instant::now()));
         let delta = event.delta.pixel_delta(LINE);
         match gesture {
             Gesture::Zoom => {
@@ -747,8 +805,13 @@ impl PdfView {
         .detach_and_log_err(cx);
     }
 
-    fn recompile(&mut self, _: &Recompile, _: &mut Window, cx: &mut Context<Self>) {
-        self.paper.update(cx, |paper, cx| paper.build(cx));
+    fn recompile(&mut self, _: &Recompile, window: &mut Window, cx: &mut Context<Self>) {
+        let paper = self.paper.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                save_and_build(workspace, paper, window, cx)
+            })
+            .ok();
     }
 
     fn fit_text(&mut self, _: &FitText, _: &mut Window, cx: &mut Context<Self>) {
@@ -835,14 +898,16 @@ impl PdfView {
             .child(recompile)
             .child(self.menu(cx))
             .child(div().flex_1())
-            .child(
-                ButtonLike::new("dark")
-                    .child(contrast(cx))
-                    .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDark, cx))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        this.switch_theme(event.position(), window, cx)
-                    })),
-            )
+            .when(RECOLOR, |bar| {
+                bar.child(
+                    ButtonLike::new("dark")
+                        .child(contrast(cx))
+                        .tooltip(|_, cx| Tooltip::for_action(text::DARK, &ToggleDark, cx))
+                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            this.switch_theme(event.position(), window, cx)
+                        })),
+                )
+            })
             .child(
                 IconButton::new("fit-text", IconName::ArrowRightLeft)
                     .icon_size(IconSize::Small)
@@ -951,8 +1016,8 @@ impl Render for PdfView {
         let paper = self.paper.read(cx);
         let message = match (paper.pdf(), paper.state()) {
             (Some(_), _) => None,
-            (None, BuildState::Failed) => Some(text::NO_PDF),
-            (None, _) => Some(text::BUILDING),
+            (None, BuildState::Building) => Some(text::BUILDING),
+            (None, _) => Some(text::NO_PDF),
         };
         v_flex()
             .key_context("UnderleafPdf")
@@ -960,7 +1025,9 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::jump))
             .on_action(cx.listener(Self::motion))
             .on_action(cx.listener(Self::recompile))
-            .on_action(cx.listener(Self::toggle_dark))
+            .when(RECOLOR, |this| {
+                this.on_action(cx.listener(Self::toggle_dark))
+            })
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
             .size_full()
