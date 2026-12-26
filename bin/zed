@@ -1,0 +1,31 @@
+#!/bin/zsh
+emulate zsh
+setopt err_exit pipe_fail no_unset
+tag=v1.33.0
+root=${0:A:h:h}
+work=$(mktemp -d)
+trap 'rm -rf $work' EXIT
+
+patched_tree() {
+  local -x GIT_INDEX_FILE=$work/index
+  git -C $1 read-tree $tag
+  local patch
+  for patch in $root/patches/zed/*.patch(N); do
+    git -C $1 apply --cached --whitespace=nowarn $patch
+  done
+  git -C $1 write-tree
+}
+
+case ${1:-} in
+  tree)
+    source=${2:-$root/build/zed}
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git -C $source rev-parse --path-format=absolute --git-path objects)
+    export GIT_OBJECT_DIRECTORY=$work/objects
+    mkdir $GIT_OBJECT_DIRECTORY
+    patched_tree $source
+    ;;
+  *)
+    print -u2 "usage: bin/zed tree [source]"
+    exit 64
+    ;;
+esac
