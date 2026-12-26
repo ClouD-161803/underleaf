@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claudio Vestini <cvestini@gmail.com>
+Date: Sat, 26 Dec 2026 12:33:39 -0500
+Subject: [PATCH 2/2] Lock dependencies of the modules
+
+---
+ Cargo.lock | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 779e7e5..b1acb06 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -20155,11 +20155,14 @@ dependencies = [
+  "log",
+  "lsp",
+  "project",
++ "schemars 1.0.4",
+  "serde",
+  "serde_json",
+  "settings",
+  "smallvec",
++ "tempfile",
+  "theme",
++ "theme_settings",
+  "ui",
+  "underleaf",
+  "util",

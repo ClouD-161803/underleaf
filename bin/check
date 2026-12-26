@@ -1,4 +1,66 @@
 #!/bin/zsh
-set -e
-cd ${0:A:h:h}
-cargo test --workspace --locked
+emulate zsh
+setopt err_exit pipe_fail no_unset
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+root=${0:A:h:h}
+cd $root
+repo=${"$(git rev-parse --path-format=absolute --git-common-dir)":h}
+zed=$repo/build/zed
+work=$(mktemp -d)
+trap 'rm -rf $work' EXIT
+trap 'rm -rf $work; exit 130' INT TERM HUP
+
+step() { print -r -- "== $1" }
+fail() { print -ru2 -- "FAILED: $1"; exit 1 }
+offline() {
+  sandbox-exec -p '(version 1)(allow default)(deny network*)(deny mach-lookup (global-name "com.apple.nsurlsessiond"))' "$@"
+}
+absent() {
+  local message=$1 found=0
+  shift
+  grep "$@" || found=$?
+  (( found == 1 )) || fail $message
+}
+
+step "tests, without network"
+cargo fetch --locked
+offline cargo test --workspace --locked --offline
+
+step "test document, without network"
+document=testdocs/paper/main.tex
+[[ -e $document ]] || fail "no $document"
+offline latexmk -norc -cd -pdf -synctex=1 -interaction=nonstopmode -halt-on-error \
+  -outdir=$work/tex $document > $work/latexmk.log 2>&1 || { tail -40 $work/latexmk.log; fail $document }
+[[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "no PDF of $document"
+
+step "no HTTP client"
+clients='(reqwest([-_]client)?|http[-_]client|http[-_]req|hyper([-_]util)?|h2|h3|quinn|ureq|curl([-_]sys)?|isahc|attohttpc|minreq|tinyget|nyquest|cyper|wreq|rquest|oxhttp|async[-_]h1|surf|awc|((tokio|async)[-_])?tungstenite)'
+quote="[\"']"
+cargo tree --workspace --locked --offline --target all --all-features -e all --prefix none > $work/tree
+[[ -s $work/tree ]] || fail "no dependency tree"
+absent "an HTTP client is a dependency" -E "^$clients v" $work/tree
+absent "an HTTP client is a dependency" -nE \
+  "^ *$quote?$clients$quote?(\.| *=)|package *= *$quote$clients$quote|^ *\[.*dependencies\.$quote?$clients$quote?\]" Cargo.toml crates/*/Cargo.toml
+absent "a network API is used" -rnE \
+  'http_client|(std|tokio|smol|async_std)::net|std::\{([^}]*[^[:alnum:]_])?net[^[:alnum:]_]|(^|[^[:alnum:]_])net::|async_net|socket2|SocketAddr|(Tcp|Udp)(Stream|Socket|Listener)|libc::(socket|connect)' \
+  crates --include='*.rs'
+
+step "patches"
+if [[ ! -e $zed/.git ]]; then
+  print "skipped: no $zed"
+else
+  tree=$(bin/zed tree $zed) || fail "the patches do not apply"
+  if tip=$(git -C $zed rev-parse -q --verify 'refs/heads/underleaf^{tree}') && [[ $tree != $tip ]]; then
+    base=$(git merge-base origin/main HEAD 2>/dev/null) || base=
+    changed=1
+    [[ $root == $repo || -z $base || -n $(git status --porcelain patches/zed) ]] ||
+      ! git diff --quiet $base -- patches/zed || changed=0
+    trees=($(git -C $zed log --first-parent --format=%T v1.33.0..underleaf))
+    patches=(patches/zed/*.patch(N))
+    (( $#patches )) || trees+=($tree)
+    (( ! changed && $trees[(Ie)$tree] )) || fail "the patches do not reproduce the branch underleaf of $zed"
+    print "the patches are older than the branch underleaf of $zed"
+  fi
+fi
+
+step passed
