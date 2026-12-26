@@ -207,10 +207,11 @@ impl SyncTex {
     ) -> Option<Spot> {
         let index = self.find(at.path)?;
         let source = &self.sources[index];
-        let position = match at.text {
+        let mut position = match at.text {
             Some(text) => edits::follow(text, &source.text, at.position),
             None => at.position,
         };
+        position.line = position.line.min(source.lines.len() as u32 - 1);
         let offset = source.offset(position.line as usize, position.column as usize);
         let mut pages = self.pages_of(index, position.line as usize);
         if let Some(near) = near {
@@ -447,7 +448,7 @@ impl SyncTex {
 
     fn pages_after(&self, index: usize, line: u32, seen: &[usize]) -> Vec<usize> {
         let near = |record: &Record| {
-            (line..line + 10).contains(&record.line)
+            (line..line.saturating_add(10)).contains(&record.line)
                 && matches!(self.files.get(&record.input), Some(File::Source(other)) if *other == index)
         };
         (0..self.records.pages.len())
@@ -490,6 +491,7 @@ type Candidate = (Rank, usize, u32, Arc<PageMap>, Arc<PageText>);
 struct Rank {
     kind: u8,
     distance: u32,
+    alone: bool,
     indirect: bool,
     width: u32,
     ink: u32,
@@ -540,6 +542,7 @@ fn nearest(map: &PageMap, source: &Text, index: u32, offset: u32) -> Option<(Ran
         let rank = Rank {
             kind,
             distance,
+            alone: is_alone(map, ink as usize),
             indirect: !hit.direct,
             width: high - low,
             ink,
@@ -549,6 +552,16 @@ fn nearest(map: &PageMap, source: &Text, index: u32, offset: u32) -> Option<(Ran
         }
     }
     best.map(|rank| (rank, rank.ink))
+}
+
+fn is_alone(map: &PageMap, ink: usize) -> bool {
+    let near = |other: Option<usize>| {
+        let other = other.and_then(|other| map.inks.get(other)?.hit);
+        map.inks[ink].hit.zip(other).is_some_and(|(hit, other)| {
+            hit.source == other.source && hit.start.abs_diff(other.start) < 40
+        })
+    };
+    !near(ink.checked_sub(1)) && !near(Some(ink + 1))
 }
 
 fn under(text: &PageText, x: f32, y: f32) -> Option<(usize, f32)> {

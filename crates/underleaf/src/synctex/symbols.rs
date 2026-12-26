@@ -32,6 +32,7 @@ pub(super) fn fold(ch: char, mut push: impl FnMut(char, bool)) {
             '∗' | '⋆' | '★' => '*',
             '∣' | '❘' | 'ǀ' => '|',
             '∥' => '‖',
+            '○' | '∘' | '◯' => '◦',
             '∼' => '~',
             '∑' => 'σ',
             '∏' => 'π',
@@ -392,5 +393,32 @@ pub(super) fn environment(name: &str) -> &'static str {
         | "frame" | "otherlanguage" | "adjustwidth" => "oh",
         "subfigure" | "subtable" => "ooh",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folded(text: &str) -> String {
+        let mut out = String::new();
+        for ch in text.chars() {
+            fold(ch, |ch, _| out.push(ch));
+        }
+        out
+    }
+
+    #[test]
+    fn a_command_and_its_glyph_fold_to_the_same_character() {
+        for (name, glyph) in [
+            ("circ", "\u{25cb}"),
+            ("circ", "\u{2218}"),
+            ("star", "\u{22c6}"),
+            ("sum", "\u{2211}"),
+            ("Delta", "\u{2206}"),
+            ("cdot", "\u{22c5}"),
+        ] {
+            assert_eq!(folded(symbol(name).unwrap()), folded(glyph), "{name}");
+        }
     }
 }

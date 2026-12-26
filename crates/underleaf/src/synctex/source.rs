@@ -320,7 +320,7 @@ impl Macros {
         }
         let entry = Macro {
             operator: body.contains("\\operatorname*") || body.contains("\\mathop"),
-            params,
+            params: params.min(9),
             optional,
             body: body.to_string(),
         };
@@ -1374,6 +1374,12 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn a_macro_takes_at_most_nine_arguments() {
+        let text = "\\newcommand{\\foo}[99999999999999999]{x}a \\foo";
+        assert_eq!(scan(text).1, "ax");
     }
 
     #[test]

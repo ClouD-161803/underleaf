@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
 
 use super::*;
+use crate::page::Glyph;
 use crate::pdf::Document;
 
 struct Paper {
@@ -268,6 +269,144 @@ fn a_point_finds_the_letter_inside_a_ligature() {
         "using e|fficient digital"
     };
     assert_eq!(origin.unwrap().position, paper.source(file, phrase));
+}
+
+#[test]
+fn a_point_in_the_middle_of_a_long_word_keeps_its_letter() {
+    let paper = paper();
+    let file = "sections/introduction.tex";
+    let (before, word, after) = ("an instantaneous ", "equipotential", " ellipsoid");
+    for at in 0..word.len() {
+        let (head, tail) = word.split_at(at);
+        let (page, glyph) = paper.printed(&format!("aninstantaneous{head}|{tail}ellipsoid"));
+        let rect = paper.pages[page].glyphs[glyph].rect;
+        let place = paper.source(file, &format!("{before}{head}|{tail}{after}"));
+        for (across, down) in [(0.2, 0.5), (0.5, 0.1), (0.5, 0.9), (0.8, 0.5)] {
+            let at = At::Point {
+                x: rect.x0 + across * (rect.x1 - rect.x0),
+                y: rect.y0 + down * (rect.y1 - rect.y0),
+            };
+            let origin = paper.sync.inverse(page, &paper.pages[page], at, &[]);
+            let origin = origin.unwrap();
+            assert_eq!(origin.position, place, "{head}|{tail} {across} {down}");
+            assert_eq!(origin.precision, Precision::Character);
+        }
+    }
+}
+
+struct Made {
+    folder: PathBuf,
+    path: PathBuf,
+    sync: SyncTex,
+    page: Arc<PageText>,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.folder).ok();
+    }
+}
+
+fn made(name: &str, tex: &str, printed: &[(u32, &str)]) -> Made {
+    let name = format!("underleaf-synctex-{}-{name}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.tex");
+    std::fs::write(&path, tex).unwrap();
+    let mut sync = format!(
+        "SyncTeX Version:1\nInput:1:{}\nMagnification:1000\nUnit:1\nContent:\n{{1\n",
+        path.display()
+    );
+    let mut page = PageText::default();
+    for (row, (line, text)) in printed.iter().enumerate() {
+        let baseline = 100.0 + 14.0 * row as f32;
+        let mut x = 72.0;
+        let glue = |x: f32| {
+            let place = |value: f32| (value * 65781.76) as i64;
+            format!("g1,{line}:{},{}\n", place(x), place(baseline))
+        };
+        sync += &glue(x);
+        for ch in text.chars() {
+            let rect = Rect {
+                x0: x,
+                y0: baseline - 8.0,
+                x1: x + 5.0,
+                y1: baseline + 2.0,
+            };
+            page.glyphs.push(Glyph {
+                text: ch.to_string(),
+                rect,
+                baseline,
+                size: 10.0,
+                order: page.glyphs.len() as u32,
+            });
+            x += 5.0;
+        }
+        sync += &glue(x);
+    }
+    sync += "}1\nPostamble:\n";
+    let file = folder.join("main.synctex");
+    std::fs::write(&file, sync).unwrap();
+    Made {
+        sync: SyncTex::open(file).unwrap(),
+        folder,
+        path,
+        page: Arc::new(page),
+    }
+}
+
+impl Made {
+    fn forward(&self, line: u32, column: u32, text: Option<&str>) -> Option<Spot> {
+        let source = Source {
+            path: &self.path,
+            position: Position { line, column },
+            text,
+        };
+        let page = |page| (page == 0).then(|| self.page.clone());
+        self.sync.forward(source, None, page)
+    }
+}
+
+const TEX: &str = "Some first words.\nThen \u{1d49c} other words.\n";
+const PRINTED: [(u32, &str); 2] = [(1, "Some first words."), (2, "Then \u{1d49c} other words.")];
+
+#[test]
+fn a_place_past_the_end_goes_to_the_last_line() {
+    let made = made("end", TEX, &PRINTED);
+    for line in [2, 3, 1000, u32::MAX - 9, u32::MAX] {
+        let spot = made.forward(line, u32::MAX, None).unwrap();
+        assert_eq!((spot.page, spot.precision), (0, Precision::Line), "{line}");
+        assert!(spot.glyph.unwrap() >= PRINTED[0].1.len(), "{line}");
+    }
+    let spot = made.forward(0, u32::MAX, None).unwrap();
+    assert_eq!(spot.glyph, Some(PRINTED[0].1.len() - 1));
+}
+
+#[test]
+fn a_page_without_text_has_no_origin() {
+    let made = made("empty", TEX, &PRINTED);
+    let empty = PageText::default();
+    for page in [0, 1, usize::MAX] {
+        for at in [At::Glyph(0), At::Point { x: 80.0, y: 95.0 }] {
+            assert_eq!(made.sync.inverse(page, &empty, at, &[]), None);
+        }
+    }
+}
+
+#[test]
+fn a_letter_beyond_the_basic_plane_is_one_character() {
+    let made = made("plane", TEX, &PRINTED);
+    let first = PRINTED[0].1.chars().count();
+    for (glyph, column) in [(5, 5), (7, 10)] {
+        let origin = made
+            .sync
+            .inverse(0, &made.page, At::Glyph(first + glyph), &[])
+            .unwrap();
+        assert_eq!(origin.position, Position { line: 1, column });
+        let spot = made.forward(1, column, None).unwrap();
+        assert_eq!(spot.glyph, Some(first + glyph));
+        assert_eq!(spot.precision, Precision::Character);
+    }
 }
 
 #[test]
