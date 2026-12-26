@@ -46,6 +46,7 @@ use crate::{
     motion::follow,
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
+    persistence::{keep_place, last_place},
     save_and_build,
     switches::{self, Switch},
     tell, text,
@@ -245,6 +246,7 @@ impl PdfView {
         this.attach(cx);
         cx.on_release(|this, cx| this.detach(cx)).detach();
         this.load(cx);
+        let place = place.or_else(|| last_place(&this.paper.read(cx).key(), cx));
         if let Some(place) = place {
             this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
@@ -294,6 +296,7 @@ impl PdfView {
         }
         if self.view.viewport().page_count() > 0 {
             let key = self.paper.read(cx).key();
+            keep_place(&key, self.place(), cx);
             self.places.insert(key, self.place());
         }
         self._paper = cx.subscribe(&paper, Self::paper_changed);
@@ -319,7 +322,9 @@ impl PdfView {
             cx.drop_image(shown.image, Some(&mut *window));
         }
         self.load(cx);
-        if let Some(place) = self.places.get(&self.paper.read(cx).key()).copied() {
+        let key = self.paper.read(cx).key();
+        let place = self.places.get(&key).copied();
+        if let Some(place) = place.or_else(|| last_place(&key, cx)) {
             self.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         cx.emit(PdfViewEvent::TitleChanged);
@@ -1446,8 +1451,13 @@ impl PdfView {
     fn place_changed(&mut self, cx: &mut Context<Self>) {
         self.save_place = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_PLACE).await;
-            this.update(cx, |_, cx| cx.emit(PdfViewEvent::PlaceChanged))
-                .ok();
+            this.update(cx, |this, cx| {
+                if this.view.viewport().page_count() > 0 {
+                    keep_place(&this.paper.read(cx).key(), this.place(), cx);
+                }
+                cx.emit(PdfViewEvent::PlaceChanged);
+            })
+            .ok();
         }));
     }
 

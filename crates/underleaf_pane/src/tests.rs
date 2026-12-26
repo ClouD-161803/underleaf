@@ -35,6 +35,7 @@ use crate::{
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::{PdfView, beside},
     pdf_window::shown_view,
+    persistence::last_place,
     switches::{self, Switch},
 };
 
@@ -1077,6 +1078,22 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     assert_eq!(now.page, place.page);
     assert_eq!(now.mode, place.mode);
     assert!((now.y - place.y).abs() < 0.5, "{} {}", now.y, place.y);
+
+    let key = paper.read_with(cx, |paper, _| paper.key());
+    wait(cx, |cx| cx.update(|_, cx| last_place(&key, cx)).is_some()).await;
+    let again = cx.update(|window, cx| {
+        cx.new(|cx| {
+            PdfView::new(
+                paper.clone(),
+                None,
+                gpui::WeakEntity::new_invalid(),
+                gpui::WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(again.read_with(cx, |view, _| view.place()).page, place.page);
 }
 
 #[gpui::test]
