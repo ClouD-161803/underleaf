@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::lexer::{
-    inline_verbatim, is_verbatim_env, read_command_name, skip_group, skip_options, skip_ws,
+    ARGUMENT, inline_verbatim, is_verbatim_env, read_command_name, skip_group, skip_options, skip_ws, takes_many_keys,
 };
-use crate::build::{end_of_false, end_of_line};
+use crate::build::{end_of_false, end_of_line, utf16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FindingKind {
@@ -98,19 +98,45 @@ fn unbalanced(file: &Path, at: &Spot, message: String) -> Finding {
     Finding { file: file.to_path_buf(), line, start, end, kind: FindingKind::Unbalanced, message }
 }
 
+struct Columns<'a> {
+    text: &'a str,
+    line: u32,
+    start: usize,
+    end: usize,
+    at: usize,
+    column: u32,
+}
+
+impl Columns<'_> {
+    fn column(&mut self, at: usize) -> u32 {
+        if at < self.start {
+            (self.line, self.start, self.end) = (1, 0, end_of_line(self.text, 0));
+        }
+        while at > self.end {
+            self.start = self.end + 1;
+            self.end = end_of_line(self.text, self.start);
+            self.line += 1;
+        }
+        if self.at < self.start || self.at > at {
+            (self.at, self.column) = (self.start, 0);
+        }
+        self.column += utf16(&self.text[self.at..at]);
+        self.at = at;
+        self.column
+    }
+
+    fn spot(&mut self, start: usize, end: usize) -> Spot {
+        let start = self.column(start);
+        let end = self.column(end);
+        Spot { line: self.line, start, end }
+    }
+}
+
 struct Definition {
     depth: usize,
     groups: usize,
-    environments: Vec<(String, bool)>,
-}
-
-impl Definition {
-    fn open_ended(&self) -> impl Iterator<Item = &String> {
-        let count = move |name: &String, begins| {
-            self.environments.iter().filter(|(other, begin)| other == name && *begin == begins).count()
-        };
-        self.environments.iter().map(|(name, _)| name).filter(move |name| count(name, true) != count(name, false))
-    }
+    brackets: usize,
+    environments: HashMap<String, i32>,
 }
 
 fn definition(line: &str, name: &str, after: usize) -> Option<(usize, usize)> {
@@ -143,13 +169,9 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
         environments: Vec::new(),
         open_ended: HashSet::new(),
     };
-    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let spot = |start: usize, end: usize| {
-        let line = starts.partition_point(|at| *at <= start);
-        let line_text = &text[starts[line - 1]..end];
-        let column = |at: usize| utf16_col(line_text, at - starts[line - 1]);
-        Spot { line: line as u32, start: column(start), end: column(end) }
-    };
+    let mut line_end = end_of_line(text, 0);
+    let mut columns = Columns { text, line: 1, start: 0, end: line_end, at: 0, column: 0 };
+    let mut switches = HashMap::new();
     let bytes = text.as_bytes();
     let mut braces: Vec<usize> = Vec::new();
     let mut defined: Option<Definition> = None;
@@ -164,34 +186,48 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
             }
             b'}' => {
                 if braces.pop().is_none() {
-                    scan.findings.push(unbalanced(file, &spot(i, i + 1), "Unmatched }".to_string()));
+                    scan.findings.push(unbalanced(file, &columns.spot(i, i + 1), "Unmatched }".to_string()));
                 }
+                let depth = braces.len();
                 if let Some(definition) = &mut defined
-                    && braces.len() <= definition.depth
+                    && (depth < definition.depth || (depth == definition.depth && definition.brackets == 0))
                 {
                     definition.groups -= 1;
-                    if definition.groups == 0 || braces.len() < definition.depth {
-                        scan.open_ended.extend(definition.open_ended().cloned());
+                    if definition.groups == 0 || depth < definition.depth {
+                        let uneven = definition.environments.drain().filter(|(_, balance)| *balance != 0);
+                        scan.open_ended.extend(uneven.map(|(name, _)| name));
                         defined = None;
                     }
                 }
                 i += 1;
             }
+            c @ (b'[' | b']') => {
+                if let Some(definition) = &mut defined
+                    && braces.len() == definition.depth
+                {
+                    let brackets = definition.brackets;
+                    definition.brackets = if c == b'[' { brackets + 1 } else { brackets.saturating_sub(1) };
+                }
+                i += 1;
+            }
             b'\\' => {
                 let (name, after) = read_command_name(bytes, i);
-                let line = &text[..end_of_line(text, after)];
-                if let Some(end) = inline_verbatim(line, name, after) {
+                if after > line_end {
+                    line_end = end_of_line(text, after);
+                }
+                if let Some(end) = inline_verbatim(&text[..line_end], name, after) {
                     i = end;
                     continue;
                 }
+                let line = &text[..text.floor_char_boundary(line_end.min(after + ARGUMENT))];
                 if defined.as_ref().is_some_and(|definition| braces.len() <= definition.depth)
-                    && matches!(name, "begin" | "end" | "label")
+                    && matches!(name, "begin" | "end" | "label" | "iffalse")
                 {
                     defined = None;
                 }
                 let argument = |after| parse_simple_brace_arg(line, after);
                 i = match name {
-                    "iffalse" => end_of_false(text, after).unwrap_or(after),
+                    "iffalse" if defined.is_none() => end_of_false(text, after, &mut switches).unwrap_or(after),
                     "url" | "nolinkurl" | "path" | "href" => {
                         let star = after + usize::from(bytes.get(after) == Some(&b'*'));
                         argument(skip_options(line.as_bytes(), star)).map_or(star, |(.., end)| end)
@@ -208,7 +244,8 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
                             continue;
                         }
                         if let Some(definition) = &mut defined {
-                            definition.environments.push((env.to_string(), begins));
+                            let balance = definition.environments.entry(env.to_string()).or_default();
+                            *balance += if begins { 1 } else { -1 };
                             i = end;
                             continue;
                         }
@@ -219,7 +256,7 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
                                 continue;
                             }
                         }
-                        scan.environments.push(Environment { name: env.to_string(), begins, at: spot(i, end) });
+                        scan.environments.push(Environment { name: env.to_string(), begins, at: columns.spot(i, end) });
                         if (begins && is_verbatim_env(env)) || (!begins && env == "document") {
                             break;
                         }
@@ -233,7 +270,7 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
                         let from = start + key.len() - key.trim_start().len();
                         let key = key.trim();
                         if defined.is_none() && !key.is_empty() && !key.contains('#') {
-                            let at = spot(from, from + key.len());
+                            let at = columns.spot(from, from + key.len());
                             scan.labels.push(LabelOccurrence { file: file.to_path_buf(), at, key: key.to_string() });
                         }
                         end
@@ -251,7 +288,8 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
                     }
                     _ => match definition(line, name, after) {
                         Some((groups, end)) if defined.is_none() => {
-                            defined = Some(Definition { depth: braces.len(), groups, environments: Vec::new() });
+                            let environments = HashMap::new();
+                            defined = Some(Definition { depth: braces.len(), groups, brackets: 0, environments });
                             end
                         }
                         _ => after,
@@ -263,7 +301,7 @@ fn scan_file(file: &Path, text: &str) -> FileScan {
     }
 
     for open in braces {
-        scan.findings.push(unbalanced(file, &spot(open, open + 1), "Unclosed {".to_string()));
+        scan.findings.push(unbalanced(file, &columns.spot(open, open + 1), "Unclosed {".to_string()));
     }
     scan
 }
@@ -277,10 +315,12 @@ fn match_environments(scan: &FileScan, open_ended: &HashSet<String>, findings: &
     }
     let unclosed = |open: &Environment| unbalanced(file, &open.at, format!("Unclosed \\begin{{{}}}", open.name));
     let mut stack: Vec<&Environment> = Vec::new();
+    let mut open: HashMap<&str, usize> = HashMap::new();
     for environment in checked() {
         let Environment { name, begins, at } = environment;
         if *begins {
             stack.push(environment);
+            *open.entry(name).or_default() += 1;
             continue;
         }
         if let Some(left) = ends.get_mut(name.as_str()) {
@@ -290,13 +330,19 @@ fn match_environments(scan: &FileScan, open_ended: &HashSet<String>, findings: &
             findings.push(unbalanced(file, at, format!("Unmatched \\end{{{name}}}")));
             continue;
         };
-        if let Some(open) = stack.iter().rposition(|open| open.name == *name) {
-            findings.extend(stack.drain(open + 1..).map(unclosed));
-            stack.pop();
+        if open.get(name.as_str()).is_some_and(|count| *count > 0) {
+            while let Some(top) = stack.pop() {
+                *open.entry(&top.name).or_default() -= 1;
+                if top.name == *name {
+                    break;
+                }
+                findings.push(unclosed(top));
+            }
         } else {
             let message = format!("\\begin{{{}}} on line {} ended by \\end{{{name}}}", top.name, top.at.line);
             findings.push(unbalanced(file, at, message));
             if ends.get(top.name.as_str()).is_none_or(|left| *left == 0) {
+                *open.entry(&top.name).or_default() -= 1;
                 stack.pop();
             }
         }
@@ -407,7 +453,7 @@ fn matches_key_command(kind: KeyKind, name: &str) -> bool {
                 | "thref"
                 | "Ref"
         ),
-        KeyKind::Citation => matches!(
+        KeyKind::Citation => takes_many_keys(name) || matches!(
             name,
             "cite"
                 | "citep"
@@ -438,10 +484,6 @@ fn matches_key_command(kind: KeyKind, name: &str) -> bool {
                 | "citeyearNP"
                 | "shortcite"
                 | "onlinecite"
-                | "cites"
-                | "parencites"
-                | "textcites"
-                | "autocites"
         ),
         KeyKind::Label => name == "label",
     }
@@ -495,7 +537,7 @@ pub fn find_key_column(line: &str, kind: KeyKind, key: &str) -> Option<(u32, u32
                         }
                     }
                     let groups = match name {
-                        name if name.ends_with("cites") => usize::MAX,
+                        name if takes_many_keys(name) => usize::MAX,
                         name if name.ends_with("range") => 2,
                         _ => 1,
                     };

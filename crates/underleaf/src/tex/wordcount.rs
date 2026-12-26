@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::check::resolve_tex_input;
 use crate::build::end_of_false;
-use super::lexer::{self, inline_verbatim, is_math_env, is_verbatim_env, read_command_name};
+use super::lexer::{self, inline_verbatim, is_math_env, is_verbatim_env, read_command_name, takes_many_keys};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FileWordCount {
@@ -206,6 +207,12 @@ fn is_skip_two_keep_third_cmd(name: &str) -> bool {
     matches!(name, "multicolumn" | "multirow" | "resizebox")
 }
 
+struct Source<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    ends: RefCell<HashMap<usize, Option<usize>>>,
+}
+
 fn takes_accent(name: &str) -> bool {
     matches!(
         name,
@@ -221,8 +228,8 @@ fn is_letter(name: &str) -> bool {
     )
 }
 
-fn letter(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
+fn letter(source: &Source, start: usize) -> Option<usize> {
+    let bytes = source.bytes;
     let (name, after) = read_command_name(bytes, start);
     let base = if name.starts_with(|c: char| c.is_ascii_alphabetic()) { lexer::skip_ws(bytes, after) } else { after };
     if is_letter(name) {
@@ -232,12 +239,12 @@ fn letter(text: &str, start: usize) -> Option<usize> {
         return None;
     }
     match bytes.get(base)? {
-        b'{' => group(bytes, base, b'{', b'}').filter(|end| *end > base + 2),
+        b'{' => group(source, base, b'{', b'}').filter(|end| *end > base + 2),
         b'\\' => {
             let (name, end) = read_command_name(bytes, base);
             is_letter(name).then(|| lexer::skip_ws(bytes, end))
         }
-        _ => text[base..].chars().next().filter(|c| c.is_alphabetic()).map(|c| base + c.len_utf8()),
+        _ => source.text[base..].chars().next().filter(|c| c.is_alphabetic()).map(|c| base + c.len_utf8()),
     }
 }
 
@@ -253,10 +260,10 @@ fn joins(text: &str, at: usize, ch: char) -> bool {
     }
 }
 
-fn braced_letter(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
+fn braced_letter(source: &Source, start: usize) -> Option<usize> {
+    let bytes = source.bytes;
     let first = start + 1;
-    let end = (bytes.get(first) == Some(&b'\\')).then(|| letter(text, first))??;
+    let end = (bytes.get(first) == Some(&b'\\')).then(|| letter(source, first))??;
     (bytes.get(end) == Some(&b'}')).then_some(end + 1)
 }
 
@@ -271,12 +278,18 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
-    let mut pos = skip_ws(bytes, i);
-    if bytes.get(pos) != Some(&open) {
+fn group(source: &Source, i: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = source.bytes;
+    let start = skip_ws(bytes, i);
+    if bytes.get(start) != Some(&open) {
         return None;
     }
-    let mut depth = 0usize;
+    let mut ends = source.ends.borrow_mut();
+    if let Some(end) = ends.get(&start) {
+        return *end;
+    }
+    let mut opened = Vec::new();
+    let mut pos = start;
     while pos < bytes.len() {
         match bytes[pos] {
             b'%' => {
@@ -284,10 +297,10 @@ fn group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
                 continue;
             }
             b'\\' => pos += 1,
-            c if c == open => depth += 1,
+            c if c == open => opened.push(pos),
             c if c == close => {
-                depth -= 1;
-                if depth == 0 {
+                ends.extend(opened.pop().map(|at| (at, Some(pos + 1))));
+                if opened.is_empty() {
                     return Some(pos + 1);
                 }
             }
@@ -295,27 +308,28 @@ fn group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
         }
         pos += 1;
     }
+    ends.extend(opened.into_iter().map(|at| (at, None)));
     None
 }
 
-fn skip_bracket_group(bytes: &[u8], i: usize) -> usize {
-    group(bytes, i, b'[', b']').unwrap_or(i)
+fn skip_bracket_group(source: &Source, i: usize) -> usize {
+    group(source, i, b'[', b']').unwrap_or(i)
 }
 
-fn skip_brace_group(bytes: &[u8], i: usize) -> usize {
-    group(bytes, i, b'{', b'}').unwrap_or(i)
+fn skip_brace_group(source: &Source, i: usize) -> usize {
+    group(source, i, b'{', b'}').unwrap_or(i)
 }
 
-fn skip_brackets(bytes: &[u8], mut i: usize) -> usize {
-    while let Some(end) = group(bytes, i, b'[', b']') {
+fn skip_brackets(source: &Source, mut i: usize) -> usize {
+    while let Some(end) = group(source, i, b'[', b']') {
         i = end;
     }
     i
 }
 
-fn skip_arguments(bytes: &[u8], mut i: usize, count: usize) -> usize {
+fn skip_arguments(source: &Source, mut i: usize, count: usize) -> usize {
     for _ in 0..count {
-        let Some(end) = group(bytes, skip_brackets(bytes, i), b'{', b'}') else { break };
+        let Some(end) = group(source, skip_brackets(source, i), b'{', b'}') else { break };
         i = end;
     }
     i
@@ -325,9 +339,9 @@ fn skip_link(bytes: &[u8], i: usize) -> usize {
     lexer::skip_group(bytes, lexer::skip_options(bytes, i), b'{', b'}').unwrap_or(i)
 }
 
-fn read_brace_content(text: &str, i: usize) -> Option<(&str, usize)> {
-    let end = group(text.as_bytes(), i, b'{', b'}')?;
-    Some((&text[skip_ws(text.as_bytes(), i) + 1..end - 1], end))
+fn read_brace_content<'a>(source: &Source<'a>, i: usize) -> Option<(&'a str, usize)> {
+    let end = group(source, i, b'{', b'}')?;
+    Some((&source.text[skip_ws(source.bytes, i) + 1..end - 1], end))
 }
 
 fn skip_to_eol(bytes: &[u8], i: usize) -> usize {
@@ -342,8 +356,8 @@ fn hidden_arguments(env: &str) -> usize {
     }
 }
 
-fn find_begin_document(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
+fn find_begin_document(source: &Source) -> Option<usize> {
+    let bytes = source.bytes;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -351,7 +365,7 @@ fn find_begin_document(text: &str) -> Option<usize> {
             b'\\' => {
                 let (name, after) = read_command_name(bytes, i);
                 if name == "begin"
-                    && let Some((env, end)) = read_brace_content(text, after)
+                    && let Some((env, end)) = read_brace_content(source, after)
                 {
                     if env.trim() == "document" {
                         return Some(end);
@@ -367,7 +381,8 @@ fn find_begin_document(text: &str) -> Option<usize> {
     None
 }
 
-fn skip_env_body(text: &str, start: usize, env_name: &str, verbatim: bool) -> usize {
+fn skip_env_body(source: &Source, start: usize, env_name: &str, verbatim: bool) -> usize {
+    let Source { text, bytes, .. } = *source;
     let needle = format!("\\end{{{env_name}}}");
     if verbatim {
         return text[start..]
@@ -375,7 +390,6 @@ fn skip_env_body(text: &str, start: usize, env_name: &str, verbatim: bool) -> us
             .map(|rel| start + rel + needle.len())
             .unwrap_or(text.len());
     }
-    let bytes = text.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
     while i < bytes.len() {
@@ -384,7 +398,7 @@ fn skip_env_body(text: &str, start: usize, env_name: &str, verbatim: bool) -> us
             b'\\' => {
                 let (name, after) = read_command_name(bytes, i);
                 if name == "begin" {
-                    if let Some((env, end)) = read_brace_content(text, after) {
+                    if let Some((env, end)) = read_brace_content(source, after) {
                         if env.trim() == env_name {
                             depth += 1;
                         }
@@ -392,7 +406,7 @@ fn skip_env_body(text: &str, start: usize, env_name: &str, verbatim: bool) -> us
                         continue;
                     }
                 } else if name == "end"
-                    && let Some((env, end)) = read_brace_content(text, after)
+                    && let Some((env, end)) = read_brace_content(source, after)
                 {
                     if env.trim() == env_name {
                         depth -= 1;
@@ -458,8 +472,9 @@ struct SingleFileCount {
 }
 
 fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFileCount {
+    let source = &Source { text, bytes: text.as_bytes(), ends: RefCell::default() };
     let start_pos = if check_preamble {
-        find_begin_document(text).unwrap_or(0)
+        find_begin_document(source).unwrap_or(0)
     } else {
         0
     };
@@ -479,6 +494,8 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
         *in_word = true;
     };
     let mut inputs = Vec::new();
+    let mut line_end = skip_to_eol(bytes, start_pos);
+    let mut switches = HashMap::new();
 
     let mut brace_stack: Vec<Bucket> = Vec::new();
     let mut float_depth = 0usize;
@@ -512,7 +529,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
             b'{' => {
                 if active_bucket != Bucket::Skip
                     && pending_bucket.is_none()
-                    && let Some(end) = braced_letter(text, i)
+                    && let Some(end) = braced_letter(source, i)
                 {
                     count(active_bucket, &mut in_word);
                     i = end;
@@ -537,7 +554,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     continue;
                 }
                 if active_bucket != Bucket::Skip
-                    && let Some(end) = letter(text, i)
+                    && let Some(end) = letter(source, i)
                 {
                     count(active_bucket, &mut in_word);
                     i = end;
@@ -552,29 +569,31 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = skip_paren_or_bracket_math(bytes, after, b']');
                     continue;
                 }
-                let line = &text[..skip_to_eol(bytes, after)];
-                if let Some(end) = inline_verbatim(line, name, after) {
+                if after > line_end {
+                    line_end = skip_to_eol(bytes, after);
+                }
+                if let Some(end) = inline_verbatim(&text[..line_end], name, after) {
                     i = end;
                     continue;
                 }
                 if name == "begin" {
-                    if let Some((env, end)) = read_brace_content(text, after) {
+                    if let Some((env, end)) = read_brace_content(source, after) {
                         let env_trimmed = env.trim();
                         let after_opt = match hidden_arguments(env_trimmed) {
-                            0 => skip_bracket_group(bytes, end),
-                            arguments => skip_arguments(bytes, end, arguments),
+                            0 => skip_bracket_group(source, end),
+                            arguments => skip_arguments(source, end, arguments),
                         };
                         match classify_env(env_trimmed) {
                             EnvKind::Skip => {
                                 i = skip_env_body(
-                                    text,
+                                    source,
                                     after_opt,
                                     env_trimmed,
                                     is_verbatim_env(env_trimmed),
                                 );
                             }
                             EnvKind::Math => {
-                                i = skip_env_body(text, after_opt, env_trimmed, false);
+                                i = skip_env_body(source, after_opt, env_trimmed, false);
                             }
                             EnvKind::Float => {
                                 float_depth += 1;
@@ -590,7 +609,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     continue;
                 }
                 if name == "end" {
-                    if let Some((env, end)) = read_brace_content(text, after) {
+                    if let Some((env, end)) = read_brace_content(source, after) {
                         let env_trimmed = env.trim();
                         if env_trimmed == "document" {
                             break;
@@ -605,7 +624,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     continue;
                 }
                 if name == "input" || name == "include" {
-                    if let Some((target, end)) = read_brace_content(text, after) {
+                    if let Some((target, end)) = read_brace_content(source, after) {
                         if active_bucket != Bucket::Skip {
                             let t = target.trim();
                             if !t.is_empty() && !t.contains('#') {
@@ -619,22 +638,24 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     continue;
                 }
                 if name == "iffalse" {
-                    i = end_of_false(text, after).unwrap_or(after);
+                    i = end_of_false(text, after, &mut switches).unwrap_or(after);
                     continue;
                 }
                 if matches!(name, "url" | "nolinkurl" | "path" | "href") {
-                    i = skip_link(line.as_bytes(), after + usize::from(bytes.get(after) == Some(&b'*')));
+                    let line = &bytes[..line_end.min(after + lexer::ARGUMENT)];
+                    i = skip_link(line, after + usize::from(bytes.get(after) == Some(&b'*')));
                     continue;
                 }
-                if name.ends_with("cites") {
-                    i = skip_arguments(bytes, after, usize::MAX);
+                if takes_many_keys(name) {
+                    let star = after + usize::from(bytes.get(after) == Some(&b'*'));
+                    i = skip_arguments(source, star, usize::MAX);
                     continue;
                 }
                 if is_heading_cmd(name) {
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
                     }
-                    let p = skip_bracket_group(bytes, after);
+                    let p = skip_bracket_group(source, after);
                     pending_bucket = Some(Bucket::Heading);
                     i = p;
                     continue;
@@ -643,7 +664,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
                     }
-                    let p = skip_bracket_group(bytes, after);
+                    let p = skip_bracket_group(source, after);
                     pending_bucket = Some(Bucket::Caption);
                     i = p;
                     continue;
@@ -652,31 +673,31 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
                     }
-                    i = skip_brace_group(bytes, skip_brackets(bytes, after));
+                    i = skip_brace_group(source, skip_brackets(source, after));
                     continue;
                 }
                 if is_skip_two_args_cmd(name) {
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
                     }
-                    let p = skip_brace_group(bytes, after);
-                    let p = skip_bracket_group(bytes, p);
-                    let p = skip_bracket_group(bytes, p);
-                    i = skip_brace_group(bytes, p);
+                    let p = skip_brace_group(source, after);
+                    let p = skip_bracket_group(source, p);
+                    let p = skip_bracket_group(source, p);
+                    i = skip_brace_group(source, p);
                     continue;
                 }
                 if is_skip_first_keep_second_cmd(name) {
-                    let p = skip_bracket_group(bytes, after);
-                    i = skip_brace_group(bytes, p);
+                    let p = skip_bracket_group(source, after);
+                    i = skip_brace_group(source, p);
                     continue;
                 }
                 if is_skip_two_keep_third_cmd(name) {
-                    let p = skip_brace_group(bytes, after);
-                    i = skip_brace_group(bytes, p);
+                    let p = skip_brace_group(source, after);
+                    i = skip_brace_group(source, p);
                     continue;
                 }
                 if name == "hyperref" || name == "item" {
-                    i = skip_bracket_group(bytes, after);
+                    i = skip_bracket_group(source, after);
                     continue;
                 }
                 i = after;

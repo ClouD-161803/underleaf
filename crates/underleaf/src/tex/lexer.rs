@@ -1,9 +1,19 @@
+pub const ARGUMENT: usize = 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
     Literal,
     Text,
-    Message,
+    Message(u8),
     List,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Math {
+    Dollar,
+    Dollars,
+    Parenthesis,
+    Display,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -12,7 +22,7 @@ pub struct ScanState {
     group: Option<(Group, usize)>,
     awaiting: Option<Group>,
     awaiting_in: bool,
-    math: bool,
+    math: Option<(Math, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +67,11 @@ impl LineScan {
         self.protected.push(ByteRange { start, end });
     }
 
-    fn set_math(&mut self, state: &mut ScanState, at: usize, math: bool) {
-        if state.math != math {
-            state.math = math;
+    fn set_math(&mut self, state: &mut ScanState, at: usize, math: Option<Math>) {
+        if state.math.is_some() != math.is_some() {
             self.math_switches.push(at);
         }
+        state.math = math.map(|math| (math, 0));
     }
 }
 
@@ -121,10 +131,10 @@ fn protected_argument(name: &str) -> Option<Group> {
         "url" | "nolinkurl" | "path" | "href" => Some(Group::Literal),
         "texttt" | "includegraphics" | "input" | "include" | "bibliography" | "addbibresource" | "externaldocument"
         | "lstinputlisting" | "ensuremath" => Some(Group::Text),
-        "PackageWarning" | "PackageWarningNoLine" | "PackageError" | "PackageInfo" | "ClassWarning"
-        | "ClassWarningNoLine" | "ClassError" | "ClassInfo" | "typeout" | "message" | "errmessage" => {
-            Some(Group::Message)
-        }
+        "typeout" | "message" | "errmessage" => Some(Group::Message(1)),
+        "PackageWarning" | "PackageWarningNoLine" | "PackageInfo" | "ClassWarning" | "ClassWarningNoLine"
+        | "ClassInfo" => Some(Group::Message(2)),
+        "PackageError" | "ClassError" => Some(Group::Message(3)),
         "pgfplotsinvokeforeach" => Some(Group::List),
         _ => None,
     }
@@ -219,6 +229,25 @@ pub fn inline_verbatim(line: &str, name: &str, after: usize) -> Option<usize> {
     Some(group(bytes, start, b'{', b'}', false).unwrap_or_else(|| delimited(line, start)))
 }
 
+pub fn takes_many_keys(name: &str) -> bool {
+    matches!(
+        name,
+        "cites"
+            | "parencites"
+            | "textcites"
+            | "footcites"
+            | "footcitetexts"
+            | "autocites"
+            | "smartcites"
+            | "supercites"
+            | "Cites"
+            | "Parencites"
+            | "Textcites"
+            | "Autocites"
+            | "Smartcites"
+    )
+}
+
 fn environment(line: &str, after: usize) -> Option<(&str, usize)> {
     let start = skip_ws(line.as_bytes(), after);
     let rest = line.get(start..)?.strip_prefix('{')?;
@@ -240,9 +269,9 @@ pub fn scan_line(line: &str, state: &mut ScanState) -> LineScan {
         state.verbatim_env = None;
     }
     if line.trim().is_empty() {
-        state.math = false;
+        state.math = None;
     }
-    scan.math_at_start = state.math;
+    scan.math_at_start = state.math.is_some();
     scan_from(line, start, state, &mut scan);
     protect_paths(line, &mut scan);
     scan.merge();
@@ -268,7 +297,10 @@ fn scan_from(line: &str, mut i: usize, state: &mut ScanState, scan: &mut LineSca
                 i += 1;
             }
             state.group = (depth > 0).then_some((group, depth));
-            state.awaiting = (depth == 0 && group == Group::Message).then_some(group);
+            state.awaiting = match group {
+                Group::Message(left) if depth == 0 && left > 1 => Some(Group::Message(left - 1)),
+                _ => None,
+            };
             if scan.comment_start.is_some() {
                 scan.protect(start, bytes.len());
                 return;
@@ -315,8 +347,25 @@ fn scan_from(line: &str, mut i: usize, state: &mut ScanState, scan: &mut LineSca
                 i += 1;
             }
             b'$' => {
-                scan.set_math(state, i, !state.math);
-                i += if bytes.get(i + 1) == Some(&b'$') { 2 } else { 1 };
+                let double = bytes.get(i + 1) == Some(&b'$');
+                let (math, length) = match state.math {
+                    None if double => (Some(Math::Dollars), 2),
+                    None => (Some(Math::Dollar), 1),
+                    Some((Math::Dollar, 0)) => (None, 1),
+                    Some((Math::Dollars, 0)) if double => (None, 2),
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                scan.set_math(state, i, math);
+                i += length;
+            }
+            b'{' | b'}' => {
+                if let Some((_, depth)) = &mut state.math {
+                    *depth = if bytes[i] == b'{' { *depth + 1 } else { depth.saturating_sub(1) };
+                }
+                i += 1;
             }
             b'f' if word("foreach") => {
                 state.awaiting_in = true;
@@ -341,8 +390,10 @@ fn scan_command(line: &str, start: usize, state: &mut ScanState, scan: &mut Line
         return end;
     }
     match name {
-        "(" | "[" => scan.set_math(state, start, true),
-        ")" | "]" => scan.set_math(state, start, false),
+        "(" if state.math.is_none() => scan.set_math(state, start, Some(Math::Parenthesis)),
+        ")" if state.math.is_some_and(|(math, _)| math == Math::Parenthesis) => scan.set_math(state, start, None),
+        "[" => scan.set_math(state, start, Some(Math::Display)),
+        "]" => scan.set_math(state, start, None),
         "foreach" | "pgfplotsforeachungrouped" => state.awaiting_in = true,
         "begin" | "end" => {
             let Some((env, end)) = environment(line, after) else { return after };
@@ -357,7 +408,7 @@ fn scan_command(line: &str, start: usize, state: &mut ScanState, scan: &mut Line
                 return end;
             }
             if is_math_env(env) {
-                scan.set_math(state, start, name == "begin");
+                scan.set_math(state, start, (name == "begin").then_some(Math::Display));
             }
             return end;
         }
