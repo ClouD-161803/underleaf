@@ -16,7 +16,7 @@ use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::build::{Finding, Kind};
-use workspace::{AppState, MultiWorkspace, Workspace};
+use workspace::{AppState, ItemHandle as _, MultiWorkspace, Workspace};
 
 use crate::{
     Jump,
@@ -352,6 +352,30 @@ async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppConte
     })
     .await;
     assert_eq!(cursor, from);
+}
+
+#[gpui::test]
+async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) {
+    let (_, workspace, cx) = open_folder(serde_json::json!({"a.tex": ""}), cx).await;
+    let editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path("/dir/a.tex".into(), Default::default(), window, cx)
+        })
+        .await
+        .unwrap();
+    let _folder = Folder::new();
+    cx.executor().allow_parking();
+    let view = workspace.update_in(cx, |workspace, window, cx| {
+        crate::show_paper(workspace, "/dir/a.tex".into(), window, cx)
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_ne!(
+            workspace.pane_for(&view).as_ref(),
+            Some(workspace.active_pane())
+        );
+    });
+    cx.update(|window, cx| assert!(editor.item_focus_handle(cx).contains_focused(window, cx)));
 }
 
 async fn real_project(folder: &Folder, cx: &mut TestAppContext) -> Entity<Project> {

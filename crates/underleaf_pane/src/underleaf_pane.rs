@@ -15,8 +15,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, MultiBufferOffsetUtf16, SelectMode, ToPoint as _};
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, KeyBinding, Task, TaskExt as _,
-    Window, actions,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
+    Task, TaskExt as _, Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
@@ -307,10 +307,13 @@ fn show_paper(
         .find_map(|editor| workspace.pane_for(&editor))
         .filter(|_| active_tex(workspace, cx).is_none())
         .unwrap_or_else(|| workspace.active_pane().clone());
+    let focused = window.focused(cx);
     let pane = workspace.adjacent_pane_of(&source, window, cx);
     let weak = cx.weak_entity();
     let view = cx.new(|cx| PdfView::new(paper, None, weak, window, cx));
     workspace.add_item(pane, Box::new(view.clone()), None, false, false, window, cx);
+    let focused = focused.unwrap_or_else(|| source.focus_handle(cx));
+    window.focus(&focused, cx);
     view
 }
 
