@@ -15,11 +15,6 @@ fn position(m: &SearchMatch) -> (usize, usize) {
     (m.page, m.glyphs.start)
 }
 
-pub(crate) fn match_index_from(matches: &[SearchMatch], from: Caret) -> Option<usize> {
-    let idx = matches.partition_point(|m| position(m) < (from.page, from.glyph));
-    (!matches.is_empty()).then(|| idx % matches.len())
-}
-
 pub(crate) fn step_index(
     matches: &[SearchMatch],
     from: Caret,
