@@ -647,6 +647,69 @@ fn a_running_head_leads_to_the_short_title() {
 }
 
 #[test]
+fn a_word_at_the_edge_of_a_column_keeps_its_line() {
+    let mut seed = 11u32;
+    let mut word = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let letter = |at: u32| char::from(b'a' + (seed >> (8 + 3 * at)) as u8 % 26);
+        (0..6).map(letter).collect::<String>()
+    };
+    let lines: Vec<String> = (0..80)
+        .map(|_| (0..5).map(|_| word()).collect::<Vec<_>>().join(" "))
+        .collect();
+    let mut made = made("columns", &(lines.join("\n") + "\n"), &[]);
+    let mut records = String::new();
+    let mut glue = |row: usize, x: f32, y: f32| {
+        let place = |value: f32| (value * 65781.76) as i64;
+        records += &format!("g1,{}:{},{}\n", row + 1, place(x), place(y));
+    };
+    let mut page = PageText::default();
+    for (row, line) in lines.iter().enumerate() {
+        let baseline = 100.0 + 12.0 * (row % 40) as f32;
+        let mut x = 72.0 + 175.0 * (row / 40) as f32;
+        for ch in line.chars() {
+            if ch == ' ' {
+                glue(row, x, baseline);
+            }
+            let rect = Rect {
+                x0: x,
+                y0: baseline - 8.0,
+                x1: x + 5.0,
+                y1: baseline + 2.0,
+            };
+            page.glyphs.push(Glyph {
+                text: ch.to_string(),
+                rect,
+                baseline,
+                size: 10.0,
+                order: page.glyphs.len() as u32,
+            });
+            x += 5.0;
+        }
+        glue(row, x, baseline);
+    }
+    let file = made.folder.join("main.synctex");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace('}', &(records + "}"))).unwrap();
+    made.sync = SyncTex::open(&file).unwrap();
+    let mut glyph = 0;
+    for (row, line) in lines.iter().enumerate() {
+        for (at, ch) in line.chars().enumerate() {
+            let origin = made.sync.inverse(0, &page, At::Glyph(glyph), &[]).unwrap();
+            let place = Position {
+                line: row as u32,
+                column: at as u32,
+            };
+            assert!(
+                ch == ' ' || origin.position == place,
+                "{row} {at} {origin:?}"
+            );
+            glyph += 1;
+        }
+    }
+}
+
+#[test]
 fn contents_without_a_source_have_no_origin() {
     let contents = "\\contentsline {section}{\\numberline {1}Mud}{1}{}%\n";
     let files = [("main.tex", "\\section{Mud}\n"), ("main.toc", contents)];

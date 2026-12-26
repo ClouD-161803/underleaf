@@ -245,7 +245,8 @@ fn find_hints(
         }
         (before, after)
     };
-    let mut hints = vec![None; text.glyphs.len()];
+    let mut hints: Vec<Option<Hint>> = vec![None; text.glyphs.len()];
+    let mut last: Option<u32> = None;
     for &index in order {
         let glyph = &text.glyphs[index as usize];
         let (before, after) = around(&strong, glyph.rect.x0, glyph.rect.x1, glyph.baseline);
@@ -271,7 +272,7 @@ fn find_hints(
             (Some((left, a)), Some((right, b))) => {
                 if line(a).0 == line(b).0 && a.abs_diff(b) < 60 {
                     hint(a, b, b, true)
-                } else if left < right {
+                } else if last.map_or(left < right, |last| a.abs_diff(last) <= b.abs_diff(last)) {
                     hint(a, a, a, false)
                 } else {
                     hint(b, b, b, false)
@@ -284,6 +285,7 @@ fn find_hints(
                 _ => None,
             },
         };
+        last = hints[index as usize].map(|hint| hint.record).or(last);
     }
     fill_hints(text, order, records, context, &mut hints);
     hints
