@@ -1,6 +1,6 @@
 use super::*;
 use crate::page::Glyph;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,22 +21,96 @@ See equation~\eqref{eq:one}.
 \end{document}
 ";
 
-pub(super) fn build(name: &str, source: &str) -> PathBuf {
+fn folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("underleaf-pdf-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn build(name: &str, source: &str) -> Vec<u8> {
+    let folder = folder(name);
     std::fs::write(folder.join("main.tex"), source).unwrap();
+    latexmk(&folder)
+}
+
+fn latexmk(folder: &Path) -> Vec<u8> {
     let run = Command::new("latexmk")
         .args(["-pdf", "-interaction=nonstopmode", "main.tex"])
-        .current_dir(&folder)
+        .current_dir(folder)
         .output()
         .unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
-    folder.join("main.pdf")
+    let bytes = std::fs::read(folder.join("main.pdf")).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+    bytes
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn paper() -> &'static Document {
+    static PAPER: OnceLock<Document> = OnceLock::new();
+    PAPER.get_or_init(|| {
+        let folder = folder("paper");
+        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper"), &folder);
+        Document::from_bytes(latexmk(&folder)).unwrap()
+    })
+}
+
+fn pdfs(folder: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            pdfs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "pdf") {
+            out.push(path);
+        }
+    }
+}
+
+fn sound(document: &Document, name: &str) {
+    let pages = document.page_count();
+    assert!(pages > 0, "{name}");
+    for page in 0..pages {
+        let at = format!("{name} page {}", page + 1);
+        let size = document.page_size(page);
+        let bitmap = document.render(request(page, 1.0)).wait().unwrap();
+        assert_eq!(bitmap.width, size.width.ceil() as u32, "{at}");
+        assert!(bitmap.bgra.chunks_exact(4).any(|p| p[..3] != [255; 3]), "{at}");
+        let text = document.text(page).wait().unwrap();
+        for spans in [&text.lines, &text.paragraphs] {
+            let ends = spans.iter().map(|s| s.end);
+            assert!(spans.iter().map(|s| s.start).eq(std::iter::once(0).chain(ends).take(spans.len())), "{at}");
+            assert_eq!(spans.last().map_or(0, |s| s.end), text.glyphs.len(), "{at}");
+        }
+        for word in &text.words {
+            assert!(text.lines.iter().any(|l| l.start <= word.start && word.end <= l.end), "{at}");
+        }
+        for glyph in &text.glyphs {
+            let rect = glyph.rect;
+            assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0, "{at} {glyph:?}");
+        }
+        for link in document.links(page).wait().unwrap().iter() {
+            if let Target::Page { page, .. } = &link.target {
+                assert!(*page < pages, "{at}");
+            }
+        }
+    }
 }
 
 fn sample() -> &'static Document {
     static SAMPLE: OnceLock<Document> = OnceLock::new();
-    SAMPLE.get_or_init(|| Document::open(build("sample", SOURCE)).unwrap())
+    SAMPLE.get_or_init(|| Document::from_bytes(build("sample", SOURCE)).unwrap())
 }
 
 fn joined(glyphs: &[Glyph]) -> String {
@@ -191,7 +265,7 @@ fn search_crosses_lines() {
 
 #[test]
 fn dropped_requests_are_skipped() {
-    let document = Document::open(build("queue", SOURCE)).unwrap();
+    let document = Document::from_bytes(build("queue", SOURCE)).unwrap();
     let start = std::time::Instant::now();
     let one = document.render(request(0, 8.0)).wait().unwrap();
     let single = start.elapsed();
@@ -204,4 +278,26 @@ fn dropped_requests_are_skipped() {
     first.wait().unwrap();
     document.render(request(0, 1.0)).wait().unwrap();
     assert!(start.elapsed() < single * 12 + Duration::from_millis(200));
+}
+
+#[test]
+fn a_paper_is_read() {
+    let document = paper();
+    assert_eq!(document.page_count(), 7);
+    sound(document, "paper");
+    let links: Vec<Link> = (0..7).flat_map(|p| document.links(p).wait().unwrap().to_vec()).collect();
+    assert!(links.iter().any(|l| matches!(l.target, Target::Page { .. })));
+    assert!(links.iter().any(|l| matches!(l.target, Target::Uri(_))));
+}
+
+#[test]
+fn papers_are_read() {
+    let Some(folder) = std::env::var_os("UNDERLEAF_PAPERS") else {
+        return;
+    };
+    let mut files = Vec::new();
+    pdfs(Path::new(&folder), &mut files);
+    for file in files {
+        sound(&Document::open(&file).unwrap(), &file.display().to_string());
+    }
 }
