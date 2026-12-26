@@ -922,23 +922,24 @@ impl<'a> Scanner<'a> {
                 self.display = display;
                 return at;
             }
-            "IfBooleanTF" | "IfNoValueTF" | "IfValueTF" => {
-                let parts = argument(span, end).and_then(|(next, test)| {
-                    let (next, yes) = argument(span, next)?;
-                    let (next, no) = argument(span, next)?;
-                    let set = argument(&test, 0).is_some_and(|(_, value)| !value.text.is_empty());
-                    let yes = if set == (name != "IfNoValueTF") {
-                        yes
-                    } else {
-                        no
-                    };
-                    Some((next, yes))
-                });
-                let Some((next, part)) = parts else {
+            "IfBooleanTF" | "IfBooleanT" | "IfBooleanF" | "IfValueTF" | "IfValueT" | "IfValueF"
+            | "IfNoValueTF" | "IfNoValueT" | "IfNoValueF" => {
+                let Some((mut at, test)) = argument(span, end) else {
                     return end;
                 };
-                self.nested(&part);
-                return next;
+                let set = argument(&test, 0).is_some_and(|(_, value)| !value.text.is_empty());
+                let hit = set != name.starts_with("IfNoValue");
+                let branches = [(name.contains('T'), hit), (name.ends_with('F'), !hit)];
+                for (_, taken) in branches.into_iter().filter(|(present, _)| *present) {
+                    let Some((next, part)) = argument(span, at) else {
+                        break;
+                    };
+                    if taken {
+                        self.nested(&part);
+                    }
+                    at = next;
+                }
+                return at;
             }
             "underset" => {
                 let parts = argument(span, end)
@@ -1599,6 +1600,12 @@ mod tests {
         assert_eq!(scan(text).1, "max(va)!b(uc)!");
         let text = "\\NewDocumentCommand{\\both}{t+ d<> e{^_} o m}{#6\\IfNoValueTF{#5}{u}{v}}\\both+{a}!\\both[b]{c}!";
         assert_eq!(scan(text).1, "a u!cv!".replace(' ', ""));
+    }
+
+    #[test]
+    fn a_condition_with_one_branch_prints_only_a_true_one() {
+        let text = "\\NewDocumentCommand{\\one}{s o}{\\IfBooleanT{#1}{a}\\IfBooleanF{#1}{b}\\IfValueT{#2}{c}\\IfValueF{#2}{d}\\IfNoValueT{#2}{e}\\IfNoValueF{#2}{f}}\\one!\\one*[x]!";
+        assert_eq!(scan(text).1, "bde!acf!");
     }
 
     #[test]
