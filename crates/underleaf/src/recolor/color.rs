@@ -4,6 +4,10 @@ const LINEAR_LUT_LEN: usize = 16385;
 const LINEAR_LUT_SCALE: f32 = (LINEAR_LUT_LEN - 1) as f32;
 const LIGHTNESS_KNEE: f32 = 0.75;
 const SEEN: u32 = 12;
+const BRIGHT: f32 = 0.44;
+const BRIGHT_SLOPE: f32 = 0.16;
+const PALE: f32 = 0.08;
+const VIVID: f32 = 0.155;
 const SPINE_FADE_INV_SQ: f32 = 625.0;
 
 struct Tables {
@@ -175,7 +179,12 @@ impl PaletteMap {
             t.srgb_to_linear[rgb[1] as usize],
             t.srgb_to_linear[rgb[2] as usize],
         );
-        let mapped = Self::map_t(1.0 - l, self.invert_curve);
+        let mut mapped = Self::map_t(1.0 - l, self.invert_curve);
+        if self.invert_curve {
+            let vivid = ((a.hypot(b) - PALE) / (VIVID - PALE)).clamp(0.0, 1.0);
+            let vivid = vivid * vivid * (3.0 - 2.0 * vivid);
+            mapped = mapped.max(vivid * (BRIGHT + BRIGHT_SLOPE * mapped));
+        }
         let l_out = self.bg_lab[0] + mapped * (self.fg_lab[0] - self.bg_lab[0]);
         let a_spine = self.bg_lab[1] + mapped * (self.fg_lab[1] - self.bg_lab[1]);
         let b_spine = self.bg_lab[2] + mapped * (self.fg_lab[2] - self.bg_lab[2]);
