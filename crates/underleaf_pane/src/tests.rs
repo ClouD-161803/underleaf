@@ -275,25 +275,118 @@ async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestCo
     }
 }
 
+async fn open_source(
+    project: Entity<Project>,
+    path: &Path,
+    cx: &mut TestAppContext,
+) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
+    let (windows, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+    let editor = open(&workspace, path, cx).await;
+    (workspace, editor, cx)
+}
+
+async fn open(
+    workspace: &Entity<Workspace>,
+    path: &Path,
+    cx: &mut VisualTestContext,
+) -> Entity<Editor> {
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(path.to_path_buf(), Default::default(), window, cx)
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap()
+}
+
+fn go_to(editor: &Entity<Editor>, row: u32, cx: &mut VisualTestContext) {
+    editor.update_in(cx, |editor, window, cx| {
+        editor.go_to_singleton_buffer_point(Point::new(row, 0), window, cx)
+    });
+}
+
+async fn jump_in_the_first_build(
+    folder: &Folder,
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Workspace>,
+    Entity<Editor>,
+    Entity<PdfView>,
+    &mut VisualTestContext,
+) {
+    let project = real_project(folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    go_to(&editor, 22, cx);
+    cx.dispatch_action(Jump);
+    let mut view = None;
+    wait(cx, |cx| {
+        view = workspace.read_with(cx, |workspace, cx| workspace.item_of_type::<PdfView>(cx));
+        view.is_some()
+    })
+    .await;
+    (workspace, editor, view.unwrap(), cx)
+}
+
+async fn end_of_build(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+    })
+    .await;
+    let mut rounds = 0;
+    wait(cx, |_| {
+        rounds += 1;
+        rounds > 50
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn a_late_jump_does_not_interrupt_typing(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, view, cx) = jump_in_the_first_build(&folder, cx).await;
+    let paper = view.read_with(cx, |view, _| view.paper().clone());
+    assert!(paper.read_with(cx, |paper, _| paper.pdf().is_none()));
+    go_to(&editor, 5, cx);
+    end_of_build(&paper, cx).await;
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor));
+    });
+    view.read_with(cx, |view, _| assert!(view.caret_text().is_none()));
+}
+
+#[gpui::test]
+async fn a_late_jump_does_not_reach_another_paper(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let other = folder.root().with_file_name("other.tex");
+    let text = "\\documentclass{article}\n\\begin{document}\nTides.\n\\end{document}\n";
+    std::fs::write(&other, text).unwrap();
+    let (workspace, _, view, cx) = jump_in_the_first_build(&folder, cx).await;
+    let paper = view.read_with(cx, |view, _| view.paper().clone());
+    assert!(paper.read_with(cx, |paper, _| paper.pdf().is_none()));
+    let editor = open(&workspace, &other, cx).await;
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| *view.paper() != paper)
+    })
+    .await;
+    end_of_build(&paper, cx).await;
+    let shown = view.read_with(cx, |view, _| view.paper().clone());
+    end_of_build(&shown, cx).await;
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor));
+    });
+    view.read_with(cx, |view, _| assert!(view.caret_text().is_none()));
+}
+
 #[gpui::test]
 async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let folder = Folder::new();
     let section = folder.root().with_file_name("sections/observations.tex");
-    init(cx);
-    let fs = RealFs::new(None, cx.executor());
-    let project = Project::test(fs, [folder.root().parent().unwrap()], cx).await;
-    let (windows, cx) =
-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
-    let editor = workspace
-        .update_in(cx, |workspace, window, cx| {
-            workspace.open_abs_path(section.clone(), Default::default(), window, cx)
-        })
-        .await
-        .unwrap()
-        .downcast::<Editor>()
-        .unwrap();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &section, cx).await;
     let text = std::fs::read_to_string(&section).unwrap();
     let (row, column) = text
         .lines()

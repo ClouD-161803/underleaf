@@ -400,11 +400,15 @@ fn jump(workspace: &mut Workspace, _: &Jump, window: &mut Window, cx: &mut Conte
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         return;
     };
-    let cursor = editor.update(cx, |editor, cx| {
+    let cursor = cursor(&editor, cx);
+    jump_to_pdf(workspace, editor, cursor, window, cx);
+}
+
+fn cursor(editor: &Entity<Editor>, cx: &mut App) -> Point {
+    editor.update(cx, |editor, cx| {
         let snapshot = editor.display_snapshot(cx);
         editor.selections.newest::<Point>(&snapshot).head()
-    });
-    jump_to_pdf(workspace, editor, cursor, window, cx);
+    })
 }
 
 fn jump_to_pdf(
@@ -418,6 +422,7 @@ fn jump_to_pdf(
         return;
     };
     let text = editor.read(cx).text(cx);
+    let start = cursor(&editor, cx);
     let position = Position {
         line: point.row,
         column: point.column,
@@ -434,28 +439,27 @@ fn jump_to_pdf(
         paper.update(cx, |paper, _| paper.loaded()).await.ok();
         loop {
             let spot = view.read_with(cx, |view, cx| {
-                (*view.paper() == paper).then(|| {
-                    let page = view.current_page();
-                    let (path, text) = (path.clone(), Some(text.clone()));
-                    paper.read(cx).forward(path, position, text, page, cx)
-                })
+                let page = view.current_page();
+                let (path, text) = (path.clone(), Some(text.clone()));
+                paper.read(cx).forward(path, position, text, page, cx)
             });
-            let Some(spot) = spot else {
-                return Ok(());
-            };
             let Some((spot, page, revision)) = spot.await else {
                 return Ok(());
             };
-            let shown = workspace.update_in(cx, |workspace, window, cx| {
-                let shown = view.update(cx, |view, cx| {
-                    *view.paper() == paper && view.show(spot, page, revision, cx)
-                });
+            let done = workspace.update_in(cx, |workspace, window, cx| {
+                if *view.read(cx).paper() != paper
+                    || workspace.active_item_as::<Editor>(cx).as_ref() != Some(&editor)
+                    || cursor(&editor, cx) != start
+                {
+                    return true;
+                }
+                let shown = view.update(cx, |view, cx| view.show(spot, page, revision, cx));
                 if shown {
                     workspace.activate_item(&view, true, true, window, cx);
                 }
                 shown
             })?;
-            if shown {
+            if done {
                 return Ok(());
             }
         }
@@ -495,9 +499,11 @@ fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut C
     let Some(pdf) = paper.outcome().and_then(|outcome| outcome.pdf.clone()) else {
         return;
     };
-    let copy = cx.background_spawn(async move { build::save_copy(&pdf, &root) });
+    let copy = guarded(cx, move || Some(build::save_copy(&pdf, &root)));
     cx.spawn(async move |workspace, cx| {
-        let path = copy.await?;
+        let Some(path) = copy.await.transpose()? else {
+            return Ok(());
+        };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         workspace.update(cx, |workspace, cx| tell(workspace, text::saved(&name), cx))
     })
