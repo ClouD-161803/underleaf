@@ -23,7 +23,7 @@ use underleaf::{
 use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::{
-    FitPage, FitText, Jump,
+    FitPage, FitText, Jump, ToggleFollow,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
@@ -477,6 +477,45 @@ async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppConte
     })
     .await;
     assert_eq!(cursor, from);
+}
+
+#[gpui::test]
+async fn the_pdf_follows_the_cursor_until_it_is_switched_off(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let letter = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (text, glyph) = view.caret_text()?;
+            Some(text.glyphs[glyph].text.clone())
+        })
+    };
+    let move_to = |column: u32, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.go_to_singleton_buffer_point(Point::new(22, column), window, cx)
+        });
+    };
+    move_to(0, cx);
+    wait(cx, |cx| letter(cx).as_deref() == Some("W")).await;
+    move_to(3, cx);
+    wait(cx, |cx| letter(cx).as_deref() == Some("p")).await;
+    cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    cx.dispatch_action(ToggleFollow);
+    move_to(0, cx);
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(letter(cx).as_deref(), Some("p"));
 }
 
 #[gpui::test]

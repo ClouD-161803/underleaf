@@ -21,7 +21,7 @@ use underleaf::{
     page::{PageText, Rect},
     pdf::{Bitmap, Palette, RenderRequest, Theme},
     shield,
-    synctex::{At, Spot},
+    synctex::{At, Position, Spot},
     view::{
         Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage, selection_rects,
     },
@@ -34,10 +34,10 @@ use workspace::{
 
 use crate::{
     FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ToggleDark, ToggleDraft,
-    ToggleStopAtFirstError,
+    ToggleFollow, ToggleStopAtFirstError,
     motion::follow,
     open_origin,
-    paper::{BuildState, Paper, PaperEvent},
+    paper::{BuildState, Paper, PaperEvent, follows, set_follows},
     save_and_build, tell, text,
 };
 
@@ -151,6 +151,8 @@ pub struct PdfView {
     places: HashMap<PathBuf, Place>,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
+    follows: bool,
+    sent: Option<(PathBuf, Position)>,
     flip: Option<Flip>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
@@ -182,6 +184,8 @@ impl PdfView {
             places: HashMap::new(),
             gesture: None,
             pressed: false,
+            follows: follows(cx),
+            sent: None,
             flip: None,
             settle: None,
             save_place: None,
@@ -262,6 +266,57 @@ impl PdfView {
         }
         self.arrive(spot, cx);
         true
+    }
+
+    pub fn sent(&mut self, path: PathBuf, position: Position) {
+        self.sent = Some((path, position));
+    }
+
+    pub fn find(
+        &mut self,
+        path: PathBuf,
+        position: Position,
+        text: impl FnOnce() -> String,
+        cx: &App,
+    ) -> Option<Task<Option<(Spot, Arc<PageText>, usize)>>> {
+        let sent = self.sent.take();
+        if !self.follows
+            || self.view.is_selecting()
+            || self.view.viewport().window_size().width <= 0.0
+            || sent.is_some_and(|sent| sent == (path.clone(), position))
+        {
+            return None;
+        }
+        let paper = self.paper.read(cx);
+        Some(paper.forward(path, position, Some(text()), self.current_page(), cx))
+    }
+
+    pub fn follow(
+        &mut self,
+        spot: Spot,
+        text: Arc<PageText>,
+        revision: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paper.read(cx).revision() != Some(revision) {
+            return;
+        }
+        if let Some(slot) = self.texts.0.get_mut(spot.page) {
+            *slot = Some(Text { revision, text });
+        }
+        self.guard(cx, |this, _| {
+            this.view
+                .arrive_from_source(spot.page, spot.glyph, spot.rect, false, &this.texts)
+        });
+        self.waiting = None;
+        self.place_changed(cx);
+        cx.notify();
+    }
+
+    fn toggle_follow(&mut self, _: &ToggleFollow, _: &mut Window, cx: &mut Context<Self>) {
+        self.follows = !self.follows;
+        set_follows(self.follows, cx);
+        cx.notify();
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
@@ -985,6 +1040,7 @@ impl PdfView {
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let options = self.paper.read(cx).options().clone();
         let focus = self.focus_handle.clone();
+        let follows = self.follows;
         PopoverMenu::new("build-menu")
             .trigger(
                 IconButton::new("build-options", IconName::ChevronDown).icon_size(IconSize::Small),
@@ -1000,6 +1056,7 @@ impl PdfView {
                             Box::new(ToggleStopAtFirstError),
                             options.stop_at_first_error,
                         )
+                        .action_checked(text::FOLLOW, Box::new(ToggleFollow), follows)
                         .separator()
                         .action(text::LOG, Box::new(OpenLog))
                         .action(text::COPY, Box::new(SaveCopy))
@@ -1177,6 +1234,7 @@ impl Render for PdfView {
             .when(RECOLOR, |this| {
                 this.on_action(cx.listener(Self::toggle_dark))
             })
+            .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
             .size_full()

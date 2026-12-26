@@ -8,6 +8,7 @@ pub const FAULT: &str = "The build stopped on an internal error.";
 pub const DARK: &str = "Switch dark mode";
 pub const DRAFT: &str = "Draft without images";
 pub const STOP: &str = "Stop at the first error";
+pub const FOLLOW: &str = "Follow the cursor";
 pub const LOG: &str = "Open the log";
 pub const COPY: &str = "Save a copy to Downloads";
 

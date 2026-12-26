@@ -27,6 +27,7 @@ use worktree::PathChange;
 use crate::{diagnostics::Panel, guarded, text};
 
 const TEXT_PAGES: usize = 8;
+const FOLLOW: &str = "underleaf-follow";
 const GENERATED: &[&str] = &["-blx.bib", "Notes.bib"];
 const STOP: Duration = Duration::from_millis(100);
 const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
@@ -467,6 +468,26 @@ pub fn is_source(path: &Path) -> bool {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| SOURCES.contains(&extension))
         && !GENERATED.iter().any(|ending| name.ends_with(ending))
+}
+
+pub fn follows(cx: &App) -> bool {
+    KeyValueStore::global(cx)
+        .read_kvp(FOLLOW)
+        .log_err()
+        .flatten()
+        .is_none()
+}
+
+pub fn set_follows(follows: bool, cx: &App) {
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        if follows {
+            store.delete_kvp(FOLLOW.into()).await
+        } else {
+            store.write_kvp(FOLLOW.into(), "off".into()).await
+        }
+    })
+    .detach_and_log_err(cx);
 }
 
 fn dark_key(root: &Path) -> String {

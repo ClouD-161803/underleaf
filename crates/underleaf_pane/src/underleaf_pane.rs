@@ -48,6 +48,7 @@ actions!(
         FitPage,
         ToggleDark,
         ToggleDraft,
+        ToggleFollow,
         ToggleStopAtFirstError,
         OpenLog,
         SaveCopy,
@@ -55,6 +56,7 @@ actions!(
 );
 
 const SETTLE: Duration = Duration::from_millis(100);
+const FOLLOW: Duration = Duration::from_millis(80);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
 const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
@@ -63,7 +65,7 @@ pub fn init(cx: &mut App) {
     shield::install(|info| log::error!("{info}"));
     register_serializable_item::<PdfView>(cx);
     cx.observe_new(watch_workspace).detach();
-    cx.observe_new(watch_double_clicks).detach();
+    cx.observe_new(watch_cursor).detach();
 }
 
 pub fn bind_default_keys(cx: &mut App) {
@@ -129,11 +131,12 @@ fn adds_folder(project: &Project, event: &project::Event, cx: &App) -> bool {
         .is_some_and(|worktree| worktree.read(cx).is_visible())
 }
 
-fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Editor>) {
+fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Editor>) {
     let Some(window) = window else {
         return;
     };
     let mut reported = None;
+    let mut following = None;
     cx.subscribe_in(
         &cx.entity(),
         window,
@@ -141,6 +144,7 @@ fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Con
             if !matches!(event, EditorEvent::SelectionsChanged { local: true }) {
                 return;
             }
+            following = tex_path(editor, cx).map(|path| follow_cursor(path, window, cx));
             let word = match editor.selections.pending_mode() {
                 Some(SelectMode::Word(word)) => Some(word),
                 _ => None,
@@ -178,6 +182,34 @@ fn watch_double_clicks(_: &mut Editor, window: Option<&mut Window>, cx: &mut Con
         },
     )
     .detach();
+}
+
+fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -> Task<()> {
+    cx.spawn_in(window, async move |editor, cx| {
+        cx.background_executor().timer(FOLLOW).await;
+        let found = editor.update_in(cx, |editor, window, cx| {
+            if !editor.focus_handle(cx).is_focused(window) {
+                return None;
+            }
+            let view = editor.workspace()?.read(cx).item_of_type::<PdfView>(cx)?;
+            let snapshot = editor.display_snapshot(cx);
+            let point = editor.selections.newest::<Point>(&snapshot).head();
+            let position = Position {
+                line: point.row,
+                column: point.column,
+            };
+            let spot = view.update(cx, |view, cx| {
+                view.find(path, position, || editor.text(cx), cx)
+            })?;
+            Some((view, spot))
+        });
+        let Some((view, spot)) = found.ok().flatten() else {
+            return;
+        };
+        if let Some((spot, text, revision)) = spot.await {
+            view.update(cx, |view, cx| view.follow(spot, text, revision, cx));
+        }
+    })
 }
 
 fn file_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
@@ -583,7 +615,9 @@ fn open_origin(
     cx: &mut Context<Workspace>,
 ) -> Task<Result<()>> {
     let paper = view.read(cx).paper().clone();
-    let editor = open_beside(workspace, view, origin.path.clone(), window, cx);
+    let path = origin.path.clone();
+    let editor = open_beside(workspace, view, path.clone(), window, cx);
+    let view = view.downgrade();
     cx.spawn_in(window, async move |_, cx| {
         let editor = editor.await?;
         let text = editor.read_with(cx, |editor, cx| editor.text(cx));
@@ -596,6 +630,11 @@ fn open_origin(
                 .read(cx)
                 .snapshot(cx)
                 .clip_point(Point::new(position.line, position.column), Bias::Left);
+            let position = Position {
+                line: point.row,
+                column: point.column,
+            };
+            view.update(cx, |view, _| view.sent(path, position)).ok();
             editor.go_to_singleton_buffer_point(point, window, cx);
         })
     })
