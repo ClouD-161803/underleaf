@@ -4,6 +4,7 @@ mod run;
 mod source;
 
 pub use root::{figure, find_root};
+pub(crate) use source::{end_of_false, end_of_line};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -93,12 +94,15 @@ pub struct Target {
     cache: PathBuf,
 }
 
-pub fn paper(root: &Path) -> Target {
+pub fn cache() -> PathBuf {
     let given = std::env::var_os("UNDERLEAF_CACHE").map(PathBuf::from).filter(|cache| cache.is_absolute());
-    let cache = given
+    given
         .or_else(|| source::home().map(|home| home.join("Library/Caches/underleaf")))
-        .unwrap_or_else(|| std::env::temp_dir().join("underleaf"));
-    Target { root: source::clean(root), figure: None, cache }
+        .unwrap_or_else(|| std::env::temp_dir().join("underleaf"))
+}
+
+pub fn paper(root: &Path) -> Target {
+    Target { root: source::clean(root), figure: None, cache: cache() }
 }
 
 impl Target {
