@@ -175,7 +175,7 @@ impl SyncTex {
             let lines = entry_lines(text, &sources);
             if lines.iter().any(|(_, start, end)| end > start) {
                 files.insert(*tag, File::Bibliography(lines));
-            } else if path.starts_with(&folder) {
+            } else if path.starts_with(&folder) && text.contains("\\bibitem") {
                 let source = Text::new(path.clone(), Style::Tex, text.clone(), &macros, &labels);
                 names.insert(path.clone(), sources.len());
                 files.insert(*tag, File::Source(sources.len()));
@@ -389,12 +389,13 @@ impl SyncTex {
         let source = &self.sources[index];
         let mut lines: Vec<(u32, u32, u32)> = Vec::new();
         if source.style == Style::Bib {
+            let line = line.min(source.lines.len() - 1);
+            let entry = |line: &usize| source.line(*line).starts_with('@');
+            let atom = source.first[(0..=line).rev().find(entry).unwrap_or(line)];
             for (file, kind) in &self.files {
                 if let File::Bibliography(entries) = kind {
-                    let line = line.min(source.lines.len() - 1);
-                    let atom = source.first[line];
                     for (at, (other, start, end)) in entries.iter().enumerate() {
-                        if *other == index && *start <= atom && atom <= *end && end > start {
+                        if *other == index && (*start..*end).contains(&atom) {
                             lines.push((*file, at as u32 + 1, at as u32 + 1));
                         }
                     }

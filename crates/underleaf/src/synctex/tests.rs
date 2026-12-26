@@ -544,6 +544,46 @@ fn a_short_running_head_leads_to_its_heading() {
 }
 
 #[test]
+fn a_line_of_a_bibliography_leads_to_its_own_entry() {
+    let entry = |key: &str, title: &str| {
+        format!("@book{{{key},\n  title = {{{title}}},\n  month = may\n}}\n\n")
+    };
+    let entries = entry("a", "Mud and reeds") + &entry("b", "Sand and stone");
+    let item =
+        "\\begin{thebibliography}{1}\n\\bibitem{a}\nMud and reeds.\n\\end{thebibliography}\n";
+    let files = [("main.tex", "\\bibliography{refs}\n"), ("main.bbl", item)];
+    let mut made = made_of("entries", &files, &[(2, 3, "[1] Mud and reeds.")]);
+    made.path = made.folder.join("refs.bib");
+    std::fs::write(&made.path, entries).unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    for line in 0..5 {
+        assert_eq!(made.sync.pages(&made.path, line), [0], "{line}");
+        assert_eq!(made.forward(line, 0, None).unwrap().page, 0, "{line}");
+    }
+    for line in 5..10 {
+        assert!(made.sync.pages(&made.path, line).is_empty(), "{line}");
+        assert_eq!(made.forward(line, 0, None), None, "{line}");
+    }
+}
+
+#[test]
+fn only_a_bibliography_written_by_hand_is_a_source() {
+    let text = "\\printbibliography\n";
+    for (name, bibliography, count) in [
+        (
+            "made",
+            "\\entry{a}{book}{}\n\\field{title}{Mud}\n\\endentry\n",
+            1,
+        ),
+        ("written", "\\bibitem{a}\nReed. Mud.\n", 2),
+    ] {
+        let files = [("main.tex", text), ("main.bbl", bibliography)];
+        let made = made_of(name, &files, &[(1, 1, "Mud")]);
+        assert_eq!(made.sync.inputs().len(), count, "{name}");
+    }
+}
+
+#[test]
 fn contents_without_a_source_have_no_origin() {
     let contents = "\\contentsline {section}{\\numberline {1}Mud}{1}{}%\n";
     let files = [("main.tex", "\\section{Mud}\n"), ("main.toc", contents)];

@@ -130,7 +130,7 @@ impl Source {
         found
     }
 
-    fn line(&self, line: usize) -> &str {
+    pub fn line(&self, line: usize) -> &str {
         let (start, end) = (self.offset(line, 0), self.offset(line, usize::MAX / 2));
         self.text[start as usize..end as usize].trim()
     }
