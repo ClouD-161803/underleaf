@@ -795,7 +795,8 @@ impl View {
             Ok(Some(page)) => {
                 if let Some(pt) = source.page_text(page) {
                     self.jump_caret(Caret { page, glyph: 0 }, pt);
-                    self.reveal_caret(source);
+                    self.viewport.scroll_to_page(page);
+                    self.viewport.reveal_if_outside(page, pt.glyphs[0].rect);
                 }
                 CommandOutcome::Done
             }

@@ -2436,6 +2436,32 @@ fn current_match_while_typing_is_the_one_that_enter_reaches() {
     }
 }
 
+#[test]
+fn document_start_shows_the_top_of_the_page() {
+    let doc_with_title_at = |y: f32| {
+        let mut doc = twenty_page_doc();
+        doc[0] = letter_page(&[&[line(200.0, y, &["A", "title"])]]);
+        doc
+    };
+    let doc = doc_with_title_at(120.0);
+    let mut view = zoomed(&doc, 2.5, 9000.0);
+    view.set_caret(Caret { page: 5, glyph: 0 }, &doc);
+    assert_eq!(view.run(Command::DocStart, &doc), CommandOutcome::Done);
+    assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 0 }));
+    assert_eq!(view.viewport().scroll().1, 0.0);
+
+    view.viewport_mut().scroll_to(300.0, 150.0);
+    view.run(Command::DocStart, &doc);
+    assert_eq!(view.viewport().scroll().1, 0.0);
+
+    let doc = doc_with_title_at(500.0);
+    let mut view = zoomed(&doc, 2.5, 9000.0);
+    view.set_caret(Caret { page: 5, glyph: 0 }, &doc);
+    view.run(Command::DocStart, &doc);
+    let (y0, y1) = caret_window_y(&view, &doc);
+    assert!(y0 >= 0.0 && y1 <= 600.0);
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,
