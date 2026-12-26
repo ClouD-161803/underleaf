@@ -1,0 +1,45 @@
+\section{Harmonic Decomposition and Spectral Sampling}\label{sec:harmonics}
+
+Because the orbits of the Earth and the Moon are eccentric and inclined relative to the equatorial plane, the quantities $r_{\mathrm{m}}$, $\delta_{\mathrm{m}}$, and $H_{\mathrm{m}}$ in Equation~\eqref{eq:spherical-cosine} are quasi-periodic functions of time. Doodson~\cite{doodson1921harmonic} expanded the tide-generating potential into a discrete sum of pure sinusoids whose angular frequencies are integer linear combinations of six fundamental astronomical rates:
+\begin{align}
+\omega_k &= n_1 \omega_{\tau} + n_2 \omega_{s} + n_3 \omega_{h} + n_4 \omega_{p} + n_5 \omega_{N'} + n_6 \omega_{p_s}, \label{eq:doodson-freq} \\
+\eta(t) &= z_0 + \sum_{k=1}^{K} f_k H_k \cos\bigl(\omega_k t + V_k + u_k - g_k\bigr), \label{eq:harmonic-sum}
+\end{align}
+where $z_0$ is mean sea level, $H_k$ and $g_k$ are the local harmonic amplitude and Greenwich phase lag of constituent $k$, $V_k$ is the astronomical equilibrium phase at $t = 0$, and $f_k$ and $u_k$ are slowly varying nodal modulation factors over the $18.61$-year lunar nodal cycle. The six rates in Equation~\eqref{eq:doodson-freq} correspond to mean lunar time $\tau$, mean lunar longitude $s$, mean solar longitude $h$, lunar perigee $p$, the negative longitude of the ascending lunar node $N'$, and solar perihelion $p_s$.
+
+\begin{table}[t]
+\centering
+\caption{Principal harmonic constituents of the astronomical tide, their angular speeds, periods, and relative equilibrium amplitudes normalized to $M_2$. Shallow-water overtide $M_4$ is included for comparison.}
+\label{tab:constituents}
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Symbol & Description & Speed ($\mathrm{deg}\,\mathrm{h}^{-1}$) & Period ($\mathrm{h}$) & Rel.\ amp. \\
+\midrule
+$M_2$ & Principal lunar semidiurnal & $28.984104$ & $12.4206$ & $1.000$ \\
+$S_2$ & Principal solar semidiurnal & $30.000000$ & $12.0000$ & $0.465$ \\
+$N_2$ & Larger lunar elliptic semidiurnal & $28.439730$ & $12.6583$ & $0.191$ \\
+$K_2$ & Lunisolar semidiurnal & $30.082137$ & $11.9672$ & $0.127$ \\
+$K_1$ & Lunisolar diurnal & $15.041069$ & $23.9345$ & $0.584$ \\
+$O_1$ & Principal lunar diurnal & $13.943036$ & $25.8193$ & $0.415$ \\
+$P_1$ & Principal solar diurnal & $14.958931$ & $24.0659$ & $0.193$ \\
+$M_4$ & Shallow-water quarter-diurnal overtide & $57.968208$ & $6.2103$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:constituents} lists the leading harmonic constituents that dominate open-ocean and coastal records. Notice that several pairs of frequencies lie remarkably close together. For instance, the solar semidiurnal line $S_2$ and the lunisolar declination line $K_2$ differ in speed by only $\Delta\omega = 0.082137\,\mathrm{deg}\,\mathrm{h}^{-1}$, corresponding to a beat period of half a tropical year ($182.6\,\mathrm{days}$). Similarly, the diurnal pair $K_1$ and $P_1$ share the same separation.
+
+Separating closely spaced spectral lines from a finite time series requires both adequate sampling rate and sufficient record duration. By the Nyquist--Shannon sampling theorem~\cite{shannon1948mathematical}, a continuous sea-level signal bandlimited to maximum frequency $f_{\max}$ can be reconstructed without aliasing from uniform samples spaced by $\Delta t < 1/(2 f_{\max})$. Hourly sampling ($\Delta t = 1\,\mathrm{h}$) captures all astronomical species as well as shallow-water overtides up to the sixth-diurnal band, whereas six-minute sampling is preferred in estuaries with strong nonlinear distortions.
+
+Record length $T$, in contrast, governs frequency resolution. Two constituents separated by angular frequency $\Delta\omega$ are cleanly resolved under the Rayleigh criterion whenever
+\begin{equation}\label{eq:rayleigh}
+T \ge \frac{2\pi}{\Delta\omega}.
+\end{equation}
+The continuous inner product over the observation window $[0, T]$ between two unit-amplitude cosines at frequencies $\omega_j$ and $\omega_k$ is given by the integral
+\begin{equation}\label{eq:orthogonality}
+\frac{2}{T} \int_{0}^{T} \cos(\omega_j t) \cos(\omega_k t)\,\mathrm{d}t
+= \frac{\sin\bigl((\omega_j - \omega_k) T\bigr)}{(\omega_j - \omega_k) T}
++ \frac{\sin\bigl((\omega_j + \omega_k) T\bigr)}{(\omega_j + \omega_k) T}.
+\end{equation}
+When the condition in Equation~\eqref{eq:rayleigh} holds, the cross-terms in Equation~\eqref{eq:orthogonality} remain small and the harmonic basis is nearly orthogonal. In practical analysis of irregularly gapped series, one evaluates the discrete normal equations directly; when uniform records are long, the fast Fourier transform of Cooley and Tukey~\cite{cooley1965algorithm} provides an efficient way to inspect the broadband residual spectrum alongside the discrete tidal lines. Questions about the maximum size and spacing of trigonometric sums with nearly commensurable frequencies also connect harmonic analysis to classical problems studied by Erdős in Fourier theory.
