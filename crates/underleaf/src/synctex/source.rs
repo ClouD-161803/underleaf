@@ -108,8 +108,8 @@ impl Source {
         let low = low.min(count - 1);
         let high = high.min(count - 1).max(low);
         let mut start = low.saturating_sub(slack);
-        for line in low..=high.min(low + GROUP) {
-            start = start.min(self.open[line] as usize);
+        for open in &self.open[low..=high.min(low + GROUP)] {
+            start = start.min(*open as usize);
         }
         let end = (high + slack).min(count - 1);
         (self.first[start], self.last[end].max(self.first[start]))

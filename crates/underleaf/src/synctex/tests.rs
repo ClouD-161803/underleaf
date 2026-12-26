@@ -221,7 +221,6 @@ fn a_heading_wins_over_its_entry_in_the_contents() {
         "4RotatingShallow-WaterDyn|amicsBecause",
     );
     let (file, position, _) = paper.inverse(paper.printed("4RotatingShallow-WaterDyn|amics5"));
-    println!("{file} {position:?}");
     let place = paper.source(&file, "\\section{Rotating Shallow-Water Dyn|amics}");
     assert_eq!((file.as_str(), position), ("sections/dynamics.tex", place));
 }
