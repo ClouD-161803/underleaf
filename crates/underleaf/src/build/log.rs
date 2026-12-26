@@ -450,7 +450,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
             let open = rest.rsplit_once('(').map(|(_, open)| open.trim_end_matches(')')).unwrap_or("{");
             let token = if open == "\\begingroup" { "\\begin{" } else { open };
             let Some(file) = opener(&mut cache, place, &place.root, number, token, false) else { continue };
-            let text = cache.lines(&file)[number as usize - 1].clone();
+            let Some(text) = (number as usize).checked_sub(1).and_then(|index| cache.lines(&file).get(index).cloned()) else { continue };
             let (start, end) = span(&text, Some(token), "");
             let message = lines[..index].iter().rev().find(|line| line.contains("occurred")).unwrap_or(line);
             let message = message.trim().trim_start_matches('(').trim_end_matches(')');

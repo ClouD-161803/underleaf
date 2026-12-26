@@ -848,6 +848,22 @@ fn generated_files_are_not_sources_in_place() {
 }
 
 #[test]
+fn a_group_entered_at_line_zero_is_skipped() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let place = super::log::Place {
+        root: folder.path("p/main.tex"),
+        folder: folder.path("p"),
+        real_folder: folder.path("p"),
+        work: folder.path("p/work"),
+        sources: vec![folder.path("p/main.tex")],
+        wrapper: None,
+        passed: false,
+    };
+    let log = "(\\end occurred inside a group at level 1)\n\n### simple group (level 1) entered at line 0 ({)\n";
+    assert!(super::log::read_log(log, &place).findings.is_empty());
+}
+
+#[test]
 fn a_build_in_place_is_not_stale() {
     let folder = Folder::with(&[
         ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\include{sub/a}\n\\end{document}\n"),
