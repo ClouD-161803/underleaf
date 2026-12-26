@@ -17,6 +17,10 @@ pub(crate) fn darken(
     palette: &Palette,
 ) {
     let size = (bitmap.width as usize, bitmap.height as usize);
+    let bytes = size.0.saturating_mul(size.1).saturating_mul(4);
+    if bytes == 0 || bitmap.bgra.len() != bytes {
+        return;
+    }
     let cover = shield::run(|| images.cover(place, page, size, figures, &palette.switched));
     let Some(Some(cover)) = cover else {
         return;
