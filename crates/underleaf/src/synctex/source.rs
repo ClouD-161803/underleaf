@@ -103,6 +103,31 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
+    pub fn headings(&self) -> Vec<(u32, u32)> {
+        let span = Span::file(&self.text);
+        let mut found = Vec::new();
+        let mut i = 0;
+        while let Some(at) = find_command(&self.text, i) {
+            let (name, end) = command(&self.text, at);
+            i = end;
+            if !matches!(
+                name,
+                "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph"
+            ) {
+                continue;
+            }
+            if let Some((_, title)) = argument(&span, hide(&span, star(&self.text, end), "o")) {
+                let (start, end) = title.range(0, title.text.len());
+                let atom = |offset: u32| self.atoms.partition_point(|atom| atom.start < offset);
+                let (start, end) = (atom(start) as u32, atom(end) as u32);
+                if end > start {
+                    found.push((start, end));
+                }
+            }
+        }
+        found
+    }
+
     fn line(&self, line: usize) -> &str {
         let (start, end) = (self.offset(line, 0), self.offset(line, usize::MAX / 2));
         self.text[start as usize..end as usize].trim()
@@ -401,6 +426,18 @@ impl Macros {
         };
         self.commands.insert(name.to_string(), entry);
     }
+}
+
+pub(super) fn entry_title(line: &str) -> Option<String> {
+    let line = line.trim_start().strip_prefix("\\contentsline")?;
+    let span = Span::file(line);
+    let (next, _) = argument(&span, 0)?;
+    let (_, title) = argument(&span, next)?;
+    let text = title.text.trim_start();
+    Some(match text.strip_prefix("\\numberline") {
+        Some(text) => text[hide(&Span::file(text), 0, "h")..].to_string(),
+        None => text.to_string(),
+    })
 }
 
 fn find_command(text: &str, from: usize) -> Option<usize> {

@@ -308,22 +308,31 @@ impl Drop for Made {
 }
 
 fn made(name: &str, tex: &str, printed: &[(u32, &str)]) -> Made {
+    let printed: Vec<_> = printed
+        .iter()
+        .map(|(line, text)| (1, *line, *text))
+        .collect();
+    made_of(name, &[("main.tex", tex)], &printed)
+}
+
+fn made_of(name: &str, files: &[(&str, &str)], printed: &[(usize, u32, &str)]) -> Made {
     let name = format!("underleaf-synctex-{}-{name}", std::process::id());
     let folder = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("main.tex");
-    std::fs::write(&path, tex).unwrap();
-    let mut sync = format!(
-        "SyncTeX Version:1\nInput:1:{}\nMagnification:1000\nUnit:1\nContent:\n{{1\n",
-        path.display()
-    );
+    let mut sync = String::from("SyncTeX Version:1\n");
+    for (index, (file, text)) in files.iter().enumerate() {
+        let path = folder.join(file);
+        std::fs::write(&path, text).unwrap();
+        sync += &format!("Input:{}:{}\n", index + 1, path.display());
+    }
+    sync += "Magnification:1000\nUnit:1\nContent:\n{1\n";
     let mut page = PageText::default();
-    for (row, (line, text)) in printed.iter().enumerate() {
+    for (row, (file, line, text)) in printed.iter().enumerate() {
         let baseline = 100.0 + 14.0 * row as f32;
         let mut x = 72.0;
         let glue = |x: f32| {
             let place = |value: f32| (value * 65781.76) as i64;
-            format!("g1,{line}:{},{}\n", place(x), place(baseline))
+            format!("g{file},{line}:{},{}\n", place(x), place(baseline))
         };
         sync += &glue(x);
         for ch in text.chars() {
@@ -349,8 +358,8 @@ fn made(name: &str, tex: &str, printed: &[(u32, &str)]) -> Made {
     std::fs::write(&file, sync).unwrap();
     Made {
         sync: SyncTex::open(file).unwrap(),
+        path: folder.join(files[0].0),
         folder,
-        path,
         page: Arc::new(page),
     }
 }
@@ -431,6 +440,33 @@ fn a_point_on_an_accent_finds_its_letter() {
     assert_eq!(origin.precision, Precision::Character);
     let spot = made.forward(0, origin.position.column, None).unwrap();
     assert_eq!(spot.glyph, Some(5));
+}
+
+#[test]
+fn a_short_entry_of_the_contents_leads_to_its_heading() {
+    let text =
+        "\\tableofcontents\n\\section{Mud}\nMud.\n\\section[Reed]{The reed}\n\\section{Mud}\n";
+    let entry = |number: u32, title: &str| {
+        format!("\\contentsline {{section}}{{\\numberline {{{number}}}{title}}}{{1}}{{}}%\n")
+    };
+    let contents = entry(1, "Mud") + &entry(2, "Reed") + &entry(3, "Mud");
+    let printed = [
+        (2, 1, "1 Mud 1"),
+        (2, 3, "3 Mud 1"),
+        (1, 2, "1 Mud"),
+        (1, 3, "Mud."),
+        (1, 5, "3 Mud"),
+    ];
+    let files = [("main.tex", text), ("main.toc", contents.as_str())];
+    let made = made_of("contents", &files, &printed);
+    for (glyph, line) in [(3, 1), (10, 4)] {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
+        let place = Position { line, column: 10 };
+        assert_eq!(origin.unwrap().position, place);
+    }
+    for (line, glyph) in [(1, 17), (4, 26)] {
+        assert_eq!(made.forward(line, 10, None).unwrap().glyph, Some(glyph));
+    }
 }
 
 #[test]

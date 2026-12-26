@@ -50,6 +50,7 @@ pub(super) struct PageMap {
 pub(super) enum File {
     Source(usize),
     Bibliography(Vec<(usize, u32, u32)>),
+    Contents(Vec<(usize, u32, u32)>),
     Derived,
 }
 
@@ -370,6 +371,10 @@ fn bands(hint: &Hint, context: &Context<'_>) -> Option<(usize, (u32, u32), bool)
             let slack = if hint.sure { 0 } else { 1 };
             let band = source.band(hint.low as usize, hint.high as usize, slack);
             Some((*index, band, true))
+        }
+        File::Contents(lines) => {
+            let line = lines.get(hint.high as usize)?;
+            (line.2 > line.1).then_some((line.0, (line.1, line.2), false))
         }
         File::Bibliography(lines) => {
             let line = lines.get(hint.high as usize).or(lines.last())?;
