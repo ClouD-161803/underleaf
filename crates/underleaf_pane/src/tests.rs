@@ -8,9 +8,9 @@ use std::{
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, NoopTextSystem, Render,
-    RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, canvas, div,
-    point, prelude::*, px, size,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, MouseButton, NoopTextSystem,
+    Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
+    canvas, div, point, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
@@ -446,6 +446,34 @@ async fn a_slow_scroll_passes_the_end_of_a_page(cx: &mut TestAppContext) {
         assert!((top(cx) - at - 2.0).abs() < 0.01, "{at} {}", top(cx));
         at = top(cx);
     }
+}
+
+#[gpui::test]
+async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    let word = "Harmonic";
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.find_word(word).is_some())
+    })
+    .await;
+    let (from, to) = view.read_with(cx, |view, _| view.find_word(word).unwrap());
+    cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    let copied = |cx: &mut VisualTestContext| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    };
+    cx.simulate_keystrokes("y");
+    assert_eq!(copied(cx), word);
+    cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
+    cx.simulate_keystrokes("v l l cmd-c");
+    assert_eq!(copied(cx), &word[..3]);
 }
 
 #[gpui::test]

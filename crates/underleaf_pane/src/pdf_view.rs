@@ -7,9 +7,10 @@ use std::{
 
 use gpui::{
     App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Corners, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PaintQuad, PinchEvent,
-    Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
-    TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill, outline, point, px, size,
+    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
+    Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas, ease_out_quint, fill,
+    outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use ui::{
@@ -21,7 +22,9 @@ use underleaf::{
     pdf::{Bitmap, Palette, RenderRequest, Theme},
     shield,
     synctex::{At, Spot},
-    view::{Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage},
+    view::{
+        Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage, selection_rects,
+    },
 };
 use util::ResultExt as _;
 use workspace::{
@@ -145,6 +148,7 @@ pub struct PdfView {
     unseen: Option<Spot>,
     places: HashMap<PathBuf, Place>,
     gesture: Option<(Gesture, Instant)>,
+    pressed: bool,
     flip: Option<Flip>,
     settle: Option<Task<()>>,
     save_place: Option<Task<()>>,
@@ -175,6 +179,7 @@ impl PdfView {
             unseen: None,
             places: HashMap::new(),
             gesture: None,
+            pressed: false,
             flip: None,
             settle: None,
             save_place: None,
@@ -319,6 +324,26 @@ impl PdfView {
     pub fn caret_text(&self) -> Option<(&PageText, usize)> {
         let caret = self.view.caret()?;
         Some((self.texts.page_text(caret.page)?, caret.glyph))
+    }
+
+    #[cfg(test)]
+    pub fn find_word(&self, word: &str) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let glyphs = &self.texts.page_text(0)?.glyphs;
+        let first = (0..glyphs.len()).find(|first| {
+            let text: String = glyphs[*first..]
+                .iter()
+                .take(word.len())
+                .map(|glyph| glyph.text.as_str())
+                .collect();
+            text == word
+        })?;
+        let middle = |glyph: usize| {
+            let rect = glyphs[glyph].rect;
+            let (x, y) = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
+            let (x, y) = self.view.viewport().to_window(0, x, y)?;
+            Some(self.bounds.origin + point(px(x), px(y)))
+        };
+        Some((middle(first)?, middle(first + word.len() - 1)?))
     }
 
     pub fn current_page(&self) -> Option<usize> {
@@ -606,8 +631,26 @@ impl PdfView {
         let caret = self.view.caret_rects(&self.texts);
         let focused = self.focus_handle.is_focused(window);
         let player = cx.theme().players().local();
+        let selection = self.view.selection();
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
+            if let Some((from, to)) = selection
+                && (from.page..=to.page).contains(&page.page)
+            {
+                let from = from.max(Caret {
+                    page: page.page,
+                    glyph: 0,
+                });
+                let to = to.min(Caret {
+                    page: page.page,
+                    glyph: usize::MAX,
+                });
+                for (_, rect) in selection_rects(from, to, &self.texts).unwrap_or_default() {
+                    frames
+                        .marks
+                        .push(fill(place(origin, rect), player.selection));
+                }
+            }
             if let Some(caret) = caret.filter(|caret| caret.page == page.page) {
                 frames
                     .marks
@@ -806,6 +849,7 @@ impl PdfView {
         let Some((clicked, hit)) = clicked else {
             return;
         };
+        self.pressed = matches!(clicked, Ok(Some(_)));
         if let Err(page) = clicked {
             self.request_text(page, cx);
         }
@@ -814,6 +858,27 @@ impl PdfView {
         {
             self.jump_from(hit.page, At::Point { x: hit.x, y: hit.y }, window, cx);
         }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pressed &= event.dragging();
+        if !self.pressed {
+            return;
+        }
+        let (x, y) = self.local(event.position);
+        self.guard(cx, |this, _| {
+            let Ok(Some(caret)) = this.view.hit_glyph(x, y, &this.texts) else {
+                return;
+            };
+            if this.view.caret() == Some(caret) {
+                return;
+            }
+            if !this.view.is_selecting() {
+                this.view.run(Command::ToggleVisual, &this.texts);
+            }
+            this.view.set_caret(caret, &this.texts);
+        });
         cx.notify();
     }
 
@@ -1079,6 +1144,7 @@ impl Render for PdfView {
                     .on_scroll(cx.listener(Self::scroll))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
                     .map(|this| match message {
                         Some(message) => this.child(
                             h_flex()

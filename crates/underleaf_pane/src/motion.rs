@@ -24,6 +24,8 @@ pub enum Motion {
     HalfPageUp,
     ParagraphBackward,
     ParagraphForward,
+    ToggleVisual,
+    Yank,
 }
 
 pub const KEYS: &[(&str, Motion)] = &[
@@ -56,6 +58,9 @@ pub const KEYS: &[(&str, Motion)] = &[
     ("ctrl-u", Motion::HalfPageUp),
     ("{", Motion::ParagraphBackward),
     ("}", Motion::ParagraphForward),
+    ("v", Motion::ToggleVisual),
+    ("y", Motion::Yank),
+    ("cmd-c", Motion::Yank),
 ];
 
 impl Motion {
@@ -78,6 +83,8 @@ impl Motion {
             Self::HalfPageUp => Command::HalfPageUp,
             Self::ParagraphBackward => Command::ParagraphBackward,
             Self::ParagraphForward => Command::ParagraphForward,
+            Self::ToggleVisual => Command::ToggleVisual,
+            Self::Yank => Command::Yank,
         }
     }
 }
