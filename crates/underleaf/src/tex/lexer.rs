@@ -1,0 +1,390 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Literal,
+    Text,
+    Message,
+    List,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScanState {
+    verbatim_env: Option<String>,
+    group: Option<(Group, usize)>,
+    awaiting: Option<Group>,
+    awaiting_in: bool,
+    math: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LineScan {
+    pub comment_start: Option<usize>,
+    pub whole_line_verbatim: bool,
+    protected: Vec<ByteRange>,
+    math_at_start: bool,
+    math_switches: Vec<usize>,
+}
+
+impl LineScan {
+    pub fn in_math(&self, at: usize) -> bool {
+        let switches = self.math_switches.partition_point(|switch| *switch <= at);
+        self.math_at_start ^ (switches % 2 == 1)
+    }
+
+    pub fn is_protected(&self, start: usize, end: usize) -> bool {
+        let at = self.protected.partition_point(|range| range.end <= start);
+        self.protected.get(at).is_some_and(|range| range.start < end)
+    }
+
+    fn merge(&mut self) {
+        self.protected.retain(|range| range.start < range.end);
+        self.protected.sort_by_key(|range| range.start);
+        self.protected.dedup_by(|next, last| {
+            let joined = next.start <= last.end;
+            if joined {
+                last.end = last.end.max(next.end);
+            }
+            joined
+        });
+    }
+
+    fn protect(&mut self, start: usize, end: usize) {
+        self.protected.push(ByteRange { start, end });
+    }
+
+    fn set_math(&mut self, state: &mut ScanState, at: usize, math: bool) {
+        if state.math != math {
+            state.math = math;
+            self.math_switches.push(at);
+        }
+    }
+}
+
+pub fn split_lines_with_endings(text: &str) -> Vec<(&str, &str)> {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let body = line.strip_suffix('\n').map_or(line, |body| body.strip_suffix('\r').unwrap_or(body));
+            line.split_at(body.len())
+        })
+        .collect()
+}
+
+pub fn is_verbatim_env(name: &str) -> bool {
+    matches!(
+        name,
+        "verbatim"
+            | "verbatim*"
+            | "Verbatim"
+            | "Verbatim*"
+            | "BVerbatim"
+            | "LVerbatim"
+            | "SaveVerbatim"
+            | "lstlisting"
+            | "minted"
+            | "tcblisting"
+            | "Highlighting"
+            | "alltt"
+            | "comment"
+            | "filecontents"
+            | "filecontents*"
+            | "pycode"
+            | "pyverbatim"
+            | "luacode"
+            | "luacode*"
+    )
+}
+
+pub fn is_math_env(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('*'),
+        "equation"
+            | "align"
+            | "gather"
+            | "multline"
+            | "flalign"
+            | "alignat"
+            | "eqnarray"
+            | "IEEEeqnarray"
+            | "dmath"
+            | "math"
+            | "displaymath"
+    )
+}
+
+fn protected_argument(name: &str) -> Option<Group> {
+    match name {
+        "url" | "nolinkurl" | "path" | "href" => Some(Group::Literal),
+        "texttt" | "includegraphics" | "input" | "include" | "bibliography" | "addbibresource" | "externaldocument"
+        | "lstinputlisting" | "ensuremath" => Some(Group::Text),
+        "PackageWarning" | "PackageWarningNoLine" | "PackageError" | "PackageInfo" | "ClassWarning"
+        | "ClassWarningNoLine" | "ClassError" | "ClassInfo" | "typeout" | "message" | "errmessage" => {
+            Some(Group::Message)
+        }
+        "pgfplotsinvokeforeach" => Some(Group::List),
+        _ => None,
+    }
+}
+
+fn takes_key(name: &str) -> bool {
+    match name {
+        "label" | "bibitem" => true,
+        "hyperref" => false,
+        name => name.ends_with("ref") || name.to_ascii_lowercase().contains("cite"),
+    }
+}
+
+pub fn read_command_name(bytes: &[u8], backslash_pos: usize) -> (&str, usize) {
+    let start = backslash_pos + 1;
+    if start >= bytes.len() {
+        return ("", bytes.len());
+    }
+    let mut end = start + 1;
+    if bytes[start].is_ascii_alphabetic() {
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+    } else {
+        while end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end += 1;
+        }
+    }
+    (std::str::from_utf8(&bytes[start..end]).unwrap_or(""), end)
+}
+
+pub fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+pub fn skip_group(bytes: &[u8], i: usize, open: u8, close: u8) -> Option<usize> {
+    group(bytes, i, open, close, true)
+}
+
+fn group(bytes: &[u8], i: usize, open: u8, close: u8, escapes: bool) -> Option<usize> {
+    let mut pos = skip_ws(bytes, i);
+    if bytes.get(pos) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' if escapes => pos += 1,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(pos + 1);
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    Some(bytes.len())
+}
+
+pub fn skip_options(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(end) = skip_group(bytes, i, b'[', b']') {
+        i = end;
+    }
+    i
+}
+
+fn delimited(line: &str, start: usize) -> usize {
+    let Some(delimiter) = line.get(start..).and_then(|rest| rest.chars().next()) else { return line.len() };
+    let from = start + delimiter.len_utf8();
+    line[from..].find(delimiter).map_or(line.len(), |at| from + at + delimiter.len_utf8())
+}
+
+pub fn inline_verbatim(line: &str, name: &str, after: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let star = after + usize::from(bytes.get(after) == Some(&b'*'));
+    let start = match name {
+        "verb" => return Some(delimited(line, star)),
+        "Verb" => skip_options(bytes, star),
+        "lstinline" => skip_ws(bytes, skip_options(bytes, after)),
+        "mintinline" | "mint" => {
+            let language = skip_options(bytes, after);
+            skip_ws(bytes, skip_group(bytes, language, b'{', b'}').unwrap_or(language))
+        }
+        _ => return None,
+    };
+    Some(group(bytes, start, b'{', b'}', false).unwrap_or_else(|| delimited(line, start)))
+}
+
+fn environment(line: &str, after: usize) -> Option<(&str, usize)> {
+    let start = skip_ws(line.as_bytes(), after);
+    let rest = line.get(start..)?.strip_prefix('{')?;
+    let end = rest.find('}')?;
+    Some((rest[..end].trim(), start + end + 2))
+}
+
+pub fn scan_line(line: &str, state: &mut ScanState) -> LineScan {
+    let mut scan = LineScan::default();
+    let mut start = 0;
+    if let Some(name) = &state.verbatim_env {
+        let close = format!("\\end{{{name}}}");
+        let Some(at) = line.find(&close) else {
+            scan.whole_line_verbatim = true;
+            return scan;
+        };
+        start = at + close.len();
+        scan.protect(0, start);
+        state.verbatim_env = None;
+    }
+    if line.trim().is_empty() {
+        state.math = false;
+    }
+    scan.math_at_start = state.math;
+    scan_from(line, start, state, &mut scan);
+    protect_paths(line, &mut scan);
+    scan.merge();
+    scan
+}
+
+fn scan_from(line: &str, mut i: usize, state: &mut ScanState, scan: &mut LineScan) {
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if let Some((group, mut depth)) = state.group {
+            let start = i;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'\\' => i += 1,
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    b'%' if group != Group::Literal => {
+                        scan.comment_start = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            state.group = (depth > 0).then_some((group, depth));
+            state.awaiting = (depth == 0 && group == Group::Message).then_some(group);
+            if scan.comment_start.is_some() {
+                scan.protect(start, bytes.len());
+                return;
+            }
+            i = i.min(bytes.len());
+            scan.protect(start, i);
+            continue;
+        }
+
+        if let Some(group) = state.awaiting {
+            let next = skip_ws(bytes, i);
+            match bytes.get(next) {
+                None => return,
+                Some(b'%') => i = next,
+                Some(b'[') if group != Group::List => {
+                    i = skip_options(bytes, next);
+                    scan.protect(next, i);
+                    continue;
+                }
+                Some(b'{') => {
+                    state.awaiting = None;
+                    state.group = Some((group, 1));
+                    scan.protect(next, next + 1);
+                    i = next + 1;
+                    continue;
+                }
+                _ => state.awaiting = None,
+            }
+        }
+
+        let word = |word: &str| {
+            line[i..].starts_with(word)
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                && !bytes.get(i + word.len()).is_some_and(u8::is_ascii_alphanumeric)
+        };
+        match bytes[i] {
+            b'%' => {
+                scan.comment_start = Some(i);
+                scan.protect(i, bytes.len());
+                return;
+            }
+            b'=' => {
+                state.awaiting = Some(Group::List);
+                i += 1;
+            }
+            b'$' => {
+                scan.set_math(state, i, !state.math);
+                i += if bytes.get(i + 1) == Some(&b'$') { 2 } else { 1 };
+            }
+            b'f' if word("foreach") => {
+                state.awaiting_in = true;
+                i += 7;
+            }
+            b'i' if state.awaiting_in && word("in") => {
+                state.awaiting_in = false;
+                state.awaiting = Some(Group::List);
+                i += 2;
+            }
+            b'\\' => i = scan_command(line, i, state, scan),
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+}
+
+fn scan_command(line: &str, start: usize, state: &mut ScanState, scan: &mut LineScan) -> usize {
+    let bytes = line.as_bytes();
+    let (name, after) = read_command_name(bytes, start);
+    if let Some(end) = inline_verbatim(line, name, after) {
+        scan.protect(start, end);
+        return end;
+    }
+    match name {
+        "(" | "[" => scan.set_math(state, start, true),
+        ")" | "]" => scan.set_math(state, start, false),
+        "foreach" | "pgfplotsforeachungrouped" => state.awaiting_in = true,
+        "begin" | "end" => {
+            let Some((env, end)) = environment(line, after) else { return after };
+            if name == "begin" && is_verbatim_env(env) {
+                let close = format!("\\end{{{env}}}");
+                let close_end = line[end..].find(&close).map(|at| end + at + close.len());
+                if close_end.is_none() {
+                    state.verbatim_env = Some(env.to_string());
+                }
+                let end = close_end.unwrap_or(bytes.len());
+                scan.protect(start, end);
+                return end;
+            }
+            if is_math_env(env) {
+                scan.set_math(state, start, name == "begin");
+            }
+            return end;
+        }
+        _ => {}
+    }
+    let star = after + usize::from(bytes.get(after) == Some(&b'*'));
+    if let Some(group) = protected_argument(name) {
+        state.awaiting = Some(group);
+        scan.protect(start, star);
+        return star;
+    }
+    if takes_key(name) {
+        let open = skip_options(bytes, star);
+        if let Some(end) = skip_group(bytes, open, b'{', b'}') {
+            scan.protect(open, end);
+        }
+    }
+    after
+}
+
+fn protect_paths(line: &str, scan: &mut LineScan) {
+    let limit = scan.comment_start.unwrap_or(line.len());
+    let mut start = 0;
+    for word in line[..limit].split_inclusive(|c: char| c.is_ascii_whitespace()) {
+        if word.contains('/') {
+            scan.protect(start, start + word.trim_ascii_end().len());
+        }
+        start += word.len();
+    }
+}
