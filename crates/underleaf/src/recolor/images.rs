@@ -14,6 +14,7 @@ const STEPS: usize = 1 << 18;
 const CURVES: usize = 1 << 20;
 const SAMPLES: usize = 1 << 26;
 const SIDE: u32 = u16::MAX as u32 / 2;
+const BESIDE: f64 = 36.0;
 
 struct Alpha {
     data: Vec<u8>,
@@ -277,6 +278,12 @@ fn pixels(place: Affine, rect: Rect, size: (usize, usize)) -> Option<Rect> {
     (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
 }
 
+fn apart(a: Rect, b: Rect) -> f64 {
+    let across = (a.x0 - b.x1).max(b.x0 - a.x1).max(0.0);
+    let down = (a.y0 - b.y1).max(b.y0 - a.y1).max(0.0);
+    across.hypot(down)
+}
+
 impl Images {
     pub(super) fn cover(
         &self,
@@ -286,7 +293,7 @@ impl Images {
         figures: &[Figure],
         switched: &[usize],
     ) -> Option<Cover> {
-        let mut kept = Vec::new();
+        let mut areas = Vec::new();
         let mut held = Vec::new();
         for (index, figure) in figures.iter().enumerate() {
             let rect = figure.rect;
@@ -296,22 +303,26 @@ impl Images {
                 rect.x1 as f64,
                 rect.y1 as f64,
             );
-            match (figure.kind, switched.contains(&index)) {
-                (FigureKind::Raster, false) => kept.push(rect),
-                (FigureKind::Vector, true) => held.extend(pixels(place, rect, size)),
-                _ => {}
+            let raster = figure.kind == FigureKind::Raster;
+            let kept = raster != switched.contains(&index);
+            areas.push((rect, kept));
+            if kept && !raster {
+                held.extend(pixels(place, rect, size));
             }
         }
-        if self.full && !kept.is_empty() {
+        if self.full && (areas.is_empty() || areas.iter().any(|(_, kept)| *kept)) {
             return None;
         }
         let shown = |picture: &Picture| {
-            let center = picture.seen.center();
-            kept.iter()
-                .any(|rect| {
-                    let near = rect.inflate(0.5, 0.5);
-                    near.contains(center)
-                })
+            let center = Rect::from_center_size(picture.seen.center(), (0.0, 0.0));
+            let away = |rect: &Rect| (apart(*rect, picture.seen), apart(*rect, center));
+            let owner = areas
+                .iter()
+                .map(|(rect, kept)| (away(rect), *kept))
+                .filter(|(away, _)| away.0 <= BESIDE)
+                .min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            owner
+                .is_none_or(|(_, kept)| kept)
                 .then(|| pixels(place, picture.seen, size))
                 .flatten()
         };

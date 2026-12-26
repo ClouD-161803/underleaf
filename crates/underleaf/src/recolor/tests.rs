@@ -349,6 +349,34 @@ fn an_image_in_a_plot_has_the_colors_of_the_plot() {
 }
 
 #[test]
+fn a_narrow_image_goes_with_the_figure_beside_it() {
+    let photo_and_bar = "q 200 0 0 120 60 60 cm /X0 Do Q q 8 0 0 120 280 60 cm /X0 Do Q";
+    let plot_and_bar = format!("{PLOT} q 8 0 0 90 325 290 cm /X0 Do Q");
+    let bar = "q 8 0 0 90 325 290 cm /X0 Do Q";
+    let cases: [(&str, &[FigureKind], &[usize], bool); 4] = [
+        (photo_and_bar, &[FigureKind::Raster], &[], true),
+        (photo_and_bar, &[FigureKind::Raster], &[0], false),
+        (&plot_and_bar, &[FigureKind::Vector], &[], false),
+        (bar, &[], &[], true),
+    ];
+    for (content, found, switched, keep) in cases {
+        let shown = document(content, &[photo("")], "");
+        assert_eq!(kinds(&shown), found);
+        let light = shot(&shown, 0, 2.0, None, Theme::Light);
+        let dark = colors(&shot(&shown, 0, 2.0, None, mocha(switched)));
+        let (kept, turned) = (colors(&light), recolored(&light));
+        for (at, color) in dark.iter().enumerate() {
+            let ideal = if keep && kept[at] != [255; 3] {
+                kept[at]
+            } else {
+                turned[at]
+            };
+            assert_eq!(*color, ideal, "{content} {switched:?} {at}");
+        }
+    }
+}
+
+#[test]
 fn a_figure_is_switched_by_its_index() {
     let content = format!("{PLOT} q 200 0 0 120 100 60 cm /X0 Do Q");
     let shown = document(&content, &[photo("")], "");
