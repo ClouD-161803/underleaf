@@ -132,6 +132,7 @@ fn root_by_include_graph() {
     assert_eq!(folder.root("refs.bib").unwrap(), "main.tex");
     assert_eq!(folder.root("own.sty").unwrap(), "other.tex");
     assert_eq!(folder.root("").unwrap(), "main.tex");
+    assert_eq!(folder.root("sections").unwrap(), "main.tex");
     assert_eq!(folder.shown("", Some("other.tex")).unwrap(), "other.tex");
 }
 
@@ -484,6 +485,17 @@ fn labels_are_not_undefined_when_the_build_stops_early() {
     )]);
     let outcome = run(&folder.target("p/main.tex"));
     assert_eq!(brief(&outcome), [("main.tex".into(), 6, Kind::Error), ("main.tex".into(), 5, Kind::Reference)]);
+}
+
+#[test]
+fn bibliography_that_is_a_source() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ("p/main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{a} A\n\\end{thebibliography}\n"),
+    ]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+    assert!(folder.path("p/main.bbl").is_file());
 }
 
 #[test]

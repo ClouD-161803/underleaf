@@ -1,9 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use underleaf::build::{self, Cancel, Options, Outcome};
 
 const USAGE: &str = "underleaf status [path] [--json]
 underleaf build [path] [--json] [--draft] [--stop-at-first-error]";
+
+static CANCEL: LazyLock<Cancel> = LazyLock::new(Cancel::default);
+
+extern "C" fn stop(_: libc::c_int) {
+    CANCEL.cancel();
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,14 +42,18 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
     let Some(root) = build::find_root(&path, None) else { return fail("no root document") };
     let target = build::paper(&root);
     let result = if run {
-        match target.build(&options, &Cancel::default()) {
+        LazyLock::force(&CANCEL);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
+        }
+        match target.build(&options, &CANCEL) {
             Ok(outcome) => outcome,
             Err(error) => return fail(&error.to_string()),
         }
     } else {
         match target.last() {
             Some(outcome) => outcome,
-            None => return fail("not built"),
+            None => return fail(if target.building() { "building" } else { "not built" }),
         }
     };
     let (building, stale) = (target.building(), target.stale());

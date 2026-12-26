@@ -9,6 +9,7 @@ const UNBALANCED: &[&str] = &[
     "Missing \\endgroup", "Extra \\endgroup", "Paragraph ended before", "File ended while scanning",
     "Bad math environment delimiter", "no legal \\end found", "ended by \\end",
 ];
+pub const REREAD: &[&str] = &["aux", "bcf", "lof", "lot", "nav", "out", "run.xml", "snm", "thm", "toc", "vrb"];
 const TEXT: &[&str] = &["tex", "ltx", "sty", "cls", "bib", "tikz"];
 
 pub struct Wrapper {
@@ -55,8 +56,7 @@ impl Place {
 
     fn is_generated(&self, path: &Path) -> bool {
         let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let source = TEXT.contains(&extension.as_str());
-        (path.starts_with(&self.work) || path.starts_with(&self.folder)) && !source
+        (path.starts_with(&self.work) || path.starts_with(&self.folder)) && !TEXT.contains(&extension.as_str())
     }
 
     fn is_source(&self, path: &Path) -> bool {
@@ -396,7 +396,9 @@ pub fn read_log(text: &str, place: &Place) -> Report {
     };
     for raw in collect(&lines, place) {
         report.errors += 1;
-        report.generated |= raw.file.as_ref().is_some_and(|file| place.is_generated(file));
+        report.generated |= raw.file.as_ref().is_some_and(|file| {
+            place.is_generated(file) && REREAD.iter().any(|extension| file.to_string_lossy().ends_with(&format!(".{extension}")))
+        });
         report.generated |= raw.start;
         if raw.message.contains("not found") || raw.message.contains("find file") {
             report.missing.extend(quoted(&raw.message).map(str::to_string));

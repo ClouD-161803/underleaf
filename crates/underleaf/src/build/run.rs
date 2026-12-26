@@ -1,4 +1,4 @@
-use super::log::{Place, Report, Wrapper, read_blg, read_log};
+use super::log::{Place, REREAD, Report, Wrapper, read_blg, read_log};
 use super::source::{clean, code, commands, read, real};
 use super::{Cancel, Error, Options, Outcome, Target, root};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ const GENERATED: &[&str] = &[
     "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
     "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
 ];
+const CPU_SECONDS: libc::rlim_t = 600;
 const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
 const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
 
@@ -204,6 +205,13 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
         command.arg("-g");
     }
     command.arg(&job.source);
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: CPU_SECONDS, rlim_max: CPU_SECONDS };
+            libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            Ok(())
+        });
+    }
     let mut child = command.spawn()?;
     let group = -(child.id() as i32);
     loop {
@@ -216,7 +224,10 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
             while child.try_wait()?.is_none() && asked.elapsed() < Duration::from_millis(500) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            unsafe { libc::kill(group, libc::SIGKILL) };
+            while unsafe { libc::kill(group, libc::SIGKILL) } == 0 && asked.elapsed() < Duration::from_secs(2) {
+                child.try_wait()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
             child.wait()?;
             return Err(Error::Cancelled);
         }
@@ -287,8 +298,7 @@ fn sweep(out: &Path, stem: &str, all: bool) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(extension) = name.strip_prefix(stem).and_then(|rest| rest.strip_prefix('.')) else { continue };
-        let stays = ["pdf", "synctex.gz", "log", "tex", "bib"].contains(&extension);
-        if extension == "fdb_latexmk" || (all && !stays && GENERATED.contains(&extension)) {
+        if extension == "fdb_latexmk" || (all && REREAD.contains(&extension)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -303,7 +313,6 @@ struct Attempt {
 }
 
 fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Error> {
-    let start = SystemTime::now();
     let passed = run(job, cancel)?;
     let pdf = job.out.join(format!("{}.pdf", job.stem));
     let ok = passed && pdf.is_file();
@@ -319,7 +328,7 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
     let mut report = read(&log).map(|text| read_log(&text, place)).unwrap_or_default();
     let blg = job.out.join(format!("{}.blg", job.stem));
     let mut bibliography = false;
-    let mut shown = log.clone();
+    let mut shown = log;
     if !ok {
         if let Some(text) = read(&blg) {
             let mut found = read_blg(&text, place);
@@ -328,10 +337,6 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
         }
         if report.errors == 0 {
             shown = if bibliography { blg } else { job.transcript.clone() };
-        }
-        let written = std::fs::metadata(&log).and_then(|data| data.modified()).is_ok_and(|time| time >= start);
-        if report.errors > 0 || (written && !bibliography) {
-            shown = log;
         }
     }
     Ok(Attempt { ok, report, bibliography, log: shown, sources })

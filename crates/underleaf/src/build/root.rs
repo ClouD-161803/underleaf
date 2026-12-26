@@ -213,7 +213,8 @@ fn in_folder(folder: &Path, shown: Option<&Path>, depth: usize) -> Option<PathBu
 pub fn find_root(path: &Path, shown: Option<&Path>) -> Option<PathBuf> {
     let path = clean(path);
     if path.is_dir() {
-        return in_folder(&path, shown, 2);
+        let below = in_folder(&path, shown, 2);
+        return below.or_else(|| ancestors(&path).iter().skip(1).find_map(|folder| in_folder(folder, shown, 0)));
     }
     let text = if is_tex(&path) { read(&path).unwrap_or_default() } else { String::new() };
     if let Some(root) = magic(&path, &text) {
