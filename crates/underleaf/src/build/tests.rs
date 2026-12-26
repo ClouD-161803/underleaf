@@ -1,0 +1,537 @@
+use super::*;
+use std::sync::atomic::AtomicU32;
+use std::time::{Duration, Instant};
+
+static COUNT: AtomicU32 = AtomicU32::new(0);
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().canonicalize().unwrap();
+        let path = path.join(format!("underleaf-{}-{count}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
+    fn with(files: &[(&str, &str)]) -> Folder {
+        let folder = Folder::new();
+        for (name, text) in files {
+            folder.write(name, text);
+        }
+        folder
+    }
+
+    fn testdoc(name: &str) -> Folder {
+        let folder = Folder::new();
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs").join(name);
+        copy(&from, &folder.path("paper"));
+        folder
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn target(&self, root: &str) -> Target {
+        paper(&self.path(root)).within(&self.path("cache"))
+    }
+
+    fn root(&self, file: &str) -> Option<String> {
+        self.shown(file, None)
+    }
+
+    fn shown(&self, file: &str, shown: Option<&str>) -> Option<String> {
+        let shown = shown.map(|shown| self.path(shown));
+        let root = find_root(&self.path(file), shown.as_deref())?;
+        Some(root.strip_prefix(&self.0).unwrap().to_string_lossy().into_owned())
+    }
+
+    fn listing(&self, name: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut open = vec![self.path(name)];
+        while let Some(folder) = open.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    open.push(entry.path());
+                }
+                out.push(entry.path());
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let path = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &path);
+        } else {
+            std::fs::copy(entry.path(), path).unwrap();
+        }
+    }
+}
+
+fn run(target: &Target) -> Outcome {
+    target.build(&Options::default(), &Cancel::default()).unwrap()
+}
+
+fn brief(outcome: &Outcome) -> Vec<(String, u32, Kind)> {
+    outcome
+        .findings
+        .iter()
+        .map(|finding| (finding.file.file_name().unwrap().to_string_lossy().into_owned(), finding.line, finding.kind))
+        .collect()
+}
+
+fn marked(finding: &Finding) -> String {
+    let text = std::fs::read_to_string(&finding.file).unwrap();
+    let line: Vec<u16> = text.lines().nth(finding.line as usize - 1).unwrap().encode_utf16().collect();
+    String::from_utf16(&line[finding.start as usize..finding.end as usize]).unwrap()
+}
+
+const PLAIN: &str = "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n";
+
+#[test]
+fn root_by_include_graph() {
+    let folder = Folder::with(&[
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{sections/a}\n%\\input{sections/c}\n\\bibliography{refs}\\end{document}"),
+        ("other.tex", "\\documentclass{article}\n\\usepackage{own}\\begin{document}\n\\input sections/c \n\\graphicspath{{figures/}}\\includegraphics[width=1cm]{plot}\\end{document}"),
+        ("own.sty", ""),
+        ("sections/a.tex", "\\input{sections/b.tex}"),
+        ("sections/b.tex", "b"),
+        ("sections/c.tex", "c"),
+        ("sections/d.tex", "d"),
+        ("figures/plot.tex", "\\documentclass{standalone}\n\\begin{document}x\\end{document}"),
+        ("figures/plot.pdf", ""),
+        ("refs.bib", ""),
+    ]);
+    assert_eq!(folder.root("main.tex").unwrap(), "main.tex");
+    assert_eq!(folder.root("sections/a.tex").unwrap(), "main.tex");
+    assert_eq!(folder.root("sections/b.tex").unwrap(), "main.tex");
+    assert_eq!(folder.root("sections/c.tex").unwrap(), "other.tex");
+    assert_eq!(folder.root("sections/d.tex").unwrap(), "main.tex");
+    assert_eq!(folder.shown("sections/d.tex", Some("other.tex")).unwrap(), "other.tex");
+    assert_eq!(folder.root("figures/plot.tex").unwrap(), "other.tex");
+    assert_eq!(folder.root("refs.bib").unwrap(), "main.tex");
+    assert_eq!(folder.root("own.sty").unwrap(), "other.tex");
+    assert_eq!(folder.root("").unwrap(), "main.tex");
+    assert_eq!(folder.root("sections").unwrap(), "main.tex");
+    assert_eq!(folder.shown("", Some("other.tex")).unwrap(), "other.tex");
+}
+
+#[test]
+fn root_of_shared_file_stays() {
+    let folder = Folder::with(&[
+        ("article.tex", "\\documentclass{article}\\input{shared}"),
+        ("supplement.tex", "\\documentclass{article}\\input{shared}"),
+        ("shared.tex", "x"),
+    ]);
+    assert_eq!(folder.root("shared.tex").unwrap(), "article.tex");
+    assert_eq!(folder.shown("shared.tex", Some("supplement.tex")).unwrap(), "supplement.tex");
+    assert_eq!(folder.root("supplement.tex").unwrap(), "supplement.tex");
+}
+
+#[test]
+fn root_by_magic_line_rc_and_subfiles() {
+    let folder = Folder::with(&[
+        ("book.tex", PLAIN),
+        ("main.tex", PLAIN),
+        ("parts/one.tex", "% !TEX root = ../book.tex\none"),
+        ("parts/two.tex", "\\documentclass[../book.tex]{subfiles}\n\\begin{document}two\\end{document}"),
+        ("parts/three.tex", "three"),
+        ("latexmkrc", "@default_files = ('book.tex');\n"),
+    ]);
+    assert_eq!(folder.root("parts/one.tex").unwrap(), "book.tex");
+    assert_eq!(folder.root("parts/two.tex").unwrap(), "book.tex");
+    assert_eq!(folder.root("parts/three.tex").unwrap(), "book.tex");
+    assert_eq!(folder.root("").unwrap(), "book.tex");
+}
+
+#[test]
+fn root_is_not_above_the_repository() {
+    let folder = Folder::with(&[("main.tex", PLAIN), ("inner/.git/HEAD", ""), ("inner/notes.tex", "x")]);
+    assert_eq!(folder.root("inner/notes.tex"), None);
+}
+
+#[test]
+fn folders_of_two_papers_differ() {
+    let folder = Folder::with(&[("a/paper/main.tex", PLAIN), ("b/paper/main.tex", PLAIN)]);
+    let (a, b) = (folder.target("a/paper/main.tex").folder(), folder.target("b/paper/main.tex").folder());
+    assert_ne!(a, b);
+    assert!(a.file_name().unwrap().to_string_lossy().starts_with("paper-"));
+}
+
+#[test]
+fn paper_is_built_outside_its_folder() {
+    let folder = Folder::testdoc("paper");
+    let before = folder.listing("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(target.last().is_none());
+    assert!(target.stale());
+    let outcome = run(&target);
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(outcome.findings.is_empty(), "{:?}", outcome.findings);
+    assert!(!outcome.in_place);
+    assert_eq!(folder.listing("paper"), before);
+    let pdf = outcome.pdf.clone().unwrap();
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+    assert!(outcome.synctex.as_ref().unwrap().is_file());
+    assert_eq!(outcome.synctex.as_ref().unwrap().parent(), pdf.parent());
+    assert_eq!(target.last().unwrap(), outcome);
+    assert!(!target.building());
+
+    if target.stale() {
+        run(&target);
+    }
+    assert!(!target.stale());
+    for name in ["paper/refs.bib", "paper/sections/introduction.tex"] {
+        let text = std::fs::read_to_string(folder.path(name)).unwrap();
+        folder.write(name, &format!("{text}\n"));
+        assert!(target.stale(), "{name}");
+        run(&target);
+        run(&target);
+        assert!(!target.stale(), "{name}");
+    }
+
+    let made = std::fs::metadata(&pdf).unwrap().modified().unwrap();
+    run(&target);
+    assert_eq!(std::fs::metadata(&pdf).unwrap().modified().unwrap(), made);
+}
+
+#[test]
+fn good_pdf_stays_after_a_failure() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let target = folder.target("p/main.tex");
+    let good = run(&target);
+    let bytes = std::fs::read(good.pdf.as_ref().unwrap()).unwrap();
+    folder.write("p/main.tex", "\\documentclass{article}\n\\begin{document}\n  a \u{1d4b3}é \\nope b\n\\end{document}\n");
+    let bad = run(&target);
+    assert!(!bad.ok);
+    assert_eq!(bad.pdf, good.pdf);
+    assert_eq!(std::fs::read(bad.pdf.as_ref().unwrap()).unwrap(), bytes);
+    let last = bad.findings.last().unwrap();
+    assert_eq!((last.line, marked(last).as_str(), last.message.as_str()), (3, "\\nope", "Undefined control sequence \\nope"));
+    folder.write("p/main.tex", &PLAIN.replace("hello", "goodbye"));
+    let again = run(&target);
+    assert!(again.ok && again.findings.is_empty());
+    assert_ne!(std::fs::read(again.pdf.as_ref().unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn broken_pdf_is_shown_when_none_was_good() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\\begin{document}a \\nope\\end{document}")]);
+    let target = folder.target("p/main.tex");
+    let outcome = run(&target);
+    assert!(!outcome.ok && outcome.pdf.is_some());
+}
+
+#[test]
+fn stop_at_first_error() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\nope\n\n\\nada\n\\end{document}\n")]);
+    let target = folder.target("p/main.tex");
+    assert_eq!(run(&target).findings.len(), 2);
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\nope\n\n\\nada\n\\end{document}\n")]);
+    let options = Options { stop_at_first_error: true, ..Options::default() };
+    let outcome = folder.target("p/main.tex").build(&options, &Cancel::default()).unwrap();
+    assert_eq!(brief(&outcome), [("main.tex".into(), 3, Kind::Error)]);
+    assert!(outcome.pdf.is_none());
+}
+
+#[test]
+fn draft_leaves_images_out() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    let size = |outcome: Outcome| std::fs::metadata(outcome.pdf.unwrap()).unwrap().len();
+    let draft = Options { draft: true, ..Options::default() };
+    let full = size(run(&target));
+    let small = size(target.build(&draft, &Cancel::default()).unwrap());
+    assert!(small < full, "{small} {full}");
+    assert_eq!(size(run(&target)), full);
+}
+
+#[test]
+fn broken_documents() {
+    let cases: &[(&str, bool, &[(&str, u32, Kind, &str)])] = &[
+        ("undefined-ref", true, &[("main.tex", 7, Kind::Reference, "sec:missing")]),
+        ("undefined-cite", true, &[("main.tex", 7, Kind::Citation, "missing2026")]),
+        ("duplicate-label", true, &[("main.tex", 5, Kind::Label, "sec:tide"), ("main.tex", 9, Kind::Label, "sec:tide")]),
+        ("env-mismatch", false, &[("main.tex", 8, Kind::Unbalanced, "\\end{enumerate}")]),
+        ("missing-brace", false, &[("main.tex", 5, Kind::Unbalanced, "")]),
+        ("undefined-cmd-child", false, &[("child.tex", 3, Kind::Error, "")]),
+        ("bad-bib", false, &[("refs.bib", 6, Kind::Error, "")]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, ok, expected) in cases {
+        let folder = Folder::testdoc(&format!("broken/{name}"));
+        let outcome = run(&folder.target("paper/main.tex"));
+        let found: Vec<_> = outcome.findings.iter().map(|finding| {
+            (finding.file.file_name().unwrap().to_str().unwrap(), finding.line, finding.kind, marked(finding))
+        }).collect();
+        let same = found.len() == expected.len()
+            && found.iter().zip(*expected).all(|(a, b)| (a.0, a.1, a.2) == (b.0, b.1, b.2) && (b.3.is_empty() || a.3 == b.3));
+        if outcome.ok != *ok || !same || !outcome.log.is_file() {
+            wrong.push(format!("{name}: {} {found:?} {:?} {:?}", outcome.ok, outcome.findings, outcome.log));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn unclosed_environment_group_and_document() {
+    let cases = [
+        ("\\documentclass{article}\n\\begin{document}\n\\begin{itemize}\n\\item a\n\\end{document}\n", 3),
+        ("\\documentclass{article}\n\\begin{document}\na\n{\\bf b\n\\end{document}\n", 4),
+        ("\\documentclass{article}\n\\begin{document}\na\n", 2),
+        ("\\documentclass{article}\n\\begin{document}\na}\n\\end{document}\n", 3),
+        ("\\documentclass{article}\n\\begin{document}\n$a_1\n\nb\n\\end{document}\n", 3),
+    ];
+    let mut wrong = Vec::new();
+    for (text, line) in cases {
+        let folder = Folder::with(&[("p/main.tex", text)]);
+        let outcome = run(&folder.target("p/main.tex"));
+        if !outcome.findings.iter().any(|finding| finding.line == line && finding.kind == Kind::Unbalanced) {
+            wrong.push(format!("{line}: {:?}", outcome.findings));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn missing_files() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{plot}\n\\input{part}\n\\end{document}\n",
+    )]);
+    let target = folder.target("p/main.tex");
+    let outcome = run(&target);
+    assert!(!outcome.ok && !outcome.in_place);
+    assert_eq!(brief(&outcome)[0], ("main.tex".into(), 4, Kind::Error));
+    assert_eq!(marked(&outcome.findings[0]), "plot");
+    assert!(outcome.findings.iter().any(|finding| finding.line == 5));
+    run(&target);
+    assert!(!target.stale());
+    folder.write("p/part.tex", "x");
+    assert!(target.stale());
+
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\usepackage{nosuchpackage}\n\\begin{document}\nx\n\\end{document}\n")]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert_eq!(brief(&outcome), [("main.tex".into(), 2, Kind::Error)]);
+    assert_eq!(marked(&outcome.findings[0]), "nosuchpackage");
+}
+
+#[test]
+fn error_in_a_bibliography_entry() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a,b}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ("p/refs.bib", "@misc{a,\n author = {A},\n title = {One},\n year = 2020\n}\n@misc{b,\n author = {B},\n title = {Two \\nope},\n year = 2021\n}\n"),
+    ]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert_eq!(brief(&outcome), [("refs.bib".into(), 6, Kind::Error)]);
+}
+
+#[test]
+fn failure_without_a_line_opens_the_bibliography_log() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{absent}\n\\bibliography{refs}\n\\end{document}\n",
+    )]);
+    folder.write("p/refs.bib", "@misc{a,\n title = {A}\n}\n");
+    let outcome = run(&folder.target("p/main.tex"));
+    assert!(!outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.log.extension().unwrap(), "blg");
+}
+
+#[test]
+fn stale_files_of_an_earlier_build_are_no_failure() {
+    let text = "\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\n\\tableofcontents\n\\section{A}\n\\end{document}\n";
+    let folder = Folder::with(&[("p/main.tex", text)]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let aux = target.folder().join("work/main.aux");
+    std::fs::write(&aux, "\\relax\n\\newlabel{a}{{1}{1}{\n").unwrap();
+    folder.write("p/main.tex", &text.replace("{A}", "{B}"));
+    let outcome = run(&target);
+    assert!(outcome.ok, "{outcome:?}");
+}
+
+#[test]
+fn engine_of_the_paper() {
+    let folder = Folder::with(&[
+        ("a/main.tex", "\\documentclass{article}\n\\usepackage{fontspec}\n\\begin{document}\nx\n\\end{document}\n"),
+        ("b/main.tex", "% !TEX program = lualatex\n\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
+        ("c/main.tex", "\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
+        ("c/latexmkrc", "$pdf_mode = 4;\n"),
+    ]);
+    for name in ["a", "b", "c"] {
+        let outcome = run(&folder.target(&format!("{name}/main.tex")));
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(std::fs::read_to_string(outcome.log).unwrap().starts_with("This is LuaHBTeX"), "{name}");
+    }
+}
+
+#[test]
+fn two_documents_with_labels_of_each_other() {
+    let document = |other: &str, name: &str| format!(
+        "\\documentclass{{article}}\n\\usepackage{{xr}}\n\\externaldocument{{{other}}}\n\\typeout{{({other}.tex)}}\\IfFileExists{{{other}.aux}}{{}}{{\\typeout{{No file {other}.aux.}}}}\n\\begin{{document}}\n\\section{{X}}\\label{{{name}}}\n\\ref{{{other}}}\n\\end{{document}}\n"
+    );
+    let folder = Folder::with(&[
+        ("p/one.tex", &document("two", "one")),
+        ("p/two.tex", &document("one", "two")),
+        ("p/latexmkrc", "add_cus_dep('tex', 'aux', 0, 'other');\nsub other { if (!($root_filename eq $_[0])) { system(\"latexmk -pdf \\\"$_[0]\\\"\"); } }\n"),
+    ]);
+    let before = folder.listing("p");
+    for name in ["p/one.tex", "p/two.tex", "p/one.tex"] {
+        let outcome = run(&folder.target(name));
+        assert!(outcome.ok && outcome.findings.is_empty(), "{name} {outcome:?}");
+    }
+    assert_eq!(folder.listing("p"), before);
+}
+
+#[test]
+fn paper_that_needs_its_folder() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{made}\n\\end{document}\n"),
+        ("p/latexmkrc", "$pdflatex = 'internal make %O %S';\nsub make { my @a = @_; open(my $f, '>', \"$aux_dir/made.tex\"); print $f 'x'; close $f; return 1 if ($aux_dir ne '.' && $aux_dir ne Cwd::getcwd() && $aux_dir ne ''); return system('pdflatex', @a); }\n"),
+    ]);
+    let target = folder.target("p/main.tex");
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
+    assert!(folder.path("p/main.log").is_file());
+    let again = run(&target);
+    assert!(again.ok && again.in_place);
+    assert!(!target.stale());
+}
+
+#[test]
+fn figure_alone() {
+    let folder = Folder::testdoc("paper");
+    folder.write("paper/figures/own.tex", "\\documentclass{standalone}\n\\begin{document}\nown\n\\end{document}\n");
+    folder.write("paper/figures/float.tex", "\\begin{figure}[h]\nin \\ref{sec:absent}\n\\caption{c}\n\\end{figure}\n\\nope\n");
+    folder.write("paper/figures/style.tex", "\\def\\a{1}\n");
+    let root = folder.path("paper/main.tex");
+    let target = |name: &str| figure(&folder.path(name), &root).map(|target| target.within(&folder.path("cache")));
+    assert!(target("paper/main.tex").is_none());
+    assert!(target("paper/sections/introduction.tex").is_none());
+    assert!(target("paper/figures/style.tex").is_none());
+    let before = folder.listing("paper");
+    for name in ["diagram", "own"] {
+        let target = target(&format!("paper/figures/{name}.tex")).unwrap();
+        let outcome = run(&target);
+        assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.pdf.unwrap().file_stem().unwrap(), name);
+    }
+    let outcome = run(&target("paper/figures/float.tex").unwrap());
+    assert_eq!(brief(&outcome), [("float.tex".into(), 5, Kind::Error)]);
+    assert_eq!(folder.listing("paper"), before);
+}
+
+#[test]
+fn a_running_build_is_cancelled() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\def\\a{\\a}\\a\n\\end{document}\n")]);
+    let target = folder.target("p/main.tex");
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| target.build(&Options::default(), &cancel));
+        let begun = Instant::now();
+        while !target.folder().join("work/main.log").exists() && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(target.building());
+        folder.write("p/main.tex", PLAIN);
+        let next = scope.spawn(|| run(&target));
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+        let asked = Instant::now();
+        assert!(matches!(running.join().unwrap(), Err(Error::Cancelled)));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        assert!(next.join().unwrap().ok);
+    });
+}
+
+#[test]
+fn copies_do_not_replace_each_other() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN), ("cache/main.pdf", "1")]);
+    let (pdf, root, to) = (folder.path("cache/main.pdf"), folder.path("p/main.tex"), folder.path("to"));
+    let first = save_copy_to(&pdf, &root, &to).unwrap();
+    assert_eq!(first, to.join("p-main.pdf"));
+    assert_eq!(save_copy_to(&pdf, &root, &to).unwrap(), first);
+    std::fs::write(&pdf, "2").unwrap();
+    assert_eq!(save_copy_to(&pdf, &root, &to).unwrap(), to.join("p-main 2.pdf"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"1");
+}
+
+#[test]
+fn labels_are_not_undefined_when_the_build_stops_early() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\begin{document}\n\\section{A}\\label{a}\n\\ref{a}\n\\ref{b}\n\\nope\n\\end{document}\n",
+    )]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert_eq!(brief(&outcome), [("main.tex".into(), 6, Kind::Error), ("main.tex".into(), 5, Kind::Reference)]);
+}
+
+#[test]
+fn bibliography_that_is_a_source() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ("p/main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{a} A\n\\end{thebibliography}\n"),
+    ]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+    assert!(folder.path("p/main.bbl").is_file());
+}
+
+#[test]
+fn private_papers() {
+    let Some(papers) = std::env::var_os("UNDERLEAF_PAPERS").map(PathBuf::from) else { return };
+    let folder = Folder::new();
+    copy(&papers, &folder.path("papers"));
+    let mut roots = Vec::new();
+    for entry in std::fs::read_dir(folder.path("papers")).unwrap().flatten().filter(|entry| entry.path().is_dir()) {
+        for file in std::fs::read_dir(entry.path()).unwrap().flatten() {
+            let path = file.path();
+            if path.extension().is_some_and(|extension| extension == "tex") && find_root(&path, None).as_ref() == Some(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    roots.sort();
+    let mut failed = false;
+    for root in roots {
+        let target = paper(&root).within(&folder.path("cache"));
+        let name = root.strip_prefix(folder.path("papers")).unwrap().display().to_string();
+        let before = folder.listing("papers");
+        let first = run(&target);
+        println!("{name} ok={} in_place={} {:.1}s", first.ok, first.in_place, first.seconds);
+        for finding in &first.findings {
+            println!("  {}:{}:{}-{} {:?} {} [{}]", finding.file.file_name().unwrap().display(), finding.line, finding.start, finding.end, finding.kind, finding.message, marked(finding));
+        }
+        let idle = run(&target);
+        let text = std::fs::read_to_string(&root).unwrap();
+        std::fs::write(&root, text.replacen("\\end{document}", "underleaf\n\\end{document}", 1)).unwrap();
+        assert!(target.stale());
+        let changed = run(&target);
+        println!("  idle {:.1}s, one change {:.1}s, stale {}", idle.seconds, changed.seconds, target.stale());
+        let same = folder.listing("papers") == before;
+        println!("  folder unchanged {same}");
+        failed |= !changed.ok || !same;
+    }
+    assert!(!failed);
+}
