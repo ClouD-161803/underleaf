@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_form_that_prints_itself_is_cut() {
-        let form = format!("<7\ng1,1:0,0\n{}>\n", "f7:0,0\n".repeat(7));
+        let form = format!("<7\ng1,1:0,0\n{}>\n", "f7:0,0\n".repeat(9));
         let sheet = "{1\nf7:0,0\n}1\n";
         let text = format!("SyncTeX Version:1\nContent:\n{form}{sheet}Postamble:\n");
         let records = parse(text.as_bytes()).unwrap();
