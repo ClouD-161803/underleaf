@@ -26,6 +26,7 @@ use worktree::PathChange;
 const TEXT_PAGES: usize = 8;
 use crate::diagnostics::Panel;
 
+const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
 const POLL: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -67,6 +68,7 @@ pub struct Paper {
     outcome: Option<Outcome>,
     state: BuildState,
     dark: Option<bool>,
+    running: bool,
     revision: usize,
     cancel: Cancel,
     work: Option<Task<()>>,
@@ -136,6 +138,7 @@ impl Paper {
             outcome: None,
             state: BuildState::Building,
             dark,
+            running: false,
             revision: 0,
             cancel: Cancel::default(),
             work: Some(work),
@@ -211,6 +214,7 @@ impl Paper {
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
+        self.running = true;
         self.cancel.cancel();
         self.cancel = Cancel::default();
         self.check = None;
@@ -262,7 +266,7 @@ impl Paper {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
-        if self.check.is_some() {
+        if self.check.is_some() || self.state == BuildState::Building {
             return;
         }
         let target = self.target.clone();
@@ -271,7 +275,7 @@ impl Paper {
             let stale = stale.await;
             this.update(cx, |this, cx| {
                 this.check = None;
-                if stale {
+                if stale && this.state != BuildState::Building {
                     this.build(cx);
                 }
             })
@@ -293,11 +297,21 @@ impl Paper {
         };
         let worktree = worktree.read(cx);
         let folder = self.root().parent().unwrap_or(self.root());
-        let changed = changes.iter().any(|(path, _, change)| {
-            *change != PathChange::Loaded && worktree.absolutize(path).starts_with(folder)
+        let paths: Vec<PathBuf> = changes
+            .iter()
+            .filter(|(_, _, change)| *change != PathChange::Loaded)
+            .map(|(path, _, _)| worktree.absolutize(path))
+            .filter(|path| path.starts_with(folder))
+            .collect();
+        let edited = paths.iter().any(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| SOURCES.contains(&extension))
         });
-        if changed {
+        if self.state != BuildState::Building && !paths.is_empty() {
             self.check(cx);
+        } else if self.state == BuildState::Building && edited && self.running {
+            self.build(cx);
         }
     }
 
