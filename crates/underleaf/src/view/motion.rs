@@ -85,7 +85,25 @@ pub(crate) fn page_lines(pt: &PageText) -> Vec<Range<usize>> {
     out
 }
 
-pub(crate) fn page_words(pt: &PageText) -> Vec<Range<usize>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn glyph_class(text: &str) -> CharClass {
+    if is_space_glyph(text) {
+        return CharClass::Space;
+    }
+    if text.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+pub(crate) fn page_space_words(pt: &PageText) -> Vec<Range<usize>> {
     let n = pt.glyphs.len();
     if n == 0 {
         return Vec::new();
@@ -112,6 +130,35 @@ pub(crate) fn page_words(pt: &PageText) -> Vec<Range<usize>> {
             i += 1;
         }
         if start < i {
+            out.push(start..i);
+        }
+    }
+    if out.is_empty() {
+        out.push(0..n);
+    }
+    out
+}
+
+pub(crate) fn page_words(pt: &PageText) -> Vec<Range<usize>> {
+    let n = pt.glyphs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let base = page_space_words(pt);
+    let mut out = Vec::with_capacity(base.len());
+    for range in base {
+        let mut i = range.start;
+        while i < range.end {
+            let class = glyph_class(&pt.glyphs[i].text);
+            if class == CharClass::Space {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < range.end && glyph_class(&pt.glyphs[i].text) == class {
+                i += 1;
+            }
             out.push(start..i);
         }
     }
@@ -191,8 +238,91 @@ pub(crate) fn prev_text_page(
     Ok(None)
 }
 
+pub(crate) fn visible_caret(
+    viewport: &Viewport,
+    source: &impl PageSource,
+) -> Result<Option<Caret>, usize> {
+    for vp in viewport.visible() {
+        let pt = source.page_text(vp.page).ok_or(vp.page)?;
+        if pt.glyphs.is_empty() {
+            continue;
+        }
+        if let Some(glyph) = first_visible_glyph(pt, vp.visible) {
+            return Ok(Some(Caret {
+                page: vp.page,
+                glyph,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn caret_is_visible(
+    caret: Caret,
+    viewport: &Viewport,
+    source: &impl PageSource,
+) -> bool {
+    let win_size = viewport.window_size();
+    if win_size.width <= 0.0 || win_size.height <= 0.0 {
+        return true;
+    }
+    let Some(rects) = caret_rects_for(caret, source) else {
+        return false;
+    };
+    let Some(win) = viewport.rect_to_window(rects.page, rects.caret) else {
+        return false;
+    };
+    win.x1 > 0.0 && win.x0 < win_size.width && win.y1 > 0.0 && win.y0 < win_size.height
+}
+
+fn first_visible_glyph(pt: &PageText, vis: Rect) -> Option<usize> {
+    let lines = page_lines(pt);
+    let mut best: Option<(usize, f32, f32)> = None;
+    for line in lines {
+        let Some(lr) = range_rect(pt, &line) else {
+            continue;
+        };
+        if lr.y1 < vis.y0 || lr.y0 > vis.y1 || lr.x1 < vis.x0 || lr.x0 > vis.x1 {
+            continue;
+        }
+        let dy = (lr.y0 - vis.y0).max(0.0);
+        let dx = (lr.x0 - vis.x0).max(0.0);
+        let Some(glyph) = nearest_visible_glyph_in_line(pt, &line, vis) else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((_, bdy, bdx)) => {
+                dy < bdy - 1e-3 || ((dy - bdy).abs() <= 1e-3 && dx < bdx)
+            }
+        };
+        if better {
+            best = Some((glyph, dy, dx));
+        }
+    }
+    best.map(|(g, _, _)| g)
+}
+
+fn nearest_visible_glyph_in_line(pt: &PageText, line: &Range<usize>, vis: Rect) -> Option<usize> {
+    let start = line.start.min(pt.glyphs.len());
+    let end = line.end.min(pt.glyphs.len());
+    let mut best: Option<(usize, f32)> = None;
+    for (offset, g) in pt.glyphs[start..end].iter().enumerate() {
+        let r = g.rect;
+        if r.x1 < vis.x0 || r.x0 > vis.x1 || r.y1 < vis.y0 || r.y0 > vis.y1 {
+            continue;
+        }
+        let dx = (r.x0 - vis.x0).max(0.0);
+        if best.is_none_or(|(_, bdx)| dx < bdx) {
+            best = Some((start + offset, dx));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 pub(crate) fn ensure_caret(
     current: Option<Caret>,
+    viewport: &Viewport,
     source: &impl PageSource,
 ) -> Result<Option<Caret>, usize> {
     if let Some(c) = current
@@ -219,6 +349,9 @@ pub(crate) fn ensure_caret(
             }));
         }
         return Ok(None);
+    }
+    if let Some(vis) = visible_caret(viewport, source)? {
+        return Ok(Some(vis));
     }
     Ok(first_text_page(source)?.map(|p| Caret { page: p, glyph: 0 }))
 }
@@ -558,8 +691,11 @@ fn logical_paragraph_start(
             return Ok((page, glyph));
         }
         let prev_paras = page_paragraphs(prev_pt);
+        let Some(prev_idx) = last_body_para_index(prev_pt, &prev_paras) else {
+            return Ok((page, glyph));
+        };
         page = prev_p;
-        glyph = prev_paras.last().map(|r| r.start).unwrap_or(0);
+        glyph = prev_paras[prev_idx].start;
     }
 }
 
@@ -657,12 +793,68 @@ pub(crate) fn move_half_page(
     ))
 }
 
+pub(crate) fn half_page_delta(viewport: &Viewport, down: bool, count: usize) -> f32 {
+    let win_h = if viewport.window_size().height > 0.0 {
+        viewport.window_size().height
+    } else {
+        600.0
+    };
+    let delta = win_h * 0.5 * (count.max(1) as f32);
+    if down { delta } else { -delta }
+}
+
+pub(crate) fn is_page_number_paragraph(pt: &PageText, para: &Range<usize>) -> bool {
+    let start = para.start.min(pt.glyphs.len());
+    let end = para.end.min(pt.glyphs.len());
+    if start >= end {
+        return false;
+    }
+    let lines = page_lines(pt);
+    let line_count = lines
+        .iter()
+        .filter(|l| l.start < end && l.end > start)
+        .count();
+    if line_count != 1 {
+        return false;
+    }
+    let mut has_digit = false;
+    for g in &pt.glyphs[start..end] {
+        if g.text.is_empty() {
+            return false;
+        }
+        for ch in g.text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                has_digit = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    has_digit
+}
+
+pub(crate) fn last_body_para_index(pt: &PageText, paras: &[Range<usize>]) -> Option<usize> {
+    let last = paras.len().checked_sub(1)?;
+    if is_page_number_paragraph(pt, &paras[last]) {
+        last.checked_sub(1)
+    } else {
+        Some(last)
+    }
+}
+
 pub(crate) fn continues_onto_next_page(prev_pt: &PageText, next_pt: &PageText) -> bool {
     let prev_paras = page_paragraphs(prev_pt);
     let next_paras = page_paragraphs(next_pt);
-    let (Some(last_para), Some(first_para)) = (prev_paras.last(), next_paras.first()) else {
+    let (Some(last_idx), Some(first_para)) = (
+        last_body_para_index(prev_pt, &prev_paras),
+        next_paras.first(),
+    ) else {
         return false;
     };
+    let last_para = &prev_paras[last_idx];
     let prev_last = prev_pt.glyphs[last_para.clone()]
         .iter()
         .rev()

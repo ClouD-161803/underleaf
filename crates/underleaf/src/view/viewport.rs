@@ -116,8 +116,12 @@ impl Viewport {
     }
 
     pub fn set_window(&mut self, width: f32, height: f32) {
-        let width = width.max(0.0);
-        let height = height.max(0.0);
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return;
+        }
+        if self.window.width == width && self.window.height == height {
+            return;
+        }
         let had_window = self.has_window();
         let anchor = if had_window {
             Some(self.vertical_anchor())
@@ -125,10 +129,9 @@ impl Viewport {
             None
         };
         self.window = Size { width, height };
-        if !self.has_window() {
-            return;
-        }
-        if let Some(place) = self.pending_restore.take() {
+        if !self.page_sizes.is_empty()
+            && let Some(place) = self.pending_restore.take()
+        {
             self.apply_place(place);
             return;
         }
@@ -153,11 +156,7 @@ impl Viewport {
     }
 
     pub fn set_pages(&mut self, sizes: Vec<Size>) {
-        let saved = if let Some(pending) = self.pending_restore {
-            pending
-        } else {
-            self.place()
-        };
+        let saved = self.pending_restore.unwrap_or_else(|| self.place());
         self.page_sizes = sizes;
         if let Some((_, x1)) = self.text_box {
             let max_w = self
@@ -180,6 +179,7 @@ impl Viewport {
             self.rebuild_layout();
             return;
         }
+        let saved = self.pending_restore.take().unwrap_or(saved);
         self.apply_place(saved);
     }
 
@@ -200,9 +200,22 @@ impl Viewport {
         if !self.has_window() || self.page_sizes.is_empty() {
             return;
         }
-        let anchor = self.vertical_anchor();
         match mode {
-            Mode::FitText | Mode::FitPage => self.refit_with_anchor(anchor),
+            Mode::FitPage => {
+                let mid_doc_y = self.scroll_y + self.window.height * 0.5;
+                let page = self.nearest_page_at_doc_y(mid_doc_y);
+                let anchor = VerticalAnchor {
+                    page,
+                    frac_y: 0.0,
+                    at_top: page == 0,
+                };
+                self.refit_with_anchor(anchor);
+                self.scroll_to_page(page);
+            }
+            Mode::FitText => {
+                let anchor = self.vertical_anchor();
+                self.refit_with_anchor(anchor);
+            }
             Mode::Free => {
                 self.rebuild_layout();
                 self.clamp_scroll();
@@ -367,7 +380,7 @@ impl Viewport {
             return;
         };
         let margin_y = REVEAL_MARGIN.min(self.window.height * 0.25);
-        let margin_x = REVEAL_MARGIN.min(self.window.width * 0.25);
+        let margin_x = TEXT_MARGIN.min(self.window.width * 0.25);
 
         if win.y1 < 0.0 || win.y0 > self.window.height {
             let target_y = self.window.height / 3.0;
@@ -381,9 +394,9 @@ impl Viewport {
         if win.x1 < 0.0 || win.x0 > self.window.width {
             let mid = (win.x0 + win.x1) * 0.5;
             self.scroll_x += mid - self.window.width * 0.5;
-        } else if win.x0 < margin_x {
+        } else if win.x0 < 0.0 {
             self.scroll_x += win.x0 - margin_x;
-        } else if win.x1 > self.window.width - margin_x {
+        } else if win.x1 > self.window.width {
             self.scroll_x += win.x1 - (self.window.width - margin_x);
         }
 
@@ -479,6 +492,10 @@ impl Viewport {
 
     fn apply_place(&mut self, place: Place) {
         self.mode = place.mode;
+        if self.page_sizes.is_empty() {
+            self.rebuild_layout();
+            return;
+        }
         let page = place.page.min(self.page_sizes.len().saturating_sub(1));
         let y_frac = if place.y.is_finite() {
             place.y.clamp(0.0, 1.0)
@@ -696,7 +713,7 @@ impl Viewport {
 pub fn compute_text_box<'a>(pages: impl IntoIterator<Item = &'a PageText>) -> Option<(f32, f32)> {
     let mut per_page: Vec<(f32, f32, usize)> = Vec::new();
     for page in pages {
-        if page.glyphs.is_empty() || page.width <= 0.0 {
+        if page.glyphs.is_empty() || !(page.width.is_finite() && page.width > 0.0) {
             continue;
         }
         let mut all_lines: Vec<(f32, f32, usize)> = Vec::new();

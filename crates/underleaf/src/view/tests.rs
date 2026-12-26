@@ -1,8 +1,8 @@
 use crate::page::{Glyph, PageText, Rect};
 
 use super::{
-    Caret, Command, CommandOutcome, Mode, PageSource, Size, View, Viewport, caret_at,
-    compute_text_box,
+    Caret, Command, CommandOutcome, Mode, PageSource, Place, Size, View, Viewport, caret_at,
+    compute_text_box, selection_rects, selection_text,
 };
 
 struct LineSpec<'a> {
@@ -931,4 +931,459 @@ fn follow_source_respects_toggle_and_resolves_rect_without_glyph() {
 
     view.set_follow_cursor(false);
     assert!(!view.follow_cursor());
+}
+
+#[test]
+fn visual_selection_rects_and_yank_across_pages_and_paragraphs() {
+    let doc = multi_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+
+    view.run(Command::DocStart, &doc);
+    assert!(!view.is_selecting());
+    assert_eq!(view.run(Command::Yank, &doc), CommandOutcome::Done);
+
+    view.run(Command::ToggleVisual, &doc);
+    assert!(view.is_selecting());
+    view.run(Command::WordEnd, &doc);
+    view.run(Command::WordEnd, &doc);
+    let rects = view.selection_rects(&doc).unwrap();
+    assert_eq!(rects.len(), 1);
+    assert_eq!(rects[0].0, 0);
+    assert_eq!(
+        view.run(Command::Yank, &doc),
+        CommandOutcome::Yank("alpha beta".to_string())
+    );
+    assert!(!view.is_selecting());
+
+    view.set_caret(Caret { page: 0, glyph: doc[0].paragraphs[1].start }, &doc);
+    view.run(Command::ToggleVisual, &doc);
+    view.run(Command::DocEnd, &doc);
+    view.run(Command::LineEnd, &doc);
+
+    let multi_rects = view.selection_rects(&doc).unwrap();
+    assert_eq!(multi_rects.len(), 5);
+    assert_eq!(multi_rects[0].0, 0);
+    assert_eq!(multi_rects[1].0, 0);
+    assert_eq!(multi_rects[2].0, 2);
+    assert_eq!(multi_rects[3].0, 2);
+    assert_eq!(multi_rects[4].0, 2);
+
+    let yanked = view.selection_text(&doc).unwrap();
+    assert_eq!(
+        yanked,
+        "Second paragraph starts here and continues onto the next page cleanly. still same paragraph.\n\nThird paragraph after break."
+    );
+
+    let from = Caret { page: 2, glyph: 0 };
+    let to = Caret { page: 0, glyph: doc[0].paragraphs[1].start };
+    assert_eq!(
+        selection_rects(from, to, &doc).unwrap(),
+        selection_rects(to, from, &doc).unwrap()
+    );
+    assert_eq!(
+        selection_text(from, to, &doc).unwrap(),
+        selection_text(to, from, &doc).unwrap()
+    );
+
+    view.run(Command::Escape, &doc);
+    assert!(!view.is_selecting());
+}
+
+#[test]
+fn selection_text_expands_ligatures_and_joins_line_end_hyphens() {
+    let p0 = build_page(
+        612.0,
+        792.0,
+        &[&[
+            line(90.0, 100.0, &["\u{FB01}rst", "algo-"]),
+            line(90.0, 120.0, &["rithm", "and", "\u{FB02}ow", "-"]),
+            line(90.0, 140.0, &["next", "cross-"]),
+        ]],
+    );
+    let p1 = build_page(
+        612.0,
+        792.0,
+        &[&[line(90.0, 100.0, &["page", "figure."])]],
+    );
+    let doc = vec![p0, p1];
+    let from = Caret { page: 0, glyph: 0 };
+    let to = Caret {
+        page: 1,
+        glyph: doc[1].glyphs.len() - 1,
+    };
+    let text = selection_text(from, to, &doc).unwrap();
+    assert_eq!(text, "first algorithm and flow - next crosspage figure.");
+
+    let partial: Vec<Option<PageText>> = vec![Some(doc[0].clone()), None];
+    assert_eq!(selection_rects(from, to, &partial), Err(1));
+    assert_eq!(selection_text(from, to, &partial), Err(1));
+}
+
+#[test]
+fn restore_before_pages_does_not_panic_or_lose_place() {
+    let pages = vec![Size::new(612.0, 792.0); 20];
+
+    let mut vp_free = Viewport::new(vec![]);
+    vp_free.restore(Place {
+        page: 5,
+        x: 0.5,
+        y: 0.25,
+        zoom: 1.5,
+        mode: Mode::Free,
+    });
+    vp_free.set_window(800.0, 600.0);
+    vp_free.set_pages(pages.clone());
+    assert_eq!(vp_free.place().page, 5);
+    assert_close(vp_free.place().y, 0.25, 1e-2);
+    assert_close(vp_free.scale(), 1.5, 1e-4);
+
+    let mut vp_fit = Viewport::new(vec![]);
+    vp_fit.restore(Place {
+        page: 5,
+        x: 0.5,
+        y: 0.2,
+        zoom: 1.0,
+        mode: Mode::FitText,
+    });
+    vp_fit.set_window(800.0, 600.0);
+    vp_fit.set_pages(pages);
+    assert_eq!(vp_fit.place().page, 5);
+    assert_close(vp_fit.place().y, 0.2, 1e-2);
+}
+
+#[test]
+fn set_pages_clears_pending_restore_after_applying() {
+    let pages = vec![Size::new(612.0, 792.0); 20];
+    let mut vp = Viewport::new(vec![]);
+    vp.set_window(800.0, 600.0);
+    vp.restore(Place {
+        page: 5,
+        x: 0.5,
+        y: 0.0,
+        zoom: 1.0,
+        mode: Mode::FitText,
+    });
+    vp.set_pages(pages.clone());
+    assert_eq!(vp.place().page, 5);
+    let at_five = vp.scroll().1;
+
+    vp.scroll_by(0.0, 8000.0);
+    let scrolled = vp.scroll().1;
+    assert!(scrolled > at_five + 7000.0);
+    assert!(vp.place().page > 10);
+
+    vp.set_window(800.0, 600.0);
+    assert_close(vp.scroll().1, scrolled, 1.0);
+
+    let page_before_rebuild = vp.place().page;
+    vp.set_pages(pages);
+    assert_eq!(vp.place().page, page_before_rebuild);
+}
+
+#[test]
+fn set_window_same_size_does_not_stick_scroll_or_reset_horizontal() {
+    let pages = vec![Size::new(612.0, 792.0); 3];
+    let mut vp = Viewport::new(pages);
+    vp.set_window(800.0, 600.0);
+    vp.set_text_box(90.0, 522.0);
+    assert_eq!(vp.mode(), Mode::FitText);
+
+    let p0_bottom = vp.page_rect(0).unwrap().y1;
+    vp.scroll_to(vp.scroll().0, p0_bottom - 40.0);
+    for _ in 0..200 {
+        vp.scroll_by(0.0, 4.0);
+        vp.set_window(800.0, 600.0);
+    }
+    assert!(vp.scroll().1 > p0_bottom + 200.0);
+    assert!(vp.place().page >= 1);
+
+    let p1_top = vp.page_rect(1).unwrap().y0 + vp.scroll().1;
+    vp.scroll_to(vp.scroll().0, p1_top + 20.0);
+    for _ in 0..40 {
+        vp.scroll_by(0.0, -4.0);
+        vp.set_window(800.0, 600.0);
+    }
+    assert!(vp.scroll().1 < p1_top - 40.0);
+
+    let x0 = vp.scroll().0;
+    vp.scroll_by(30.0, 0.0);
+    let x1 = vp.scroll().0;
+    assert_close(x1, x0 + 30.0, 1e-2);
+    vp.set_window(800.0, 600.0);
+    assert_close(vp.scroll().0, x1, 1e-3);
+}
+
+#[test]
+fn set_window_zero_size_preserves_place() {
+    let pages = vec![Size::new(612.0, 792.0); 20];
+    let mut vp = Viewport::new(pages);
+    vp.set_window(800.0, 600.0);
+    assert_eq!(vp.mode(), Mode::FitText);
+    vp.scroll_to(0.0, 5000.0);
+    assert_close(vp.scroll().1, 5000.0, 1e-2);
+
+    vp.set_window(0.0, 600.0);
+    vp.set_window(800.0, 600.0);
+    assert_close(vp.scroll().1, 5000.0, 1e-2);
+}
+
+#[test]
+fn compute_text_box_skips_nan_page_width() {
+    let mut nan_page = build_page(
+        612.0,
+        792.0,
+        &[&[line(90.0, 100.0, &["alpha", "beta", "gamma", "delta"])]],
+    );
+    nan_page.width = f32::NAN;
+    assert!(compute_text_box([&nan_page]).is_none());
+
+    let normal = build_page(
+        612.0,
+        792.0,
+        &[&[
+            line(90.0, 100.0, &["alpha", "beta", "gamma", "delta"]),
+            line(90.0, 120.0, &["alpha", "beta", "gamma", "delta"]),
+        ]],
+    );
+    let (x0, x1) = compute_text_box([&nan_page, &normal]).unwrap();
+    assert_close(x0, 90.0, 1e-3);
+    assert!(x1 > x0);
+}
+
+fn twenty_page_doc() -> Vec<PageText> {
+    (0..20)
+        .map(|_| {
+            let mut lines = Vec::new();
+            for i in 0..30 {
+                lines.push(LineSpec {
+                    x0: 90.0,
+                    y0: 60.0 + (i as f32) * 22.0,
+                    height: 12.0,
+                    advance: 6.0,
+                    size: 10.0,
+                    words: &["alpha", "beta", "gamma", "delta", "epsilon"],
+                });
+            }
+            build_page(612.0, 792.0, &[&lines])
+        })
+        .collect()
+}
+
+#[test]
+fn first_motion_without_caret_starts_in_visible_region() {
+    let doc = twenty_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.viewport_mut().scroll_to(0.0, 9000.0);
+    assert_eq!(view.caret(), None);
+
+    assert_eq!(view.run(Command::Down, &doc), CommandOutcome::Done);
+    let c = view.caret().unwrap();
+    assert!(c.page >= 6);
+    assert!(view.viewport().scroll().1 > 8500.0);
+
+    let mut view2 = View::new(sizes_of(&doc));
+    view2.viewport_mut().set_window(800.0, 600.0);
+    view2.viewport_mut().scroll_to(0.0, 9000.0);
+    assert_eq!(view2.run(Command::HalfPageDown, &doc), CommandOutcome::Done);
+    let s = view2.viewport().scroll().1;
+    assert!(s > 9200.0 && s < 9400.0);
+    assert!(view2.caret().unwrap().page >= 6);
+
+    let sparse = vec![
+        build_page(612.0, 792.0, &[&[line(90.0, 100.0, &["first", "page"])]]),
+        empty_page(612.0, 792.0),
+        empty_page(612.0, 792.0),
+    ];
+    let mut view3 = View::new(sizes_of(&sparse));
+    view3.viewport_mut().set_window(800.0, 400.0);
+    view3.viewport_mut().scroll_to(0.0, 2000.0);
+    assert_eq!(view3.run(Command::Down, &sparse), CommandOutcome::Done);
+    assert_eq!(view3.caret().unwrap().page, 0);
+}
+
+#[test]
+fn half_page_after_scroll_starts_from_visible_region() {
+    let doc = twenty_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    view.viewport_mut().scroll_to(0.0, 9000.0);
+
+    assert_eq!(view.run(Command::HalfPageDown, &doc), CommandOutcome::Done);
+    let s_down = view.viewport().scroll().1;
+    assert!(s_down > 9200.0 && s_down < 9400.0);
+    assert!(view.caret().unwrap().page >= 6);
+
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    view.viewport_mut().scroll_to(0.0, 9000.0);
+    assert_eq!(view.run(Command::HalfPageUp, &doc), CommandOutcome::Done);
+    let s_up = view.viewport().scroll().1;
+    assert!(s_up > 8600.0 && s_up < 8800.0);
+    assert!(view.caret().unwrap().page >= 6);
+}
+
+#[test]
+fn fit_text_reveal_does_not_shift_sideways_on_line_ends() {
+    let mut lines = Vec::new();
+    for i in 0..10 {
+        lines.push(LineSpec {
+            x0: 90.0,
+            y0: 100.0 + (i as f32) * 18.0,
+            height: 12.0,
+            advance: 12.0,
+            size: 10.0,
+            words: &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        });
+    }
+    let doc = vec![build_page(612.0, 792.0, &[&lines])];
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.update_text_box(&doc);
+    assert_eq!(view.viewport().mode(), Mode::FitText);
+    let x_fit = view.viewport().scroll().0;
+
+    view.run(Command::DocStart, &doc);
+    assert_close(view.viewport().scroll().0, x_fit, 1e-3);
+    assert_eq!(view.viewport().mode(), Mode::FitText);
+
+    view.run(Command::LineEnd, &doc);
+    assert_close(view.viewport().scroll().0, x_fit, 1e-3);
+
+    view.run(Command::Digit(0), &doc);
+    assert_close(view.viewport().scroll().0, x_fit, 1e-3);
+}
+
+#[test]
+fn fit_page_button_shows_single_middle_page_from_top() {
+    let pages = vec![Size::new(612.0, 792.0); 5];
+    let mut vp = Viewport::new(pages);
+    vp.set_window(1000.0, 700.0);
+
+    let p2_rect = vp.page_rect(2).unwrap();
+    let p2_top = p2_rect.y0 + vp.scroll().1;
+    let p2_h = p2_rect.y1 - p2_rect.y0;
+    vp.scroll_to(0.0, p2_top + p2_h * 0.5);
+
+    vp.set_mode(Mode::FitPage);
+    let r2 = vp.page_rect(2).unwrap();
+    assert_close(r2.y0, 12.0, 1e-2);
+    assert!(r2.y1 <= 700.0 + 1e-2);
+    let vis = vp.visible();
+    assert_eq!(vis.len(), 1);
+    assert_eq!(vis[0].page, 2);
+
+    vp.set_mode(Mode::FitText);
+    let p1_rect = vp.page_rect(1).unwrap();
+    let p1_bottom = p1_rect.y1 + vp.scroll().1;
+    vp.scroll_to(0.0, p1_bottom - 30.0);
+    vp.set_mode(Mode::FitPage);
+    let vis2 = vp.visible();
+    assert_eq!(vis2.len(), 1);
+    assert_eq!(vis2[0].page, 2);
+    assert_close(vp.page_rect(2).unwrap().y0, 12.0, 1e-2);
+}
+
+#[test]
+fn paragraph_motions_skip_page_number_paragraphs_for_continuation() {
+    let p0 = build_page(
+        612.0,
+        792.0,
+        &[
+            &[
+                line(90.0, 100.0, &["First", "paragraph", "ends", "here."]),
+            ],
+            &[line(300.0, 750.0, &["1"])],
+        ],
+    );
+    let p1 = build_page(
+        612.0,
+        792.0,
+        &[
+            &[
+                line(90.0, 100.0, &["Second", "page", "body", "text."]),
+            ],
+            &[line(300.0, 750.0, &["2"])],
+        ],
+    );
+    let doc = vec![p0, p1];
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+
+    view.run(Command::DocStart, &doc);
+    view.run(Command::ParagraphForward, &doc);
+    assert_eq!(
+        view.caret(),
+        Some(Caret {
+            page: 0,
+            glyph: doc[0].paragraphs[1].start
+        })
+    );
+    view.run(Command::ParagraphForward, &doc);
+    assert_eq!(view.caret(), Some(Caret { page: 1, glyph: 0 }));
+
+    view.set_caret(Caret { page: 1, glyph: 5 }, &doc);
+    view.run(Command::ParagraphBackward, &doc);
+    assert_eq!(view.caret(), Some(Caret { page: 1, glyph: 0 }));
+
+    let c0 = build_page(
+        612.0,
+        792.0,
+        &[
+            &[line(90.0, 100.0, &["Paragraph", "continues", "onto"])],
+            &[line(300.0, 750.0, &["1"])],
+        ],
+    );
+    let c1 = build_page(
+        612.0,
+        792.0,
+        &[
+            &[line(90.0, 100.0, &["the", "next", "page."])],
+            &[line(300.0, 750.0, &["2"])],
+        ],
+    );
+    let cont_doc = vec![c0, c1];
+    let mut view2 = View::new(sizes_of(&cont_doc));
+    view2.viewport_mut().set_window(800.0, 600.0);
+    view2.set_caret(Caret { page: 1, glyph: 4 }, &cont_doc);
+    view2.run(Command::ParagraphBackward, &cont_doc);
+    assert_eq!(view2.caret(), Some(Caret { page: 0, glyph: 0 }));
+}
+
+#[test]
+fn word_motions_stop_at_punctuation_like_vim() {
+    let p0 = build_page(
+        612.0,
+        792.0,
+        &[&[line(90.0, 100.0, &["foo(bar),", "baz."])]],
+    );
+    let doc = vec![p0];
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    view.run(Command::WordEnd, &doc);
+    assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 2 }));
+
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    for expected in [3usize, 4, 7, 9, 12] {
+        view.run(Command::WordForward, &doc);
+        assert_eq!(view.caret(), Some(Caret { page: 0, glyph: expected }));
+    }
+    for expected in [9usize, 7, 4, 3, 0] {
+        view.run(Command::WordBackward, &doc);
+        assert_eq!(view.caret(), Some(Caret { page: 0, glyph: expected }));
+    }
+
+    let full = selection_text(
+        Caret { page: 0, glyph: 0 },
+        Caret {
+            page: 0,
+            glyph: doc[0].glyphs.len() - 1,
+        },
+        &doc,
+    )
+    .unwrap();
+    assert_eq!(full, "foo(bar), baz.");
 }
