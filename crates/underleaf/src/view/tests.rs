@@ -2498,6 +2498,53 @@ fn caret_stays_on_its_page_when_a_build_makes_the_page_shorter() {
     assert_eq!(view.caret(), end);
 }
 
+#[test]
+fn link_target_prefers_its_own_column_over_a_nearer_line() {
+    let source = letter_page(&[&[line(90.0, 100.0, &["see", "one"])]]);
+    let target = letter_page(&[
+        &[
+            line(54.0, 100.0, &["left", "column", "words"]),
+            line(54.0, 114.0, &["left", "again"]),
+            line(54.0, 229.0, &["below", "a", "formula"]),
+            line(54.0, 689.0, &["last", "left"]),
+        ],
+        &[
+            line(318.0, 100.0, &["right", "column", "words"]),
+            line(318.0, 199.0, &["right", "again"]),
+            line(318.0, 689.0, &["more", "text"]),
+            line(318.0, 704.0, &["last", "right"]),
+        ],
+    ]);
+    let doc = [source, target];
+    let at = |li: usize| {
+        Some(Caret {
+            page: 1,
+            glyph: doc[1].lines[li].start,
+        })
+    };
+    assert_eq!(follow_to(&doc, Some(54.0), Some(200.0)), at(2));
+    assert_eq!(follow_to(&doc, Some(54.0), Some(700.0)), at(3));
+    assert_eq!(follow_to(&doc, Some(318.0), Some(190.0)), at(5));
+    assert_eq!(follow_to(&doc, Some(318.0), Some(700.0)), at(7));
+}
+
+#[test]
+fn link_target_in_one_column_takes_the_first_line_below() {
+    let wide: &'static [&'static str] =
+        &["wwwwwwwwwwwwwwwwwwww", "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"];
+    let source = letter_page(&[&[line(90.0, 100.0, &["see", "one"])]]);
+    let target = letter_page(&[&[
+        line(90.0, 100.0, wide),
+        line(90.0, 114.0, wide),
+        line(90.0, 200.0, &["a", "short", "line"]),
+        line(90.0, 212.0, wide),
+        line(500.0, 260.0, &["(3)"]),
+    ]]);
+    let doc = [source, target];
+    let caret = follow_to(&doc, Some(300.0), Some(190.0)).unwrap();
+    assert!(doc[1].lines[2].contains(&caret.glyph));
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,

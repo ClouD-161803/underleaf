@@ -5,7 +5,7 @@ use crate::page::{Glyph, PageText, Rect};
 use super::viewport::Viewport;
 use super::{Caret, CaretRects, PageSource};
 
-const ASIDE_WEIGHT: f32 = 0.1;
+pub(crate) const ASIDE_WEIGHT: f32 = 0.1;
 const NOTE_SCALE: f32 = 0.88;
 
 pub(crate) struct MotionResult {
