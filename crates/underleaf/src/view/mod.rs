@@ -371,6 +371,9 @@ impl View {
         let Some(pt) = self.viewport.hit(x, y) else {
             return Ok(None);
         };
+        if pt.page >= source.page_count() {
+            return Ok(None);
+        }
         let page_text = source.page_text(pt.page).ok_or(pt.page)?;
         Ok(caret_at(page_text, pt.x, pt.y).map(|glyph| Caret {
             page: pt.page,
@@ -477,6 +480,9 @@ impl View {
             return CommandOutcome::Done;
         }
         let target_page = page.min(self.viewport.page_count() - 1);
+        if target_page >= source.page_count() {
+            return CommandOutcome::Done;
+        }
         let page_text = source.page_text(target_page);
 
         let (new_caret, new_desired_x, reveal_rect) = match (page_text, glyph) {
@@ -644,7 +650,7 @@ impl View {
         };
         let found = &self.search_matches[idx];
         let (page, glyph, rect) = (found.page, found.glyphs.start, found.rects.first().copied());
-        if page >= self.viewport.page_count() {
+        if page >= self.viewport.page_count() || page >= source.page_count() {
             return CommandOutcome::Done;
         }
         let Some(pt) = source.page_text(page) else {

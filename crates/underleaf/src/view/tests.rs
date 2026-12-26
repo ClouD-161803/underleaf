@@ -2545,6 +2545,66 @@ fn link_target_in_one_column_takes_the_first_line_below() {
     assert!(doc[1].lines[2].contains(&caret.glyph));
 }
 
+#[test]
+fn pages_that_the_source_does_not_have_are_not_asked_for() {
+    let doc = vec![letter_page(&[&[line(90.0, 100.0, &["one", "page"])]])];
+    let make = || {
+        let mut view = View::new(vec![Size::new(612.0, 792.0); 3]);
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.viewport_mut().scroll_to(0.0, 1500.0);
+        view
+    };
+    let mut view = make();
+    assert_eq!(view.hit_glyph(400.0, 300.0, &doc), Ok(None));
+    assert_eq!(
+        view.arrive_from_source(2, None, Rect::default(), true, &doc),
+        CommandOutcome::Done
+    );
+    assert_eq!(view.caret(), None);
+    view.set_search_matches(vec![match_at(2, 0, vec![])]);
+    assert_eq!(view.jump_to_current_match(&doc), CommandOutcome::Done);
+    for command in ALL_COMMANDS.iter().copied() {
+        let outcome = make().run(command, &doc);
+        assert!(
+            !matches!(outcome, CommandOutcome::NeedPage(_)),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn mode_that_is_set_before_the_pages_arrive_is_kept() {
+    let mut vp = Viewport::new(vec![]);
+    vp.set_window(800.0, 600.0);
+    vp.restore(Place {
+        page: 2,
+        x: 0.5,
+        y: 0.0,
+        zoom: 1.5,
+        mode: Mode::Free,
+    });
+    vp.set_mode(Mode::FitPage);
+    vp.set_pages(vec![Size::new(612.0, 792.0); 4]);
+    assert_eq!(vp.mode(), Mode::FitPage);
+    assert_eq!(vp.place().page, 2);
+    assert_close(vp.scale(), 576.0 / 792.0, 1e-3);
+}
+
+#[test]
+fn caret_at_a_point_that_is_not_finite_is_none() {
+    let page = two_column_page();
+    for (x, y) in [
+        (f32::NAN, f32::NAN),
+        (f32::NAN, 100.0),
+        (60.0, f32::NAN),
+        (f32::INFINITY, 100.0),
+        (60.0, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(caret_at(&page, x, y), None);
+    }
+    assert!(caret_at(&page, -50.0, 5000.0).is_some());
+}
+
 struct Counted<'a> {
     pages: &'a [PageText],
     calls: std::cell::Cell<usize>,

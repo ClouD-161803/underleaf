@@ -14,7 +14,7 @@ pub(crate) struct MotionResult {
 }
 
 pub fn caret_at(page_text: &PageText, x: f32, y: f32) -> Option<usize> {
-    if page_text.glyphs.is_empty() {
+    if page_text.glyphs.is_empty() || !(x.is_finite() && y.is_finite()) {
         return None;
     }
     let mut direct: Option<(usize, f32)> = None;
@@ -235,6 +235,9 @@ pub(crate) fn visible_caret(
     source: &impl PageSource,
 ) -> Result<Option<Caret>, usize> {
     for vp in viewport.visible() {
+        if vp.page >= source.page_count() {
+            break;
+        }
         let pt = source.page_text(vp.page).ok_or(vp.page)?;
         if pt.glyphs.is_empty() {
             continue;
