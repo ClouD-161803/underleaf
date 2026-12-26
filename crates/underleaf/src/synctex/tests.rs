@@ -521,6 +521,19 @@ fn a_long_environment_that_ends_on_a_dense_page_is_aligned() {
 }
 
 #[test]
+fn contents_without_a_source_have_no_origin() {
+    let contents = "\\contentsline {section}{\\numberline {1}Mud}{1}{}%\n";
+    let files = [("main.tex", "\\section{Mud}\n"), ("main.toc", contents)];
+    let mut made = made_of("missing", &files, &[(2, 1, "1 Mud 1")]);
+    std::fs::remove_file(&made.path).unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    for glyph in 0..made.page.glyphs.len() {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
+        assert_eq!(origin, None);
+    }
+}
+
+#[test]
 fn a_letter_beyond_the_basic_plane_is_one_character() {
     let made = made("plane", TEX, &PRINTED);
     let first = PRINTED[0].1.chars().count();

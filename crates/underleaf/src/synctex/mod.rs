@@ -328,7 +328,7 @@ impl SyncTex {
             }
             File::Bibliography(lines) | File::Contents(lines) => {
                 let (source, start, end) = *lines.get(hint.high as usize)?;
-                let atom = self.sources[source].atoms.get(start as usize);
+                let atom = self.sources.get(source)?.atoms.get(start as usize);
                 let atom = atom.filter(|_| end > start)?;
                 Some(self.origin(source, atom.start, Precision::Line, roots))
             }
