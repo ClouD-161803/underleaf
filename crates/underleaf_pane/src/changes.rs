@@ -167,7 +167,11 @@ pub fn bars(folder: &Path, pdf: &Pdf) -> Option<Bars> {
             {
                 continue;
             }
-            let last = content.char_indices().last().map_or(0, |(at, _)| at);
+            let last = content
+                .char_indices()
+                .filter(|(_, letter)| letter.is_alphanumeric())
+                .last()
+                .map_or(0, |(at, _)| at);
             let find = |column: usize| {
                 let position = Position {
                     line,

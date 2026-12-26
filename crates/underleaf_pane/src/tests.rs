@@ -1024,7 +1024,15 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
             .and_then(|item| item.text())
             .unwrap_or_default()
     };
-    cx.simulate_keystrokes("g g v G y");
+    let at_the_end = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let last = view.viewport().page_count() - 1;
+            view.current_page() == Some(last) && view.caret_text().is_some()
+        })
+    };
+    cx.simulate_keystrokes("g g v G");
+    wait(cx, at_the_end).await;
+    cx.simulate_keystrokes("y");
     wait(cx, |cx| copied(cx).contains("Sunrise")).await;
     cx.simulate_keystrokes("g g");
     write("Moonrise");
@@ -1034,7 +1042,9 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
     })
     .await;
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-    cx.simulate_keystrokes("v G y");
+    cx.simulate_keystrokes("v G");
+    wait(cx, at_the_end).await;
+    cx.simulate_keystrokes("y");
     wait(cx, |cx| !copied(cx).is_empty()).await;
     let copied = copied(cx);
     assert!(copied.contains("Moonrise") && !copied.contains("Sunrise"));

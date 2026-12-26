@@ -315,8 +315,8 @@ impl Paper {
     }
 
     pub fn build_saved(&mut self, saved: &[PathBuf], cx: &mut Context<Self>) {
-        let runs = self.state == BuildState::Building && self.started.is_some();
-        if !runs || self.misses(saved) {
+        let runs = self.state == BuildState::Building || !saved.is_empty();
+        if self.started.is_none() || !runs || self.misses(saved) {
             self.build(cx);
         }
     }

@@ -533,21 +533,22 @@ fn save_and_build(
                     .is_some_and(|path| path.starts_with(folder) && is_source(&path))
         })
         .collect();
-    let saved: Vec<_> = unsaved
-        .iter()
-        .filter_map(|editor| file_path(editor.read(cx), cx))
-        .collect();
     let saves: Vec<_> = unsaved
         .into_iter()
         .map(|editor| {
-            editor.update(cx, |editor, cx| {
+            let path = file_path(editor.read(cx), cx);
+            let save = editor.update(cx, |editor, cx| {
                 editor.save(SaveOptions::default(), project.clone(), window, cx)
-            })
+            });
+            (path, save)
         })
         .collect();
     cx.spawn(async move |_, cx| {
-        for save in saves {
-            save.await.log_err();
+        let mut saved = Vec::new();
+        for (path, save) in saves {
+            if save.await.log_err().is_some() {
+                saved.extend(path);
+            }
         }
         paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
     })
