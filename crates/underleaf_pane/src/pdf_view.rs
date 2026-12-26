@@ -54,7 +54,7 @@ use crate::{
 const SETTLE: Duration = Duration::from_millis(150);
 const SAVE_PLACE: Duration = Duration::from_millis(500);
 const LINE: Pixels = px(20.0);
-const BAR: (f32, f32) = (8.0, 1.5);
+const BAR: (f32, f32) = (6.0, 2.0);
 const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
@@ -1088,12 +1088,7 @@ impl PdfView {
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
             for bar in self.paper.read(cx).bars(page.page) {
-                let x0 = (bar.x0 - BAR.0).max(0.0);
-                let bar = Rect {
-                    x0,
-                    x1: x0 + BAR.1,
-                    ..*bar
-                };
+                let bar = beside(*bar, scale);
                 frames.marks.push(fill(place(origin, bar), changed));
             }
             let first = matches.partition_point(|found| found.page < page.page);
@@ -1617,6 +1612,15 @@ fn contrast(cx: &App) -> impl IntoElement {
         .border_1()
         .border_color(color)
         .child(div().w(px(5.0)).h_full().rounded_l_full().bg(color))
+}
+
+pub fn beside(line: Rect, scale: f32) -> Rect {
+    let x0 = (line.x0 - BAR.0 / scale).max(0.0);
+    Rect {
+        x0,
+        x1: x0 + BAR.1 / scale,
+        ..line
+    }
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {

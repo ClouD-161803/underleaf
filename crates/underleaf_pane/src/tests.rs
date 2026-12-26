@@ -19,7 +19,7 @@ use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
     build::{self, Finding, Kind},
-    page::{Glyph, PageText},
+    page::{Glyph, PageText, Rect},
     synctex::Position,
     tex::LastFix,
 };
@@ -33,7 +33,7 @@ use crate::{
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
-    pdf_view::PdfView,
+    pdf_view::{PdfView, beside},
     pdf_window::shown_view,
     switches::{self, Switch},
 };
@@ -359,10 +359,26 @@ fn a_figure_without_a_name_is_found_by_its_place() {
 }
 
 #[test]
+fn a_change_bar_stays_in_the_margin_of_the_fit() {
+    let line = Rect {
+        x0: 72.0,
+        y0: 100.0,
+        x1: 540.0,
+        y1: 110.0,
+    };
+    for scale in [0.5, 1.0, 1.66, 4.0] {
+        let bar = beside(line, scale);
+        assert!((line.x0 - bar.x0) * scale <= 8.0, "{scale}");
+        assert!(bar.x1 < line.x0, "{scale}");
+    }
+}
+
+#[test]
 fn a_figure_is_named_by_its_file_or_its_label() {
     let source = "\\begin{figure}[t]\n\\includegraphics[width=1cm]{plots/wind.pdf}\n\
         \\caption{Wind.}\n\\end{figure}\ntext\n\\begin{figure}\n\\includegraphics{a}\n\
-        \\includegraphics{b}\n\\caption{Two.}\n\\label{fig:two}\n\\end{figure}\n\\includegraphics*{c.png}\n";
+        \\includegraphics{b}\n\\caption{Two.}\n\\label{fig:two}\n\\end{figure}\n\
+        \\includegraphics*{c.png}\n";
     let name = |line| switches::name(source, line);
     assert_eq!(name(2).as_deref(), Some("wind"));
     assert_eq!(name(4), None);
