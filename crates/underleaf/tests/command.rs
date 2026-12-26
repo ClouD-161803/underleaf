@@ -118,8 +118,27 @@ fn a_git_that_hangs_or_fails_leaves_the_buffer_unchanged() {
     run("missing", None);
     run("failing", Some("#!/bin/sh\nexit 1\n"));
     let time = run("hanging", Some("#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 12\n"));
-    let pid = std::fs::read_to_string(folder.join("hanging/git.pid")).unwrap();
-    let alive = Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success();
+    let child = run("child", Some("#!/bin/sh\n/bin/sleep 12 &\necho $! > \"$0.pid\"\nwait\n"));
+    let real = Command::new("/bin/sh").args(["-c", "command -v git"]).output().unwrap().stdout;
+    let real = String::from_utf8(real).unwrap();
+    let init = Command::new(real.trim()).arg("-C").arg(&folder).args(["init", "-q"]).status().unwrap();
+    let add = Command::new(real.trim()).arg("-C").arg(&folder).args(["add", "tide.tex"]).status().unwrap();
+    assert!(init.success() && add.success());
+    let script = "#!/bin/sh\ncase \"$*\" in\n*cat-file*) echo $$ > \"$0.pid\"; exec /bin/sleep 12 ;;\nesac\n";
+    let late = run("late", Some(&format!("{script}exec '{}' \"$@\"\n", real.trim())));
+    let alive = |name: &str| {
+        let pid = std::fs::read_to_string(folder.join(name).join("git.pid")).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success() {
+            if std::time::Instant::now() > end {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    };
+    let alive = ["hanging", "child", "late"].map(alive);
     std::fs::remove_dir_all(&folder).unwrap();
-    assert!(time.as_secs() < 8 && !alive, "{time:?}");
+    assert_eq!(alive, [false; 3]);
+    assert!([time, child, late].iter().all(|time| time.as_secs() < 8), "{time:?} {child:?} {late:?}");
 }
