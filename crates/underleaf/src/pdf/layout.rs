@@ -77,6 +77,11 @@ impl Segment {
         shared / (self.bottom - self.top).min(bottom - top).max(0.1)
     }
 
+    fn beside(&self, other: &Self) -> bool {
+        let gap = (self.u0 - other.u1).max(other.u0 - self.u1);
+        self.overlap(other.top, other.bottom) > 0.15 && gap < 0.5 * self.size.max(other.size)
+    }
+
     fn stacks(&self, other: &Self) -> bool {
         let em = self.size.max(other.size);
         let gap = (self.top - other.bottom).max(other.top - self.bottom);
@@ -142,6 +147,12 @@ impl Line {
             return self.limit(segment);
         }
         self.touches(segment) || (last && self.under(segment))
+    }
+
+    fn holds(&self, part: &Line) -> bool {
+        let gap = (self.top - part.bottom).max(part.top - self.bottom);
+        (part.size < 0.85 * self.size && gap < 0.75 * self.size)
+            || part.segments.iter().any(|s| self.touches(s))
     }
 
     fn touches(&self, segment: &Segment) -> bool {
@@ -237,12 +248,7 @@ fn lines(raws: &[Raw]) -> Vec<Line> {
         let turned = |line: &Line| {
             (line.direction.0 - direction.0).abs() + (line.direction.1 - direction.1).abs() > 0.01
         };
-        let open = |k: usize| {
-            let parts = &lines[k + 1..];
-            parts
-                .iter()
-                .all(|part| part.segments.iter().any(|s| lines[k].touches(s)))
-        };
+        let open = |k: usize| lines[k + 1..].iter().all(|part| lines[k].holds(part));
         let near: Vec<usize> = (count.saturating_sub(6)..count)
             .rev()
             .filter(|&k| {
@@ -263,10 +269,9 @@ fn lines(raws: &[Raw]) -> Vec<Line> {
             let (host, part) = (&lines[home], &lines[between]);
             let em = host.size;
             let inside = part.u0 > host.u0 - 0.5 * em && part.u1 < host.u1 + 0.5 * em;
-            let touches = part
-                .segments
-                .iter()
-                .any(|s| s.overlap(host.top, host.bottom) > 0.15);
+            let touches = part.segments.iter().any(|s| {
+                s.overlap(host.top, host.bottom) > 0.15 || host.segments.iter().any(|o| s.beside(o))
+            });
             if inside && touches && part.size <= host.size * 1.05 {
                 let part = lines.remove(between);
                 for segment in part.segments {
@@ -523,6 +528,57 @@ mod tests {
             let expected = format!("{}ab+c", lead.replace(' ', ""));
             assert_eq!(strings(&page, &page.lines), [expected]);
         }
+    }
+
+    #[test]
+    fn scripts_in_a_fraction_do_not_split_its_line() {
+        let mut n = 0;
+        let mut raws = run("y =", 200.0, 100.0, 10.0, &mut n);
+        raws.extend(run("a", 222.0, 93.2, 10.0, &mut n));
+        raws.extend(run("2", 227.0, 89.6, 7.0, &mut n));
+        raws.extend(run("b", 224.0, 106.9, 10.0, &mut n));
+        raws.extend(run("+c", 234.0, 100.0, 10.0, &mut n));
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(strings(&page, &page.lines), ["y=a2b+c"]);
+
+        let mut n = 0;
+        let mut raws = run("y =", 200.0, 100.0, 10.0, &mut n);
+        raws.extend(run("a", 224.0, 93.2, 10.0, &mut n));
+        raws.extend(run("b", 222.0, 106.9, 10.0, &mut n));
+        raws.extend(run("i", 227.0, 108.4, 7.0, &mut n));
+        raws.extend(run("+c", 234.0, 100.0, 10.0, &mut n));
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(strings(&page, &page.lines), ["y=abi+c"]);
+    }
+
+    #[test]
+    fn a_nested_fraction_does_not_split_its_line() {
+        let mut n = 0;
+        let mut raws = run("x =", 200.0, 100.0, 10.0, &mut n);
+        raws.extend(run("a", 223.0, 88.7, 7.0, &mut n));
+        raws.extend(run("b", 223.0, 96.1, 7.0, &mut n));
+        raws.extend(run("c", 222.0, 106.9, 10.0, &mut n));
+        raws.extend(run("+d", 230.0, 100.0, 10.0, &mut n));
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(strings(&page, &page.lines), ["x=bc+d", "a"]);
+    }
+
+    #[test]
+    fn a_column_after_a_footnote_is_not_mixed() {
+        let mut n = 0;
+        let mut raws = Vec::new();
+        for (y, size) in [(100.0, 10.0), (112.0, 10.0), (129.0, 8.0), (138.5, 8.0)] {
+            raws.extend(run("some words in columns", 70.0, y, size, &mut n));
+        }
+        for y in [112.0, 124.0] {
+            raws.extend(run("some words in columns", 180.0, y, 10.0, &mut n));
+        }
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(page.lines.len(), 6);
     }
 
     #[test]
