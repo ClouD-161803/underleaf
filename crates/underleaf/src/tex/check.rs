@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::lexer::{is_verbatim_env, read_command_name, split_lines_with_endings};
+use super::lexer::{
+    inline_verbatim, is_verbatim_env, read_command_name, skip_options, skip_ws, split_lines_with_endings,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FindingKind {
@@ -61,39 +63,6 @@ pub fn utf16_col(line: &str, byte_idx: usize) -> u32 {
     line[..clamped].chars().map(|c| c.len_utf16() as u32).sum()
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    i
-}
-
-fn skip_optional_bracket_arg(bytes: &[u8], i: usize) -> usize {
-    let mut pos = skip_ws(bytes, i);
-    if pos >= bytes.len() || bytes[pos] != b'[' {
-        return i;
-    }
-    let mut depth = 0usize;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\\' => {
-                pos = (pos + 2).min(bytes.len());
-                continue;
-            }
-            b'[' => depth += 1,
-            b']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return pos + 1;
-                }
-            }
-            _ => {}
-        }
-        pos += 1;
-    }
-    pos
-}
-
 fn parse_simple_brace_arg(line: &str, after_cmd: usize) -> Option<(&str, usize, usize, usize)> {
     let bytes = line.as_bytes();
     let pos = skip_ws(bytes, after_cmd);
@@ -123,43 +92,6 @@ fn parse_simple_brace_arg(line: &str, after_cmd: usize) -> Option<(&str, usize, 
     None
 }
 
-fn scan_inline_delimited(bytes: &[u8], start: usize) -> usize {
-    if start >= bytes.len() {
-        return start;
-    }
-    let delim = bytes[start];
-    if delim == b'{' {
-        let mut i = start + 1;
-        let mut depth = 1usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i + 1;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        return bytes.len();
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == delim {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
 fn is_url_like_cmd(name: &str) -> bool {
     matches!(name, "url" | "nolinkurl" | "path" | "href")
 }
@@ -186,33 +118,8 @@ fn count_remaining_ends(lines: &[(&str, &str)]) -> HashMap<String, usize> {
                 b'%' => break,
                 b'\\' => {
                     let (name, mut after) = read_command_name(bytes, i);
-                    if name == "verb" {
-                        if after < bytes.len() && bytes[after] == b'*' {
-                            after += 1;
-                        }
-                        if after < bytes.len() {
-                            let delim = bytes[after];
-                            let mut p = after + 1;
-                            while p < bytes.len() && bytes[p] != delim {
-                                p += 1;
-                            }
-                            i = if p < bytes.len() { p + 1 } else { bytes.len() };
-                        } else {
-                            i = bytes.len();
-                        }
-                        continue;
-                    }
-                    if name == "lstinline" {
-                        let p = skip_ws(bytes, skip_optional_bracket_arg(bytes, after));
-                        i = scan_inline_delimited(bytes, p);
-                        continue;
-                    }
-                    if name == "mintinline" {
-                        let p = skip_optional_bracket_arg(bytes, after);
-                        let p = parse_simple_brace_arg(line, p)
-                            .map(|(_, _, _, end)| end)
-                            .unwrap_or(p);
-                        i = scan_inline_delimited(bytes, skip_ws(bytes, p));
+                    if let Some(end) = inline_verbatim(line, name, after) {
+                        i = end;
                         continue;
                     }
                     if name == "begin" {
@@ -316,40 +223,15 @@ fn scan_file_internal(file: &Path, text: &str) -> FileScanResult {
                 }
                 b'\\' => {
                     let (name, mut after) = read_command_name(bytes, i);
-                    if name == "verb" {
-                        if after < bytes.len() && bytes[after] == b'*' {
-                            after += 1;
-                        }
-                        if after < bytes.len() {
-                            let delim = bytes[after];
-                            let mut p = after + 1;
-                            while p < bytes.len() && bytes[p] != delim {
-                                p += 1;
-                            }
-                            i = if p < bytes.len() { p + 1 } else { bytes.len() };
-                        } else {
-                            i = bytes.len();
-                        }
-                        continue;
-                    }
-                    if name == "lstinline" {
-                        let p = skip_ws(bytes, skip_optional_bracket_arg(bytes, after));
-                        i = scan_inline_delimited(bytes, p);
-                        continue;
-                    }
-                    if name == "mintinline" {
-                        let p = skip_optional_bracket_arg(bytes, after);
-                        let p = parse_simple_brace_arg(line, p)
-                            .map(|(_, _, _, end)| end)
-                            .unwrap_or(p);
-                        i = scan_inline_delimited(bytes, skip_ws(bytes, p));
+                    if let Some(end) = inline_verbatim(line, name, after) {
+                        i = end;
                         continue;
                     }
                     if is_url_like_cmd(name) {
                         if after < bytes.len() && bytes[after] == b'*' {
                             after += 1;
                         }
-                        let p = skip_optional_bracket_arg(bytes, after);
+                        let p = skip_options(bytes, after);
                         if let Some((_, _, _, end)) = parse_simple_brace_arg(line, p) {
                             i = end;
                             continue;
@@ -703,33 +585,8 @@ pub fn find_key_column(line: &str, kind: KeyKind, key: &str) -> Option<(u32, u32
             b'%' => break,
             b'\\' => {
                 let (name, mut after) = read_command_name(bytes, i);
-                if name == "verb" {
-                    if after < bytes.len() && bytes[after] == b'*' {
-                        after += 1;
-                    }
-                    if after < bytes.len() {
-                        let delim = bytes[after];
-                        let mut p = after + 1;
-                        while p < bytes.len() && bytes[p] != delim {
-                            p += 1;
-                        }
-                        i = if p < bytes.len() { p + 1 } else { bytes.len() };
-                    } else {
-                        i = bytes.len();
-                    }
-                    continue;
-                }
-                if name == "lstinline" {
-                    let p = skip_ws(bytes, skip_optional_bracket_arg(bytes, after));
-                    i = scan_inline_delimited(bytes, p);
-                    continue;
-                }
-                if name == "mintinline" {
-                    let p = skip_optional_bracket_arg(bytes, after);
-                    let p = parse_simple_brace_arg(line, p)
-                        .map(|(_, _, _, end)| end)
-                        .unwrap_or(p);
-                    i = scan_inline_delimited(bytes, skip_ws(bytes, p));
+                if let Some(end) = inline_verbatim(line, name, after) {
+                    i = end;
                     continue;
                 }
                 if matches_key_command(kind, name) {
@@ -739,7 +596,7 @@ pub fn find_key_column(line: &str, kind: KeyKind, key: &str) -> Option<(u32, u32
                     if name == "hyperref" {
                         let p = skip_ws(bytes, after);
                         if p < bytes.len() && bytes[p] == b'[' {
-                            let end = skip_optional_bracket_arg(bytes, p);
+                            let end = skip_options(bytes, p);
                             if end > p + 1 && bytes[end - 1] == b']' {
                                 if let Some(span) = find_key_in_comma_list(line, p + 1, end - 1, key) {
                                     return Some(span);
@@ -749,15 +606,7 @@ pub fn find_key_column(line: &str, kind: KeyKind, key: &str) -> Option<(u32, u32
                             continue;
                         }
                     }
-                    let mut p = after;
-                    loop {
-                        let next = skip_ws(bytes, p);
-                        if next < bytes.len() && bytes[next] == b'[' {
-                            p = skip_optional_bracket_arg(bytes, next);
-                        } else {
-                            break;
-                        }
-                    }
+                    let p = skip_options(bytes, after);
                     if let Some((_, inner_start, inner_end, end)) = parse_simple_brace_arg(line, p) {
                         if let Some(span) = find_key_in_comma_list(line, inner_start, inner_end, key) {
                             return Some(span);

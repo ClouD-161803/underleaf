@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::check::resolve_tex_input;
-use super::lexer::{is_verbatim_env, read_command_name};
+use serde::Serialize;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+use super::check::resolve_tex_input;
+use super::lexer::{inline_verbatim, is_math_env, is_verbatim_env, read_command_name};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FileWordCount {
     pub file: PathBuf,
     pub body: usize,
@@ -12,7 +14,7 @@ pub struct FileWordCount {
     pub captions: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WordCount {
     pub body: usize,
     pub headings: usize,
@@ -58,26 +60,7 @@ fn classify_env(name: &str) -> EnvKind {
     {
         return EnvKind::Skip;
     }
-    if matches!(
-        name,
-        "equation"
-            | "equation*"
-            | "align"
-            | "align*"
-            | "gather"
-            | "gather*"
-            | "multline"
-            | "multline*"
-            | "flalign"
-            | "flalign*"
-            | "alignat"
-            | "alignat*"
-            | "eqnarray"
-            | "eqnarray*"
-            | "math"
-            | "displaymath"
-            | "subequations"
-    ) {
+    if is_math_env(name) {
         return EnvKind::Math;
     }
     if matches!(
@@ -309,25 +292,6 @@ fn skip_to_eol(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn skip_inline_delimited(bytes: &[u8], start: usize) -> usize {
-    if start >= bytes.len() {
-        return start;
-    }
-    let delim = bytes[start];
-    if delim == b'{' {
-        return skip_brace_group(bytes, start);
-    }
-    let mut p = start + 1;
-    while p < bytes.len() && bytes[p] != delim && bytes[p] != b'\n' {
-        p += 1;
-    }
-    if p < bytes.len() && bytes[p] == delim {
-        p + 1
-    } else {
-        p
-    }
-}
-
 fn find_begin_document(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -510,22 +474,9 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = skip_paren_or_bracket_math(bytes, after, b']');
                     continue;
                 }
-                if name == "verb" {
-                    if after < bytes.len() && bytes[after] == b'*' {
-                        after += 1;
-                    }
-                    i = skip_inline_delimited(bytes, after);
-                    continue;
-                }
-                if name == "lstinline" {
-                    let p = skip_ws(bytes, skip_bracket_group(bytes, after));
-                    i = skip_inline_delimited(bytes, p);
-                    continue;
-                }
-                if name == "mintinline" {
-                    let p = skip_bracket_group(bytes, after);
-                    let p = skip_brace_group(bytes, p);
-                    i = skip_inline_delimited(bytes, skip_ws(bytes, p));
+                let line = &text[..skip_to_eol(bytes, after)];
+                if let Some(end) = inline_verbatim(line, name, after) {
+                    i = end;
                     continue;
                 }
                 if name == "begin" {

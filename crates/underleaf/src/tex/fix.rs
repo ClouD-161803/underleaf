@@ -1,9 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::lexer::{
-    is_protected, read_command_name, scan_line, span_is_protected, split_lines_with_endings,
-    ScanState,
-};
+use super::lexer::{LineScan, ScanState, read_command_name, scan_line, split_lines_with_endings};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixResult {
@@ -11,239 +8,180 @@ pub struct FixResult {
     pub fixes: usize,
 }
 
-fn is_tied_ref_or_cite(name: &str) -> bool {
+const BLANK: [char; 2] = [' ', '\t'];
+
+fn is_tied(name: &str) -> bool {
     matches!(
         name,
-        "ref"
-            | "eqref"
-            | "pageref"
-            | "vref"
-            | "fref"
-            | "cite"
-            | "citep"
-            | "parencite"
-            | "autocite"
-            | "citeyearpar"
-            | "footcite"
+        "ref" | "eqref" | "pageref" | "vref" | "fref" | "cite" | "citep" | "parencite" | "autocite" | "citeyearpar"
     )
 }
 
-fn preceding_is_control_seq(out: &str) -> bool {
-    let bytes = out.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let last = bytes.len() - 1;
-    if bytes[last].is_ascii_alphabetic() {
-        let mut p = last;
-        while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
-            p -= 1;
-        }
-        if p > 0 && bytes[p - 1] == b'\\' {
-            let mut bs = 0;
-            let mut q = p - 1;
-            loop {
-                bs += 1;
-                if q == 0 || bytes[q - 1] != b'\\' {
-                    break;
-                }
-                q -= 1;
-            }
-            return bs % 2 == 1;
-        }
-        return false;
-    }
-    if last > 0 && bytes[last - 1] == b'\\' {
-        let mut bs = 0;
-        let mut q = last - 1;
-        loop {
-            bs += 1;
-            if q == 0 || bytes[q - 1] != b'\\' {
-                break;
-            }
-            q -= 1;
-        }
-        return bs % 2 == 1;
-    }
-    false
-}
-
-fn should_tie_after_spaces(before_spaces: &str) -> bool {
-    if before_spaces.is_empty() {
-        return false;
-    }
-    if preceding_is_control_seq(before_spaces) {
-        return false;
-    }
-    let Some(ch) = before_spaces.chars().last() else {
-        return false;
-    };
-    !matches!(
-        ch,
-        '~' | '(' | '[' | '{' | '-' | '/' | '&' | '`' | '\\'
+fn prints_nothing(name: &str) -> bool {
+    matches!(
+        name,
+        "begin"
+            | "end"
+            | "item"
+            | "label"
+            | "part"
+            | "chapter"
+            | "section"
+            | "subsection"
+            | "subsubsection"
+            | "paragraph"
+            | "subparagraph"
+            | "title"
+            | "author"
+            | "date"
+            | "caption"
+            | "input"
+            | "include"
+            | "index"
+            | "hspace"
+            | "vspace"
+            | "setlength"
+            | "addtolength"
+            | "setcounter"
+            | "addtocounter"
+            | "footnotetext"
+            | "usepackage"
+            | "documentclass"
     )
 }
 
-fn should_insert_tie_without_space(before: &str) -> bool {
-    if before.is_empty() || preceding_is_control_seq(before) {
-        return false;
-    }
-    let Some(ch) = before.chars().last() else {
-        return false;
-    };
-    ch.is_alphanumeric()
+fn escaped(before: &str) -> bool {
+    before.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
 }
 
-fn match_abbrev(bytes: &[u8], i: usize) -> Option<usize> {
-    if i + 5 > bytes.len() {
-        return None;
+fn last_command(before: &str) -> Option<&str> {
+    let letters = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if letters.len() < before.len() {
+        return escaped(letters).then(|| &before[letters.len()..]);
     }
-    let first = bytes[i];
-    let ok = ((first == b'e' || first == b'E') && &bytes[i + 1..i + 4] == b".g.")
-        || ((first == b'i' || first == b'I') && &bytes[i + 1..i + 4] == b".e.");
-    if !ok {
-        return None;
-    }
-    if bytes[i + 4] != b' ' {
-        return None;
-    }
-    if i > 0 {
-        let prev = bytes[i - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'\\' || prev == b'.' {
-            return None;
-        }
-    }
-    Some(i + 4)
+    let (at, _) = before.char_indices().next_back()?;
+    escaped(&before[..at]).then(|| &before[at..])
 }
 
-fn fix_single_line(line: &str, scan: &super::lexer::LineScan) -> (String, usize) {
+fn command_of_groups(before: &str) -> Option<&str> {
+    let mut rest = before;
+    loop {
+        let (open, close) = match rest.as_bytes().last()? {
+            b'}' => ('{', '}'),
+            b']' => ('[', ']'),
+            _ => return last_command(rest.strip_suffix('*').unwrap_or(rest)),
+        };
+        let mut depth = 0usize;
+        let start = rest.char_indices().rev().find(|(at, c)| {
+            if (*c == open || *c == close) && !escaped(&rest[..*at]) {
+                depth = if *c == close { depth + 1 } else { depth.saturating_sub(1) };
+                return depth == 0;
+            }
+            false
+        });
+        rest = &rest[..start?.0];
+    }
+}
+
+fn takes_tie(before: &str) -> bool {
+    if last_command(before).is_some() {
+        return false;
+    }
+    match before.chars().next_back() {
+        None | Some('~' | '(' | '[' | ']' | '{' | '-' | '/' | '&' | '`' | '=' | '\\') => false,
+        Some('}') => !command_of_groups(before).is_some_and(prints_nothing),
+        Some(_) => true,
+    }
+}
+
+fn ends_in_word(before: &str) -> bool {
+    last_command(before).is_none() && before.chars().rev().take(2).filter(|c| c.is_alphabetic()).count() == 2
+}
+
+fn is_abbreviation(line: &str, i: usize) -> bool {
+    let bytes = &line.as_bytes()[i..];
+    let known = matches!(bytes, [b'e' | b'E', b'.', b'g', b'.', b' ', ..] | [b'i' | b'I', b'.', b'e', b'.', b' ', ..]);
+    known && !line[..i].ends_with(|c: char| c.is_alphanumeric() || c == '\\' || c == '.')
+}
+
+fn is_dots(line: &str, i: usize) -> bool {
+    let Some(rest) = line[i..].strip_prefix("...") else { return false };
+    let before = &line[..i];
+    let in_list = before.ends_with(',') && rest.starts_with(',');
+    !in_list && !before.ends_with(['.', '=']) && !rest.starts_with(|c: char| c == '.' || c.is_alphabetic())
+}
+
+fn fix_line(line: &str, scan: &LineScan, text_follows: bool) -> (String, usize) {
     if scan.whole_line_verbatim {
         return (line.to_string(), 0);
     }
+    let kept = if scan.comment_start.is_some() { line } else { line.trim_end_matches(BLANK) };
+    let mut fixes = usize::from(kept.len() < line.len());
+    let bytes = kept.as_bytes();
+    let mut out = String::with_capacity(kept.len() + 16);
+    let mut i = 0;
 
-    let mut fixes = 0usize;
-    let effective_len = if scan.comment_start.is_none() {
-        let trimmed = line.trim_end_matches(|c| c == ' ' || c == '\t');
-        if trimmed.len() < line.len() {
+    while let Some(c) = kept[i..].chars().next() {
+        let next = i + c.len_utf8();
+        if scan.is_protected(i, next) {
+            out.push(c);
+            i = next;
+        } else if is_abbreviation(kept, i) && !scan.is_protected(i, i + 5) {
+            out.push_str(&kept[i..i + 4]);
+            out.push_str("\\ ");
+            i += 4;
+            i += kept[i..].len() - kept[i..].trim_start_matches(' ').len();
             fixes += 1;
-        }
-        trimmed.len()
-    } else {
-        line.len()
-    };
-
-    let working = &line[..effective_len];
-    let bytes = working.as_bytes();
-    let mut out = String::with_capacity(working.len() + 16);
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if is_protected(&scan.protected, i) {
-            let mut end = i + 1;
-            while end < bytes.len() && is_protected(&scan.protected, end) {
-                end += 1;
-            }
-            out.push_str(&working[i..end]);
-            i = end;
-            continue;
-        }
-
-        if let Some(space_pos) = match_abbrev(bytes, i) {
-            if !span_is_protected(&scan.protected, i, space_pos + 1) {
-                out.push_str(&working[i..space_pos]);
-                out.push_str("\\ ");
-                fixes += 1;
-                i = space_pos + 1;
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-
-        if bytes[i] == b'.'
-            && i + 3 <= bytes.len()
-            && &bytes[i..i + 3] == b"..."
-            && (i == 0 || bytes[i - 1] != b'.')
-            && (i + 3 == bytes.len() || (bytes[i + 3] != b'.' && !bytes[i + 3].is_ascii_alphabetic()))
-            && !span_is_protected(&scan.protected, i, i + 3)
-            && !(i > 0 && bytes[i - 1] == b',' && i + 3 < bytes.len() && bytes[i + 3] == b',')
-        {
-            out.push_str("\\dots");
-            fixes += 1;
+        } else if is_dots(kept, i) && !scan.is_protected(i, i + 3) {
             i += 3;
-            continue;
-        }
-
-        if bytes[i] == b'\\' {
+            let spaced = if i == kept.len() { text_follows } else { kept[i..].starts_with(BLANK) };
+            out.push_str(if spaced && !scan.in_math(i - 3) { "\\dots{}" } else { "\\dots" });
+            fixes += 1;
+        } else if c == '\\' {
             let (name, after) = read_command_name(bytes, i);
-            let mut cmd_end = after;
-            if cmd_end < bytes.len() && bytes[cmd_end] == b'*' {
-                cmd_end += 1;
-            }
-            let followed_by_arg = cmd_end < bytes.len()
-                && (bytes[cmd_end] == b'{' || bytes[cmd_end] == b'[');
-            if is_tied_ref_or_cite(name)
-                && followed_by_arg
-                && !span_is_protected(&scan.protected, i, cmd_end)
-            {
-                let trimmed = out.trim_end_matches(|c| c == ' ' || c == '\t');
-                let had_spaces = trimmed.len() < out.len();
-                if had_spaces {
-                    if should_tie_after_spaces(trimmed) {
-                        out.truncate(trimmed.len());
-                        out.push('~');
-                        fixes += 1;
-                    }
-                } else if should_insert_tie_without_space(&out) {
+            let star = after + usize::from(bytes.get(after) == Some(&b'*'));
+            if is_tied(name) && matches!(bytes.get(star), Some(b'{' | b'[')) && !scan.is_protected(i, star) {
+                let before = out.trim_end_matches(BLANK).len();
+                let tie = if before < out.len() { takes_tie(&out[..before]) } else { ends_in_word(&out) };
+                if tie {
+                    out.truncate(before);
                     out.push('~');
                     fixes += 1;
                 }
-                out.push_str(&working[i..cmd_end]);
-                i = cmd_end;
-                continue;
             }
-            out.push_str(&working[i..after]);
+            out.push_str(&kept[i..after]);
             i = after;
-            continue;
+        } else {
+            out.push(c);
+            i = next;
         }
-
-        let ch = working[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-
     (out, fixes)
 }
 
 pub fn fix_lines(text: &str, allowed_lines: &BTreeSet<usize>) -> FixResult {
+    let mut result = FixResult { text: String::with_capacity(text.len()), fixes: 0 };
+    if allowed_lines.is_empty() {
+        result.text.push_str(text);
+        return result;
+    }
     let lines = split_lines_with_endings(text);
     let mut state = ScanState::default();
-    let mut out = String::with_capacity(text.len());
-    let mut total_fixes = 0usize;
-
-    for (idx, (body, eol)) in lines.iter().enumerate() {
-        let line_no = idx + 1;
+    for (index, (body, ending)) in lines.iter().enumerate() {
         let scan = scan_line(body, &mut state);
-        if allowed_lines.contains(&line_no) {
-            let (fixed, count) = fix_single_line(body, &scan);
-            out.push_str(&fixed);
-            out.push_str(eol);
-            total_fixes += count;
+        if allowed_lines.contains(&(index + 1)) {
+            let text_follows = lines.get(index + 1).is_some_and(|(next, _)| !next.trim().is_empty());
+            let (fixed, fixes) = fix_line(body, &scan, text_follows);
+            result.text.push_str(&fixed);
+            result.fixes += fixes;
         } else {
-            out.push_str(body);
-            out.push_str(eol);
+            result.text.push_str(body);
         }
+        result.text.push_str(ending);
     }
-
-    FixResult {
-        text: out,
-        fixes: total_fixes,
-    }
+    result
 }
 
 pub fn fix_all(text: &str) -> FixResult {
-    let line_count = split_lines_with_endings(text).len();
-    let all: BTreeSet<usize> = (1..=line_count).collect();
-    fix_lines(text, &all)
+    fix_lines(text, &(1..=split_lines_with_endings(text).len()).collect())
 }

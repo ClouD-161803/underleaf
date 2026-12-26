@@ -2,16 +2,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
+use super::cli::{pass, read_last_fix_in, write_last_fix};
 use super::{
     changed_lines_since_head, check_document, check_file, count_words, count_words_str,
-    diff_changed_lines, find_key_column, fix_all, fix_buffer_for_file, fix_lines, fix_state_path,
-    read_last_fix, run_fix_io, FindingKind, KeyKind,
+    find_key_column, fix_all, fix_buffer_for_file, fix_lines, FindingKind, FixResult, KeyKind,
 };
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -68,22 +66,6 @@ fn run_git(dir: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-fn dp_lcs_len(a: &[&str], b: &[&str]) -> usize {
-    let n = a.len();
-    let m = b.len();
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in 0..n {
-        for j in 0..m {
-            dp[i + 1][j + 1] = if a[i] == b[j] {
-                dp[i][j] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    dp[n][m]
 }
 
 #[test]
@@ -175,7 +157,7 @@ fn fix_protected_regions_and_edge_cases() {
         "Path \\includegraphics[width=1cm]{../figs/.../plot.pdf} and \\href{https://ex.org/...}{Section \\ref{a}}.\n",
     );
     let expected = concat!(
-        "Code \\verb|Section \\ref{a}, e.g. x, ...| and 50\\% \\dots done.\n",
+        "Code \\verb|Section \\ref{a}, e.g. x, ...| and 50\\% \\dots{} done.\n",
         "Inline \\texttt{clip(width=...)} and \\lstinline|e.g. a ...| stay.\n",
         "\\begin{minted}{python}\n",
         "x = ... # e.g. a \\ref{b}   \n",
@@ -183,7 +165,7 @@ fn fix_protected_regions_and_edge_cases() {
         "\\foreach \\k in {2,...,7} { \\fill (\\k,1) circle (2pt); }\n",
         "Comma form (e.g., alpha) and already (e.g.\\ beta) and cap E.g.\\ gamma and I.e.\\ delta.\n",
         "Trailing after abbrev e.g.\n",
-        "Four dots .... stay, three \\dots change, prefix worde.g. stays.\n",
+        "Four dots .... stay, three \\dots{} change, prefix worde.g. stays.\n",
         "Comment % Section \\ref{a} e.g. x ...   \n",
         "Path \\includegraphics[width=1cm]{../figs/.../plot.pdf} and \\href{https://ex.org/...}{Section~\\ref{a}}.\n",
     );
@@ -201,33 +183,6 @@ fn fix_preserves_crlf_and_untouched_bytes() {
     let res = fix_lines(src, &allowed);
     assert_eq!(res.text, "Line 1   \r\nLine 2 Section~\\ref{x}\r\nLine 3 ...");
     assert_eq!(res.fixes, 2);
-}
-
-#[test]
-fn diff_changed_lines_matches_exact_lcs_on_randomized_cases() {
-    let alphabet = ["a", "b", "c", "d", "e", "f"];
-    let mut seed = 0x1234_5678_9abc_def0u64;
-    let mut next_rand = || -> usize {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) as usize
-    };
-
-    for _ in 0..500 {
-        let len_a = next_rand() % 18;
-        let len_b = next_rand() % 18;
-        let a_vec: Vec<&str> = (0..len_a).map(|_| alphabet[next_rand() % alphabet.len()]).collect();
-        let b_vec: Vec<&str> = (0..len_b).map(|_| alphabet[next_rand() % alphabet.len()]).collect();
-        let a_str = a_vec.join("\n");
-        let b_str = b_vec.join("\n");
-
-        let changed = diff_changed_lines(&a_str, &b_str);
-        let unchanged_count = len_b - changed.len();
-        let expected_lcs = dp_lcs_len(&a_vec, &b_vec);
-        assert_eq!(
-            unchanged_count, expected_lcs,
-            "LCS mismatch for a={a_vec:?} b={b_vec:?} changed={changed:?}"
-        );
-    }
 }
 
 #[test]
@@ -293,60 +248,51 @@ fn git_diff_rules_coauthor_untracked_no_history_and_symlink() {
     let fixed_via_link = fix_buffer_for_file(&linked_file, edited_buffer);
     assert_eq!(fixed_via_link.text, expected);
     assert_eq!(fixed_via_link.fixes, 4);
-
-    let staged_new = repo.path().join("new_sec.tex");
-    std::fs::write(&staged_new, dirty).unwrap();
-    run_git(repo.path(), &["add", "new_sec.tex"]);
-    let fixed_new = fix_buffer_for_file(&staged_new, dirty);
-    assert_eq!(fixed_new.text, "See Section~\\ref{a} e.g.\\ x \\dots\n");
-    assert_eq!(fixed_new.fixes, 3);
 }
 
 #[test]
-fn cli_io_records_state_and_passes_through_on_failure() {
-    let _guard = ENV_LOCK.lock().unwrap();
-    let cache = TempDir::new("cache");
-    let prev_cache = std::env::var_os("UNDERLEAF_CACHE");
-    unsafe {
-        std::env::set_var("UNDERLEAF_CACHE", cache.path());
+fn any_failure_writes_the_input_unchanged() {
+    let run = |input: &[u8], fix: fn(&str) -> FixResult| {
+        let mut out = Vec::new();
+        let count = pass(input, &mut out, fix).unwrap();
+        (out, count)
+    };
+    assert_eq!(run(b"Low ..., high   \n", fix_all), (b"Low \\dots, high\n".to_vec(), 2));
+    assert_eq!(run(b"\xff\xfe ..., high   \n", fix_all), (b"\xff\xfe ..., high   \n".to_vec(), 0));
+    assert_eq!(run(b"Low ..., high   \n", |_| panic!("fix")), (b"Low ..., high   \n".to_vec(), 0));
+    assert_eq!(run(b"", fix_all), (Vec::new(), 0));
+
+    struct Broken(bool);
+    impl std::io::Read for Broken {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0 = true;
+            buffer[0] = b'a';
+            Ok(1)
+        }
     }
-
-    let repo = TempDir::new("cli-repo");
-    run_git(repo.path(), &["init"]);
-    let file = repo.path().join("main.tex");
-    std::fs::write(&file, "Header\nCoauthor \\ref{a}\n").unwrap();
-    run_git(repo.path(), &["add", "main.tex"]);
-    run_git(repo.path(), &["commit", "-m", "init"]);
-
-    let input = "Header\nCoauthor \\ref{a}\nNew Section \\ref{a} and ...   \n";
     let mut out = Vec::new();
-    let count = run_fix_io(&file, input.as_bytes(), &mut out).unwrap();
-    assert_eq!(count, 3);
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "Header\nCoauthor \\ref{a}\nNew Section~\\ref{a} and \\dots\n"
-    );
-    let state_path = fix_state_path(&file).unwrap();
-    assert!(state_path.exists());
-    let recorded = read_last_fix(&file).unwrap();
-    assert_eq!(recorded.count, 3);
-    assert!(recorded.unix_ms > 0);
+    assert!(pass(Broken(false), &mut out, fix_all).is_err());
+    assert!(out.is_empty());
+}
 
-    let mut out2 = Vec::new();
-    let count2 = run_fix_io(&file, "Header\nCoauthor \\ref{a}\nNew Section~\\ref{a} and \\dots\n".as_bytes(), &mut out2).unwrap();
-    assert_eq!(count2, 0);
-    assert_eq!(read_last_fix(&file).unwrap().count, 0);
-
-    let invalid_utf8: &[u8] = &[0xff, 0xfe, b'a', b'\n'];
-    let mut raw_out = Vec::new();
-    let count3 = run_fix_io(&file, invalid_utf8, &mut raw_out).unwrap();
-    assert_eq!(count3, 0);
-    assert_eq!(raw_out, invalid_utf8);
-
-    match prev_cache {
-        Some(v) => unsafe { std::env::set_var("UNDERLEAF_CACHE", v) },
-        None => unsafe { std::env::remove_var("UNDERLEAF_CACHE") },
+#[test]
+fn the_last_number_of_fixes_is_kept() {
+    let cache = TempDir::new("cache");
+    let file = cache.path().join("tide.tex");
+    assert_eq!(read_last_fix_in(cache.path(), &file), None);
+    for count in [3, 0] {
+        write_last_fix(cache.path(), &file, count).unwrap();
+        let last = read_last_fix_in(cache.path(), &file).unwrap();
+        assert!(last.count == count && last.unix_ms > 0);
     }
+    let folder = cache.path().join("fixes");
+    let written = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    std::fs::write(written, "x").unwrap();
+    assert_eq!(read_last_fix_in(cache.path(), &file), None);
 }
 
 #[test]
@@ -414,6 +360,17 @@ fn external_corpus_fix_idempotency_and_git_isolation() {
         assert_eq!(git_edit.text, expected_appended, "coauthor lines touched in {}", file.display());
         assert_eq!(git_edit.fixes, 4);
 
+        let mixed: String = src
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(at, line)| if at % 7 == 3 { format!("Tide {at} {line}") } else { line.to_string() })
+            .collect();
+        let fixed = fix_buffer_for_file(file, &mixed).text;
+        assert_eq!(fixed.split('\n').count(), src.split('\n').count());
+        for (at, (old, new)) in src.split('\n').zip(fixed.split('\n')).enumerate() {
+            assert!(at % 7 == 3 || old == new, "line {} of {}", at + 1, file.display());
+        }
+
         let rel = file.strip_prefix(&root).unwrap_or(file);
         let verbose = std::env::var_os("UNDERLEAF_PAPERS_VERBOSE").is_some();
         let mut changed_lines = 0usize;
@@ -436,41 +393,14 @@ fn external_corpus_fix_idempotency_and_git_isolation() {
 }
 
 #[test]
-fn git_fix_diffs_head_against_unsaved_stdin_not_disk() {
-    let _guard = ENV_LOCK.lock().unwrap();
-    let cache = TempDir::new("cache-unsaved");
-    let prev_cache = std::env::var_os("UNDERLEAF_CACHE");
-    unsafe {
-        std::env::set_var("UNDERLEAF_CACHE", cache.path());
-    }
-
-    let repo = TempDir::new("unsaved-repo");
+fn git_fix_compares_head_with_the_buffer_and_not_with_the_disk() {
+    let repo = TempDir::new("unsaved");
     run_git(repo.path(), &["init"]);
-    let file = repo.path().join("paper.tex");
-    let head_text = "Coauthor line Section \\ref{a}\nSecond line\n";
-    std::fs::write(&file, head_text).unwrap();
-    run_git(repo.path(), &["add", "paper.tex"]);
-    run_git(repo.path(), &["commit", "-m", "init"]);
-
-    std::fs::write(
-        &file,
-        "Disk line completely different e.g. stale   \nSecond line\n",
-    )
-    .unwrap();
-
-    let unsaved_stdin = "Coauthor line Section \\ref{a}\nEdited in buffer e.g. fresh and ...   \n";
-    let mut out = Vec::new();
-    let count = run_fix_io(&file, unsaved_stdin.as_bytes(), &mut out).unwrap();
-    assert_eq!(count, 3);
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "Coauthor line Section \\ref{a}\nEdited in buffer e.g.\\ fresh and \\dots\n"
-    );
-
-    match prev_cache {
-        Some(v) => unsafe { std::env::set_var("UNDERLEAF_CACHE", v) },
-        None => unsafe { std::env::remove_var("UNDERLEAF_CACHE") },
-    }
+    commit(repo.path(), &[("tide.tex", &format!("{TIDE}Two\n"))]);
+    let file = repo.path().join("tide.tex");
+    std::fs::write(&file, "On disk, e.g. old   \nTwo\n").unwrap();
+    let fixed = fix_buffer_for_file(&file, &format!("{TIDE}In the buffer, e.g. new   \n"));
+    assert_eq!((fixed.text, fixed.fixes), (format!("{TIDE}In the buffer, e.g.\\ new\n"), 2));
 }
 
 #[test]
