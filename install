@@ -1,0 +1,98 @@
+#!/bin/zsh
+emulate zsh
+setopt err_exit pipe_fail no_unset
+root=${0:A:h}
+
+fail() { print -ru2 -- $1; exit 1 }
+usage() { print "usage: ./install [--restore] [--applications <folder>]" }
+
+restore=0
+applications=/Applications
+while (( $# )); do
+  case $1 in
+    --restore) restore=1 ;;
+    --applications)
+      (( $# > 1 )) && [[ -d $2 ]] || fail "The folder passed to --applications does not exist. Pass an existing folder and run the command again."
+      applications=${2:A}
+      shift
+      ;;
+    -h|--help) usage; exit ;;
+    *) usage >&2; exit 64 ;;
+  esac
+  shift
+done
+
+app=$applications/Zed.app
+backup=$applications/Zed.app.stock
+
+mkdir -p $root/build
+work=$(mktemp -d $root/build/install.XXXXXX)
+zed_pid=
+cleanup() {
+  [[ -z $zed_pid ]] || kill $zed_pid 2>/dev/null || true
+  rm -rf $work
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM HUP
+
+is_ours() { plutil -extract UnderleafCommit raw $app/Contents/Info.plist >/dev/null 2>&1 }
+
+check_closed() {
+  [[ ! -e $app ]] || ! lsof -t -- $app/Contents/MacOS/zed >/dev/null 2>&1 ||
+    fail "Zed is running. Quit Zed and run the command again."
+}
+
+check_backup() {
+  [[ ! -e $app || ! -e $backup ]] || is_ours ||
+    fail "$app is a stock Zed and a backup already exists at $backup. Delete one of them and run the command again."
+}
+
+swap() {
+  local new=$1 old=$2
+  [[ ! -e $app ]] || mv $app $old || fail "macOS did not allow $app to be moved. Allow your terminal app in System Settings > Privacy & Security > App Management and run the command again. The build is kept, so the next run is short."
+  if ! mv $new $app; then
+    [[ ! -e $old ]] || mv $old $app
+    fail "The new app could not be put in place. The old app was put back at $app."
+  fi
+}
+
+check_start() {
+  local data=$work/data
+  mkdir -p $data/config
+  print '{ "auto_update": false, "disable_ai": true, "telemetry": { "diagnostics": false, "metrics": false }, "auto_install_extensions": { "html": false } }' > $data/config/settings.json
+  ZED_STATELESS=1 $1/Contents/MacOS/zed --user-data-dir $data > $work/start.log 2>&1 &
+  zed_pid=$!
+  local second
+  for second in {1..120}; do
+    if grep -qs 'Rendered first frame' $data/logs/Zed.log; then
+      sleep 2
+      kill -0 $zed_pid 2>/dev/null || break
+      kill $zed_pid
+      wait $zed_pid 2>/dev/null || true
+      zed_pid=
+      return
+    fi
+    kill -0 $zed_pid 2>/dev/null || break
+    sleep 1
+  done
+  grep -hsE -A3 "panicked|ERROR" $work/start.log $data/logs/Zed.log | head -20 >&2 || true
+  fail "The new Zed did not start during the test. $app was not changed."
+}
+
+check_closed
+check_backup
+
+if (( restore )); then
+  [[ -e $backup ]] || fail "No backup was found at $backup. Nothing was restored."
+  swap $backup $work/old
+  print "The stock Zed is back at $app."
+  exit
+fi
+
+$root/bin/zed app $work
+check_start $work/Zed.app
+check_closed
+check_backup
+if [[ -e $app ]] && ! is_ours; then swap $work/Zed.app $backup; else swap $work/Zed.app $work/old; fi
+print "underleaf is installed at $app."
+[[ ! -e $backup ]] || print "The stock Zed is kept at $backup. Run ./install --restore to bring it back."
