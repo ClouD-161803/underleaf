@@ -387,6 +387,13 @@ fn a_place_past_the_end_goes_to_the_last_line() {
         assert_eq!((spot.page, spot.precision), (0, Precision::Line), "{line}");
         assert!(spot.glyph.unwrap() >= PRINTED[0].1.len(), "{line}");
     }
+    let end = Position {
+        line: u32::MAX,
+        column: 0,
+    };
+    let paper = paper();
+    let spot = paper.forward("main.tex", end, None);
+    assert_eq!(spot.page, paper.pages.len() - 1);
     let spot = made.forward(0, u32::MAX, None).unwrap();
     assert_eq!(spot.glyph, Some(PRINTED[0].1.len() - 1));
 }
