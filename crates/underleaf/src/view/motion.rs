@@ -1,11 +1,12 @@
 use std::ops::Range;
 
-use crate::page::{PageText, Rect};
+use crate::page::{Glyph, PageText, Rect};
 
 use super::viewport::Viewport;
 use super::{Caret, CaretRects, PageSource};
 
 const ASIDE_WEIGHT: f32 = 0.1;
+const NOTE_SCALE: f32 = 0.88;
 
 pub(crate) struct MotionResult {
     pub caret: Caret,
@@ -595,53 +596,110 @@ pub(crate) fn move_word_end(
     })
 }
 
+struct Flow<'a> {
+    page: usize,
+    pt: &'a PageText,
+    paras: Vec<Range<usize>>,
+    body: Range<usize>,
+}
+
+impl<'a> Flow<'a> {
+    fn at(page: usize, source: &'a impl PageSource) -> Result<Self, usize> {
+        let pt = source.page_text(page).ok_or(page)?;
+        let paras = page_paragraphs(pt);
+        let body = body_paragraphs(pt, &paras);
+        Ok(Self {
+            page,
+            pt,
+            paras,
+            body,
+        })
+    }
+
+    fn next(&self, source: &'a impl PageSource) -> Result<Option<Self>, usize> {
+        let mut page = self.page;
+        while let Some(next) = next_text_page(page, source)? {
+            let flow = Self::at(next, source)?;
+            if !flow.body.is_empty() {
+                return Ok(Some(flow));
+            }
+            page = next;
+        }
+        Ok(None)
+    }
+
+    fn prev(&self, source: &'a impl PageSource) -> Result<Option<Self>, usize> {
+        let mut page = self.page;
+        while let Some(prev) = prev_text_page(page, source)? {
+            let flow = Self::at(prev, source)?;
+            if !flow.body.is_empty() {
+                return Ok(Some(flow));
+            }
+            page = prev;
+        }
+        Ok(None)
+    }
+
+    fn index(&self, glyph: usize) -> usize {
+        find_range_index(&self.paras, glyph).unwrap_or(0)
+    }
+
+    fn start(&self, para: usize) -> usize {
+        self.paras.get(para).map_or(0, |p| p.start)
+    }
+
+    fn goes_on_in(&self, next: &Self) -> bool {
+        !self.body.is_empty()
+            && !next.body.is_empty()
+            && continues(
+                self.pt,
+                &self.paras[self.body.end - 1],
+                next.pt,
+                &next.paras[next.body.start],
+            )
+    }
+}
+
 pub(crate) fn move_paragraph_forward(
     caret: Caret,
     count: usize,
     source: &impl PageSource,
 ) -> Result<MotionResult, usize> {
-    let mut page = caret.page;
+    let mut flow = Flow::at(caret.page, source)?;
     let mut glyph = caret.glyph;
-    for _ in 0..count.max(1) {
-        let pt = source.page_text(page).ok_or(page)?;
-        let paras = page_paragraphs(pt);
-        let pi = find_range_index(&paras, glyph).unwrap_or(0);
-        if pi + 1 < paras.len() {
-            glyph = paras[pi + 1].start;
+    'steps: for _ in 0..count.max(1) {
+        let next = (flow.index(glyph) + 1).max(flow.body.start);
+        if next < flow.body.end {
+            glyph = flow.start(next);
             continue;
         }
-        let mut cur_page = page;
-        let mut advanced = false;
-        while let Some(next_p) = next_text_page(cur_page, source)? {
-            let prev_pt = source.page_text(cur_page).ok_or(cur_page)?;
-            let next_pt = source.page_text(next_p).ok_or(next_p)?;
-            let next_paras = page_paragraphs(next_pt);
-            if continues_onto_next_page(prev_pt, next_pt) {
-                if next_paras.len() > 1 {
-                    page = next_p;
-                    glyph = next_paras[1].start;
-                    advanced = true;
-                    break;
-                }
-                cur_page = next_p;
-            } else {
-                page = next_p;
-                glyph = next_paras[0].start;
-                advanced = true;
+        loop {
+            let Some(next) = flow.next(source)? else {
+                let end = match flow.body.end.checked_sub(1) {
+                    Some(last) if !flow.body.is_empty() => flow.paras[last].end - 1,
+                    _ => 0,
+                };
+                glyph = if flow.page == caret.page {
+                    end.max(caret.glyph)
+                } else {
+                    end
+                };
+                break 'steps;
+            };
+            let first = next.body.start + usize::from(flow.goes_on_in(&next));
+            flow = next;
+            if first < flow.body.end {
+                glyph = flow.start(first);
                 break;
             }
         }
-        if !advanced {
-            let last_pt = source.page_text(cur_page).ok_or(cur_page)?;
-            page = cur_page;
-            glyph = last_pt.glyphs.len() - 1;
-            break;
-        }
     }
-    let pt = source.page_text(page).ok_or(page)?;
     Ok(MotionResult {
-        caret: Caret { page, glyph },
-        desired_x: Some(glyph_center_x(pt, glyph)),
+        caret: Caret {
+            page: flow.page,
+            glyph,
+        },
+        desired_x: Some(glyph_center_x(flow.pt, glyph)),
     })
 }
 
@@ -650,66 +708,50 @@ pub(crate) fn move_paragraph_backward(
     count: usize,
     source: &impl PageSource,
 ) -> Result<MotionResult, usize> {
-    let mut page = caret.page;
+    let mut flow = Flow::at(caret.page, source)?;
     let mut glyph = caret.glyph;
     for _ in 0..count.max(1) {
-        let (start_p, start_g) = logical_paragraph_start(page, glyph, source)?;
-        if (start_p, start_g) < (page, glyph) {
-            page = start_p;
-            glyph = start_g;
+        let from = (flow.page, glyph);
+        let para = flow.index(glyph);
+        (flow, glyph) = logical_paragraph_start(flow, para, source)?;
+        if (flow.page, glyph) < from {
             continue;
         }
-        let pt = source.page_text(page).ok_or(page)?;
-        let paras = page_paragraphs(pt);
-        let pi = find_range_index(&paras, glyph).unwrap_or(0);
-        if pi > 0 {
-            let (p, g) = logical_paragraph_start(page, paras[pi - 1].start, source)?;
-            page = p;
-            glyph = g;
-        } else if let Some(prev_p) = prev_text_page(page, source)? {
-            let prev_pt = source.page_text(prev_p).ok_or(prev_p)?;
-            let prev_paras = page_paragraphs(prev_pt);
-            let last_start = prev_paras.last().map(|r| r.start).unwrap_or(0);
-            let (p, g) = logical_paragraph_start(prev_p, last_start, source)?;
-            page = p;
-            glyph = g;
+        let end = flow.index(glyph).min(flow.body.end);
+        let para = if end > flow.body.start {
+            end - 1
+        } else if let Some(prev) = flow.prev(source)? {
+            flow = prev;
+            flow.body.end - 1
         } else {
             glyph = 0;
             break;
-        }
+        };
+        (flow, glyph) = logical_paragraph_start(flow, para, source)?;
     }
-    let pt = source.page_text(page).ok_or(page)?;
     Ok(MotionResult {
-        caret: Caret { page, glyph },
-        desired_x: Some(glyph_center_x(pt, glyph)),
+        caret: Caret {
+            page: flow.page,
+            glyph,
+        },
+        desired_x: Some(glyph_center_x(flow.pt, glyph)),
     })
 }
 
-fn logical_paragraph_start(
-    mut page: usize,
-    mut glyph: usize,
-    source: &impl PageSource,
-) -> Result<(usize, usize), usize> {
-    loop {
-        let pt = source.page_text(page).ok_or(page)?;
-        let paras = page_paragraphs(pt);
-        let pi = find_range_index(&paras, glyph).unwrap_or(0);
-        glyph = paras[pi].start;
-        if pi > 0 {
-            return Ok((page, glyph));
-        }
-        let Some(prev_p) = prev_text_page(page, source)? else {
-            return Ok((page, glyph));
-        };
-        let prev_pt = source.page_text(prev_p).ok_or(prev_p)?;
-        if !continues_onto_next_page(prev_pt, pt) {
-            return Ok((page, glyph));
-        }
-        let prev_paras = page_paragraphs(prev_pt);
-        let prev_text = text_paragraphs(prev_pt, &prev_paras);
-        page = prev_p;
-        glyph = prev_paras[prev_text.end - 1].start;
+fn logical_paragraph_start<'a>(
+    mut flow: Flow<'a>,
+    mut para: usize,
+    source: &'a impl PageSource,
+) -> Result<(Flow<'a>, usize), usize> {
+    while para == flow.body.start
+        && let Some(prev) = flow.prev(source)?
+        && prev.goes_on_in(&flow)
+    {
+        para = prev.body.end - 1;
+        flow = prev;
     }
+    let glyph = flow.start(para);
+    Ok((flow, glyph))
 }
 
 pub(crate) fn half_page_caret(
@@ -901,6 +943,27 @@ pub(crate) fn text_paragraphs(pt: &PageText, paras: &[Range<usize>]) -> Range<us
         _ => paras.len(),
     };
     running_head_len(pt, &paras[..end])..end
+}
+
+fn middle_size(glyphs: &[Glyph]) -> f32 {
+    let mut sizes: Vec<f32> = glyphs.iter().map(|g| g.size).collect();
+    sizes.sort_by(f32::total_cmp);
+    sizes.get(sizes.len() / 2).copied().unwrap_or(0.0)
+}
+
+pub(crate) fn body_paragraphs(pt: &PageText, paras: &[Range<usize>]) -> Range<usize> {
+    let text = text_paragraphs(pt, paras);
+    let note_size = NOTE_SCALE * middle_size(&pt.glyphs);
+    let notes = paras[text.clone()]
+        .iter()
+        .rev()
+        .take_while(|p| middle_size(&pt.glyphs[(*p).clone()]) < note_size)
+        .count();
+    if notes < text.len() {
+        text.start..text.end - notes
+    } else {
+        text
+    }
 }
 
 pub(crate) fn continues_onto_next_page(prev_pt: &PageText, next_pt: &PageText) -> bool {

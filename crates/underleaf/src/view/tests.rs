@@ -1390,15 +1390,9 @@ fn paragraph_motions_skip_page_number_paragraphs_for_continuation() {
 
     view.run(Command::DocStart, &doc);
     view.run(Command::ParagraphForward, &doc);
-    assert_eq!(
-        view.caret(),
-        Some(Caret {
-            page: 0,
-            glyph: doc[0].paragraphs[1].start
-        })
-    );
-    view.run(Command::ParagraphForward, &doc);
     assert_eq!(view.caret(), Some(Caret { page: 1, glyph: 0 }));
+    view.run(Command::ParagraphBackward, &doc);
+    assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 0 }));
 
     view.set_caret(Caret { page: 1, glyph: 5 }, &doc);
     view.run(Command::ParagraphBackward, &doc);
@@ -1426,6 +1420,15 @@ fn paragraph_motions_skip_page_number_paragraphs_for_continuation() {
     view2.set_caret(Caret { page: 1, glyph: 4 }, &cont_doc);
     view2.run(Command::ParagraphBackward, &cont_doc);
     assert_eq!(view2.caret(), Some(Caret { page: 0, glyph: 0 }));
+    view2.run(Command::ParagraphForward, &cont_doc);
+    let end = cont_doc[1].paragraphs[0].end - 1;
+    assert_eq!(
+        view2.caret(),
+        Some(Caret {
+            page: 1,
+            glyph: end
+        })
+    );
 }
 
 #[test]
@@ -2308,6 +2311,97 @@ fn yank_joins_a_paragraph_that_goes_on_in_the_next_column() {
         &[line(54.0, 130.0, &["and", "a", "text"])],
     ])];
     assert_eq!(all_text(&doc), "A title\n\nand a text");
+}
+
+fn paper_with_heads_and_notes() -> Vec<PageText> {
+    let note = |y0: f32, words: &'static [&'static str]| LineSpec {
+        size: 8.0,
+        ..line(90.0, y0, words)
+    };
+    vec![
+        letter_page(&[
+            &[line(90.0, 100.0, &["A", "first", "paragraph", "stops."])],
+            &[
+                line(105.0, 130.0, &["Then", "a", "longer", "one"]),
+                line(90.0, 144.0, &["goes", "on", "and", "on"]),
+            ],
+            &[note(700.0, &["1", "A", "note."])],
+            &[note(712.0, &["2", "Two."])],
+            &[line(300.0, 750.0, &["1"])],
+        ]),
+        empty_page(612.0, 792.0),
+        letter_page(&[&[line(300.0, 750.0, &["3"])]]),
+        letter_page(&[
+            &[line(90.0, 60.0, &["4", "SHORT", "TITLE"])],
+            &[
+                line(90.0, 100.0, &["until", "the", "next"]),
+                line(90.0, 114.0, &["page."]),
+            ],
+            &[line(105.0, 140.0, &["Here", "is", "a", "last", "one."])],
+            &[line(300.0, 750.0, &["4"])],
+        ]),
+    ]
+}
+
+#[test]
+fn paragraph_motions_stop_only_on_body_paragraphs() {
+    let doc = paper_with_heads_and_notes();
+    let start = |page: usize, para: usize| {
+        Some(Caret {
+            page,
+            glyph: doc[page].paragraphs[para].start,
+        })
+    };
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    for expected in [start(0, 1), start(3, 2)] {
+        view.run(Command::ParagraphForward, &doc);
+        assert_eq!(view.caret(), expected);
+    }
+    let end = Some(Caret {
+        page: 3,
+        glyph: doc[3].paragraphs[2].end - 1,
+    });
+    for _ in 0..2 {
+        view.run(Command::ParagraphForward, &doc);
+        assert_eq!(view.caret(), end);
+    }
+    for expected in [start(3, 2), start(0, 1), start(0, 0), start(0, 0)] {
+        view.run(Command::ParagraphBackward, &doc);
+        assert_eq!(view.caret(), expected);
+    }
+    view.run(Command::Digit(2), &doc);
+    view.run(Command::ParagraphForward, &doc);
+    assert_eq!(view.caret(), start(3, 2));
+    view.run(Command::Digit(2), &doc);
+    view.run(Command::ParagraphBackward, &doc);
+    assert_eq!(view.caret(), start(0, 0));
+}
+
+#[test]
+fn paragraph_motions_leave_heads_notes_and_page_numbers() {
+    let doc = paper_with_heads_and_notes();
+    let start = |page: usize, para: usize| Caret {
+        page,
+        glyph: doc[page].paragraphs[para].start,
+    };
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    for (from, command, expected) in [
+        (start(0, 2), Command::ParagraphForward, start(3, 2)),
+        (start(0, 2), Command::ParagraphBackward, start(0, 1)),
+        (start(0, 4), Command::ParagraphBackward, start(0, 1)),
+        (start(3, 0), Command::ParagraphForward, start(3, 1)),
+        (start(3, 0), Command::ParagraphBackward, start(0, 1)),
+        (start(3, 3), Command::ParagraphForward, start(3, 3)),
+        (start(3, 3), Command::ParagraphBackward, start(3, 2)),
+        (start(2, 0), Command::ParagraphBackward, start(0, 1)),
+    ] {
+        view.set_caret(from, &doc);
+        view.run(command, &doc);
+        assert_eq!(view.caret(), Some(expected), "{command:?} from {from:?}");
+    }
 }
 
 struct Counted<'a> {
