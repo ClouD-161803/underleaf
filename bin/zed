@@ -1,10 +1,12 @@
 #!/bin/zsh
 emulate zsh
 setopt err_exit pipe_fail no_unset
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 tag=v1.33.0
 root=${0:A:h:h}
 work=$(mktemp -d)
 trap 'rm -rf $work' EXIT
+trap 'exit 130' INT TERM HUP
 
 patched_tree() {
   local -x GIT_INDEX_FILE=$work/index
@@ -18,7 +20,7 @@ patched_tree() {
 
 case ${1:-} in
   tree)
-    source=${2:-$root/build/zed}
+    source=${2:-${"$(git -C $root rev-parse --path-format=absolute --git-common-dir)":h}/build/zed}
     export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git -C $source rev-parse --path-format=absolute --git-path objects)
     export GIT_OBJECT_DIRECTORY=$work/objects
     mkdir $GIT_OBJECT_DIRECTORY
