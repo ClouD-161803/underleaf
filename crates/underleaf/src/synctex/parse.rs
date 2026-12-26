@@ -170,6 +170,10 @@ pub(super) fn parse(content: &[u8]) -> Result<Records, Error> {
     }
     let scale = unit * magnification / 1000.0 / 65781.76;
     let shift = (offset.0 * unit / 65781.76, offset.1 * unit / 65781.76);
+    let far = 4.0 * i64::MAX as f64 * scale.abs() + shift.0.abs() + shift.1.abs();
+    if !(far as f32).is_finite() {
+        return Err(Error::Invalid);
+    }
     let count = sheets.iter().map(|(page, _)| *page).max().unwrap_or(0);
     let mut pages = vec![Vec::new(); count.min(100_000)];
     let mut left = ITEMS;
@@ -302,7 +306,8 @@ fn number(bytes: &[u8]) -> Option<i64> {
 }
 
 fn decimal(text: &str) -> Option<f64> {
-    text.trim().parse().ok()
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then_some(value)
 }
 
 pub(super) fn normalize(path: &Path) -> PathBuf {
@@ -363,6 +368,23 @@ mod tests {
         let found = read(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(found, Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn units_without_a_finite_value_do_not_reach_a_place() {
+        for (from, to) in [
+            ("Magnification:1000", "Magnification:NaN"),
+            ("Unit:1", "Unit:inf"),
+            ("X Offset:0", "X Offset:-inf"),
+        ] {
+            let records = parse(FILE.replace(from, to).as_bytes()).unwrap();
+            for record in &records.pages[0] {
+                assert!(record.x.is_finite() && record.width.is_finite(), "{to}");
+            }
+        }
+        for (from, to) in [("Unit:1", "Unit:1e300"), ("Unit:1", "Unit:1e30")] {
+            assert!(parse(FILE.replace(from, to).as_bytes()).is_err(), "{to}");
+        }
     }
 
     #[test]

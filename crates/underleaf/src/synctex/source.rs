@@ -985,6 +985,15 @@ impl<'a> Scanner<'a> {
                 self.math = math;
                 return next;
             }
+            "ensuremath" => {
+                let Some((next, body)) = argument(span, end) else {
+                    return end;
+                };
+                let math = std::mem::replace(&mut self.math, true);
+                self.nested(&body);
+                self.math = math;
+                return next;
+            }
             "newcommand"
             | "renewcommand"
             | "providecommand"
@@ -1432,7 +1441,6 @@ fn is_math(name: &str) -> bool {
             | "math"
             | "alignat"
             | "flalign"
-            | "subequations"
             | "dmath"
     )
 }
@@ -1570,6 +1578,21 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn math_starts_and_ends_where_tex_does() {
+        assert_eq!(scan("\\ensuremath{x_i^2} a_b").1, "x2iab");
+        let text = "\\begin{subequations}Let $x_i^2$ be.\\begin{equation}y_i^2\\end{equation}\\end{subequations}";
+        let source = scan(text).0;
+        let set = |math: bool| {
+            let atoms = source.atoms.iter().filter(|atom| atom.math == math);
+            atoms.map(|atom| atom.ch).collect::<String>()
+        };
+        assert_eq!(
+            (set(false).as_str(), set(true).as_str()),
+            ("letbe.", "x2iy2i")
+        );
     }
 
     #[test]
