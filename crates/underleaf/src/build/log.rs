@@ -453,7 +453,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
             let Some(text) = (number as usize).checked_sub(1).and_then(|index| cache.lines(&file).get(index).cloned()) else { continue };
             let (start, end) = span(&text, Some(token), "");
             let message = lines[..index].iter().rev().find(|line| line.contains("occurred")).unwrap_or(line);
-            let message = message.trim().trim_start_matches('(').trim_end_matches(')');
+            let message = message.trim().trim_start_matches("### ").trim_start_matches('(').trim_end_matches(')');
             push(&mut report, (file, number, start, end), Kind::Unbalanced, message);
             continue;
         }
@@ -464,7 +464,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         if body.starts_with("Label ") && body.contains("multiply defined") {
             let Some(key) = quoted(body) else { continue };
             for found in labels(&mut cache, place, key) {
-                push(&mut report, found, Kind::Label, &format!("Label `{key}' multiply defined"));
+                push(&mut report, found, Kind::Label, &format!("Label '{key}' is defined more than once"));
             }
             continue;
         }
@@ -489,7 +489,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         }
         let word = if kind == Kind::Citation { "Citation" } else { "Reference" };
         let found = find_key(&mut cache, place, key, number).unwrap_or_else(|| (place.root.clone(), 1, 0, 0));
-        push(&mut report, found, kind, &format!("{word} `{key}' undefined"));
+        push(&mut report, found, kind, &format!("{word} '{key}' is undefined"));
     }
     report
 }
