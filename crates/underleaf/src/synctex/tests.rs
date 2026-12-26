@@ -308,22 +308,31 @@ impl Drop for Made {
 }
 
 fn made(name: &str, tex: &str, printed: &[(u32, &str)]) -> Made {
+    let printed: Vec<_> = printed
+        .iter()
+        .map(|(line, text)| (1, *line, *text))
+        .collect();
+    made_of(name, &[("main.tex", tex)], &printed)
+}
+
+fn made_of(name: &str, files: &[(&str, &str)], printed: &[(usize, u32, &str)]) -> Made {
     let name = format!("underleaf-synctex-{}-{name}", std::process::id());
     let folder = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("main.tex");
-    std::fs::write(&path, tex).unwrap();
-    let mut sync = format!(
-        "SyncTeX Version:1\nInput:1:{}\nMagnification:1000\nUnit:1\nContent:\n{{1\n",
-        path.display()
-    );
+    let mut sync = String::from("SyncTeX Version:1\n");
+    for (index, (file, text)) in files.iter().enumerate() {
+        let path = folder.join(file);
+        std::fs::write(&path, text).unwrap();
+        sync += &format!("Input:{}:{}\n", index + 1, path.display());
+    }
+    sync += "Magnification:1000\nUnit:1\nContent:\n{1\n";
     let mut page = PageText::default();
-    for (row, (line, text)) in printed.iter().enumerate() {
+    for (row, (file, line, text)) in printed.iter().enumerate() {
         let baseline = 100.0 + 14.0 * row as f32;
         let mut x = 72.0;
         let glue = |x: f32| {
             let place = |value: f32| (value * 65781.76) as i64;
-            format!("g1,{line}:{},{}\n", place(x), place(baseline))
+            format!("g{file},{line}:{},{}\n", place(x), place(baseline))
         };
         sync += &glue(x);
         for ch in text.chars() {
@@ -349,8 +358,8 @@ fn made(name: &str, tex: &str, printed: &[(u32, &str)]) -> Made {
     std::fs::write(&file, sync).unwrap();
     Made {
         sync: SyncTex::open(file).unwrap(),
+        path: folder.join(files[0].0),
         folder,
-        path,
         page: Arc::new(page),
     }
 }
@@ -378,6 +387,13 @@ fn a_place_past_the_end_goes_to_the_last_line() {
         assert_eq!((spot.page, spot.precision), (0, Precision::Line), "{line}");
         assert!(spot.glyph.unwrap() >= PRINTED[0].1.len(), "{line}");
     }
+    let end = Position {
+        line: u32::MAX,
+        column: 0,
+    };
+    let paper = paper();
+    let spot = paper.forward("main.tex", end, None);
+    assert_eq!(spot.page, paper.pages.len() - 1);
     let spot = made.forward(0, u32::MAX, None).unwrap();
     assert_eq!(spot.glyph, Some(PRINTED[0].1.len() - 1));
 }
@@ -431,6 +447,113 @@ fn a_point_on_an_accent_finds_its_letter() {
     assert_eq!(origin.precision, Precision::Character);
     let spot = made.forward(0, origin.position.column, None).unwrap();
     assert_eq!(spot.glyph, Some(5));
+}
+
+#[test]
+fn a_short_entry_of_the_contents_leads_to_its_heading() {
+    let text =
+        "\\tableofcontents\n\\section{Mud}\nMud.\n\\section[Reed]{The reed}\n\\section{Mud}\n";
+    let entry = |number: u32, title: &str| {
+        format!("\\contentsline {{section}}{{\\numberline {{{number}}}{title}}}{{1}}{{}}%\n")
+    };
+    let contents = entry(1, "Mud") + &entry(2, "Reed") + &entry(3, "Mud");
+    let printed = [
+        (2, 1, "1 Mud 1"),
+        (2, 3, "3 Mud 1"),
+        (1, 2, "1 Mud"),
+        (1, 3, "Mud."),
+        (1, 5, "3 Mud"),
+    ];
+    let files = [("main.tex", text), ("main.toc", contents.as_str())];
+    let made = made_of("contents", &files, &printed);
+    for (glyph, line) in [(3, 1), (10, 4)] {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
+        let place = Position { line, column: 10 };
+        assert_eq!(origin.unwrap().position, place);
+    }
+    for (line, glyph) in [(1, 17), (4, 26)] {
+        assert_eq!(made.forward(line, 10, None).unwrap().glyph, Some(glyph));
+    }
+}
+
+#[test]
+fn a_long_environment_that_ends_on_a_dense_page_is_aligned() {
+    let mut seed = 7u32;
+    let mut word = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let letter = |at: u32| char::from(b'a' + (seed >> (8 + 4 * at)) as u8 % 26);
+        (0..2 + seed / 65536 % 4).map(letter).collect::<String>()
+    };
+    let lines: Vec<String> = (0..380)
+        .map(|_| (0..18).map(|_| word()).collect::<Vec<_>>().join(" "))
+        .collect();
+    let text = format!(
+        "\\begin{{enumerate}}\n\\item {}\n\\end{{enumerate}}\n",
+        lines.join("\n\\item ")
+    );
+    let mut printed: Vec<(u32, &str)> = lines
+        .iter()
+        .enumerate()
+        .map(|(line, text)| (line as u32 + 2, text.as_str()))
+        .skip(290)
+        .collect();
+    printed.last_mut().unwrap().0 = 382;
+    let mut made = made("dense", &text, &printed);
+    for row in made.sync.records.pages[0].chunks_mut(2).take(89) {
+        row[1].line += 1;
+    }
+    let map = made.sync.map(0, &made.page);
+    let direct = map
+        .inks
+        .iter()
+        .filter(|ink| ink.hit.is_some_and(|hit| hit.direct));
+    assert_eq!(direct.count(), map.inks.len());
+    let mut glyph = 0;
+    for (row, (_, text)) in printed.iter().enumerate() {
+        let origin = made
+            .sync
+            .inverse(0, &made.page, At::Glyph(glyph), &[])
+            .unwrap();
+        let line = row as u32 + 291;
+        assert_eq!(origin.position, Position { line, column: 6 });
+        glyph += text.len();
+    }
+}
+
+#[test]
+fn a_short_running_head_leads_to_its_heading() {
+    let filler = "Rain fell over the hills.\n".repeat(200);
+    let text = format!("\\section{{Mud}}\n{filler}Sand and stone.\n\\section{{Ash}}\nMore.\n");
+    let printed = [
+        (202, "2 1 MUD"),
+        (202, "Sand and stone."),
+        (203, "2 Ash"),
+        (204, "More."),
+    ];
+    let made = made("head", &text, &printed);
+    for at in 0..3 {
+        let origin = made
+            .sync
+            .inverse(0, &made.page, At::Glyph(4 + at), &[])
+            .unwrap();
+        let column = 9 + at as u32;
+        assert_eq!(origin.position, Position { line: 0, column });
+        assert_eq!(origin.precision, Precision::Character);
+    }
+    assert_eq!(made.forward(202, 9, None).unwrap().glyph, Some(24));
+}
+
+#[test]
+fn contents_without_a_source_have_no_origin() {
+    let contents = "\\contentsline {section}{\\numberline {1}Mud}{1}{}%\n";
+    let files = [("main.tex", "\\section{Mud}\n"), ("main.toc", contents)];
+    let mut made = made_of("missing", &files, &[(2, 1, "1 Mud 1")]);
+    std::fs::remove_file(&made.path).unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    for glyph in 0..made.page.glyphs.len() {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
+        assert_eq!(origin, None);
+    }
 }
 
 #[test]

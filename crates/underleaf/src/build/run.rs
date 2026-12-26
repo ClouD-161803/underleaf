@@ -108,11 +108,19 @@ pub fn building(target: &Target) -> bool {
     matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 
-fn lock(target: &Target, cancel: &Cancel) -> Result<File, Error> {
+pub struct Lock(pub File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(target: &Target, cancel: &Cancel) -> Result<Lock, Error> {
     let file = File::options().create(true).truncate(false).write(true).open(lock_path(target))?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Lock(file)),
             Err(TryLockError::WouldBlock) if cancel.cancelled() => return Err(Error::Cancelled),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
             Err(TryLockError::Error(error)) => return Err(error.into()),
