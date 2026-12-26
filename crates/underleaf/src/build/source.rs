@@ -161,7 +161,7 @@ fn word(text: &str) -> &str {
     &rest[..rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()).len()]
 }
 
-fn end_of_line(text: &str, at: usize) -> usize {
+pub fn end_of_line(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |end| at + end)
 }
 
@@ -172,7 +172,7 @@ fn step(text: &str, at: usize) -> usize {
     at + first.map_or(1, char::len_utf8) + second.map_or(0, char::len_utf8)
 }
 
-fn end_of_false(text: &str, mut at: usize) -> usize {
+pub fn end_of_false(text: &str, mut at: usize) -> Option<usize> {
     let mut depth = 1;
     while at < text.len() {
         if text[at..].starts_with('%') {
@@ -188,11 +188,11 @@ fn end_of_false(text: &str, mut at: usize) -> usize {
             _ => {}
         }
         if depth == 0 {
-            return at + 1 + word.len();
+            return Some(at + 1 + word.len());
         }
         at = if word.is_empty() { step(text, at) } else { at + 1 + word.len() };
     }
-    text.len()
+    None
 }
 
 fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
@@ -204,7 +204,7 @@ fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
         return Some((at + 14, text.len()));
     }
     match word(rest) {
-        "iffalse" => Some((at, end_of_false(text, at + 8))),
+        "iffalse" => Some((at, end_of_false(text, at + 8).unwrap_or(text.len()))),
         "verb" => {
             let from = at + 5 + rest[5..].starts_with('*') as usize;
             let mark = text[from..].chars().next()?;
