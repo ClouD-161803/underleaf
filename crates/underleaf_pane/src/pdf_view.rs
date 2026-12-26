@@ -44,6 +44,7 @@ use crate::{
 const SETTLE: Duration = Duration::from_millis(150);
 const SAVE_PLACE: Duration = Duration::from_millis(500);
 const LINE: Pixels = px(20.0);
+const BAR: (f32, f32) = (8.0, 1.5);
 const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
@@ -451,7 +452,7 @@ impl PdfView {
                     .update(cx, |workspace, cx| tell(workspace, fault.clone(), cx))
                     .ok();
             }
-            PaperEvent::StateChanged => {}
+            PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
         }
         cx.notify();
     }
@@ -716,8 +717,18 @@ impl PdfView {
         let focused = self.focus_handle.is_focused(window);
         let player = cx.theme().players().local();
         let selection = self.view.selection();
+        let changed = cx.theme().colors().version_control_modified;
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
+            for bar in self.paper.read(cx).bars(page.page) {
+                let x0 = (bar.x0 - BAR.0).max(0.0);
+                let bar = Rect {
+                    x0,
+                    x1: x0 + BAR.1,
+                    ..*bar
+                };
+                frames.marks.push(fill(place(origin, bar), changed));
+            }
             if let Some((from, to)) = selection
                 && (from.page..=to.page).contains(&page.page)
             {

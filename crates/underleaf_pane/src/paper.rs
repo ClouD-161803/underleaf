@@ -15,7 +15,7 @@ use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
     build::{Cancel, Finding, Options, Outcome, Target},
-    page::PageText,
+    page::{PageText, Rect},
     pdf::Document,
     shield,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
@@ -24,7 +24,11 @@ use underleaf::{
 use util::ResultExt as _;
 use worktree::PathChange;
 
-use crate::{diagnostics::Panel, guarded, text};
+use crate::{
+    changes::{self, Bars},
+    diagnostics::Panel,
+    guarded, text,
+};
 
 const TEXT_PAGES: usize = 8;
 const FOLLOW: &str = "underleaf-follow";
@@ -59,6 +63,7 @@ pub struct Pdf {
 pub enum PaperEvent {
     Loaded,
     StateChanged,
+    BarsChanged,
     Broken(String),
 }
 
@@ -72,6 +77,8 @@ pub struct Paper {
     target: Target,
     projects: HashMap<EntityId, Attached>,
     pdf: Option<Pdf>,
+    bars: Bars,
+    find_bars: Option<Task<()>>,
     outcome: Option<Outcome>,
     fault: Option<String>,
     state: BuildState,
@@ -159,6 +166,8 @@ impl Paper {
             target,
             projects: HashMap::new(),
             pdf: None,
+            bars: Bars::new(),
+            find_bars: None,
             outcome: None,
             fault: None,
             state: BuildState::Building,
@@ -318,8 +327,29 @@ impl Paper {
                 ..pdf
             });
             cx.emit(PaperEvent::Loaded);
+            self.find_bars(cx);
         }
         self.set_state(state, cx);
+    }
+
+    fn find_bars(&mut self, cx: &mut Context<Self>) {
+        let (Some(pdf), Some(folder)) = (self.pdf.clone(), self.root().parent()) else {
+            return;
+        };
+        let folder = folder.to_path_buf();
+        let bars = guarded(cx, move || changes::bars(&folder, &pdf));
+        self.find_bars = Some(cx.spawn(async move |this, cx| {
+            let bars = bars.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.bars = bars;
+                cx.emit(PaperEvent::BarsChanged);
+            })
+            .ok();
+        }));
+    }
+
+    pub fn bars(&self, page: usize) -> &[Rect] {
+        self.bars.get(&page).map_or(&[], Vec::as_slice)
     }
 
     fn set_state(&mut self, state: BuildState, cx: &mut Context<Self>) {

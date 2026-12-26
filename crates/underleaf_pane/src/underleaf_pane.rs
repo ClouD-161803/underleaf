@@ -1,3 +1,4 @@
+mod changes;
 mod diagnostics;
 mod motion;
 mod paper;

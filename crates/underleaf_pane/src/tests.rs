@@ -937,3 +937,88 @@ async fn the_pdf_moves_to_a_window_of_its_own_and_back(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert_eq!(state(cx), (true, 1));
 }
+
+fn git(folder: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+fn commit(folder: &Path, email: &str) {
+    let email = format!("user.email={email}");
+    git(folder, &["add", "."]);
+    git(
+        folder,
+        &[
+            "-c", "user.name=Test", "-c", &email, "commit", "-q", "-m", "Edit",
+        ],
+    );
+}
+
+#[gpui::test]
+async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let own = folder.root().parent().unwrap().to_path_buf();
+    let theirs = tempfile::tempdir().unwrap();
+    let theirs = theirs.path();
+    copy(&own, theirs);
+    git(theirs, &["init", "-q", "-b", "main"]);
+    commit(theirs, "coauthor@example.org");
+    git(&own, &["init", "-q", "-b", "start"]);
+    git(&own, &["config", "user.email", "own@example.org"]);
+    git(&own, &["remote", "add", "origin", theirs.to_str().unwrap()]);
+    git(&own, &["fetch", "-q"]);
+    git(&own, &["checkout", "-q", "-f", "-b", "main", "origin/main"]);
+    let edit = |folder: &Path, from: &str, to: &str| {
+        let path = folder.join("sections/observations.tex");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(path, text.replace(from, to)).unwrap();
+    };
+    edit(theirs, "Verify station timestamps", "Compare station timestamps");
+    commit(theirs, "coauthor@example.org");
+    edit(theirs, "Inspect the residual", "Study the residual");
+    commit(theirs, "own@example.org");
+    git(&own, &["pull", "-q", "--ff-only"]);
+    edit(&own, "Solve the least-squares", "Treat the least-squares");
+
+    let project = real_project(&folder, cx).await;
+    let (paper, _view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    let pages = |cx: &mut VisualTestContext| {
+        paper.read_with(cx, |paper, _| {
+            let count = paper.pdf().map_or(0, |pdf| pdf.document.page_count());
+            (0..count)
+                .filter(|page| !paper.bars(*page).is_empty())
+                .collect::<Vec<_>>()
+        })
+    };
+    wait(cx, |cx| !pages(cx).is_empty()).await;
+    let marked: String = paper.read_with(cx, |paper, _| {
+        let document = &paper.pdf().unwrap().document;
+        let mut marked = String::new();
+        for page in 0..document.page_count() {
+            let text = document.text(page).wait().unwrap();
+            for glyph in &text.glyphs {
+                let middle = (glyph.rect.y0 + glyph.rect.y1) / 2.0;
+                if paper
+                    .bars(page)
+                    .iter()
+                    .any(|bar| (bar.y0..bar.y1).contains(&middle))
+                {
+                    marked.push_str(&glyph.text);
+                }
+            }
+        }
+        marked.retain(|character| !character.is_whitespace());
+        marked
+    });
+    assert!(marked.contains("Comparestationtimestamps"), "{marked}");
+    for other in ["Treat", "Study", "Select"] {
+        assert!(!marked.contains(other), "{marked}");
+    }
+}
