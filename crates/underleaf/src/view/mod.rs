@@ -425,7 +425,8 @@ impl View {
 
     pub fn set_search_matches(&mut self, mut matches: Vec<SearchMatch>) {
         matches.sort_by_key(|m| (m.page, m.glyphs.start));
-        self.current_match = search::match_index_from(&matches, self.search_origin());
+        let skip = self.caret.is_some();
+        self.current_match = search::step_index(&matches, self.search_origin(), skip, true, 1);
         self.search_matches = matches;
     }
 

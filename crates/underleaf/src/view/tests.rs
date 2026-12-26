@@ -1877,7 +1877,7 @@ fn search_jump_leaves_the_match_under_the_caret() {
     view.viewport_mut().set_window(800.0, 600.0);
     view.set_caret(Caret { page: 2, glyph: 4 }, &doc);
     view.set_search_matches(vec![match_at(2, 4, vec![]), match_at(9, 4, vec![])]);
-    assert_eq!(view.current_match(), Some(0));
+    assert_eq!(view.current_match(), Some(1));
     view.jump_to_current_match(&doc);
     assert_eq!(view.caret(), Some(Caret { page: 9, glyph: 4 }));
     assert_eq!(view.current_match(), Some(1));
@@ -2401,6 +2401,38 @@ fn paragraph_motions_leave_heads_notes_and_page_numbers() {
         view.set_caret(from, &doc);
         view.run(command, &doc);
         assert_eq!(view.caret(), Some(expected), "{command:?} from {from:?}");
+    }
+}
+
+#[test]
+fn current_match_while_typing_is_the_one_that_enter_reaches() {
+    let doc = twenty_page_doc();
+    let places = [(2, 4), (2, 30), (9, 4)];
+    let matches: Vec<SearchMatch> = places.map(|(p, g)| match_at(p, g, vec![])).to_vec();
+    let carets = [
+        None,
+        Some((0, 0)),
+        Some((2, 4)),
+        Some((2, 5)),
+        Some((2, 30)),
+        Some((9, 4)),
+        Some((12, 0)),
+    ];
+    for caret in carets {
+        for count in 1..=3 {
+            let mut view = View::new(sizes_of(&doc));
+            view.viewport_mut().set_window(800.0, 600.0);
+            if let Some((page, glyph)) = caret {
+                view.set_caret(Caret { page, glyph }, &doc);
+            }
+            view.set_search_matches(matches[..count].to_vec());
+            let shown = view.current_match();
+            assert!(shown.is_some());
+            view.jump_to_current_match(&doc);
+            assert_eq!(view.current_match(), shown, "{caret:?} of {count}");
+            let (page, glyph) = places[shown.unwrap()];
+            assert_eq!(view.caret(), Some(Caret { page, glyph }));
+        }
     }
 }
 
