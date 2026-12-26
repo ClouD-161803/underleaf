@@ -106,6 +106,7 @@ fn marked(finding: &Finding) -> String {
     String::from_utf16(&line[finding.start as usize..finding.end as usize]).unwrap()
 }
 
+const NEEDS_ITS_FOLDER: &str = "$pdflatex = 'internal make %O %S';\nsub make { my @a = @_; open(my $f, '>', \"$aux_dir/made.tex\"); print $f 'x'; close $f; return 1 if ($aux_dir ne '.' && $aux_dir ne Cwd::getcwd() && $aux_dir ne ''); return system('pdflatex', @a); }\n";
 const PLAIN: &str = "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n";
 
 #[test]
@@ -271,7 +272,8 @@ fn draft_leaves_images_out() {
 
 #[test]
 fn broken_documents() {
-    let cases: &[(&str, bool, &[(&str, u32, Kind, &str)])] = &[
+    type Case<'a> = (&'a str, bool, &'a [(&'a str, u32, Kind, &'a str)]);
+    let cases: &[Case] = &[
         ("undefined-ref", true, &[("main.tex", 7, Kind::Reference, "sec:missing")]),
         ("undefined-cite", true, &[("main.tex", 7, Kind::Citation, "missing2026")]),
         ("duplicate-label", true, &[("main.tex", 5, Kind::Label, "sec:tide"), ("main.tex", 9, Kind::Label, "sec:tide")]),
@@ -411,7 +413,7 @@ fn two_documents_with_labels_of_each_other() {
 fn paper_that_needs_its_folder() {
     let folder = Folder::with(&[
         ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{made}\n\\end{document}\n"),
-        ("p/latexmkrc", "$pdflatex = 'internal make %O %S';\nsub make { my @a = @_; open(my $f, '>', \"$aux_dir/made.tex\"); print $f 'x'; close $f; return 1 if ($aux_dir ne '.' && $aux_dir ne Cwd::getcwd() && $aux_dir ne ''); return system('pdflatex', @a); }\n"),
+        ("p/latexmkrc", NEEDS_ITS_FOLDER),
     ]);
     let target = folder.target("p/main.tex");
     let outcome = run(&target);
@@ -510,6 +512,216 @@ fn bibliography_that_is_a_source() {
     let outcome = run(&folder.target("p/main.tex"));
     assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
     assert!(folder.path("p/main.bbl").is_file());
+}
+
+fn apart(test: &str, vars: &[(&str, &Path)], unset: &[&str]) -> bool {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &format!("build::tests::{test}"), "--nocapture"]).env("UNDERLEAF_APART", "1");
+    unset.iter().for_each(|name| {
+        command.env_remove(name);
+    });
+    command.envs(vars.iter().copied()).status().unwrap().success()
+}
+
+fn within_a_minute(target: &Target) -> Outcome {
+    let (cancel, done) = (Cancel::default(), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let begun = Instant::now();
+            while !done.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cancel.cancel();
+        });
+        let result = target.build(&Options::default(), &cancel);
+        done.store(true, Ordering::Relaxed);
+        result.unwrap()
+    })
+}
+
+fn group(folder: &Folder) -> i32 {
+    std::fs::read_to_string(folder.path("group")).unwrap().trim().parse().unwrap()
+}
+
+fn is_gone(group: i32) -> bool {
+    let begun = Instant::now();
+    while unsafe { libc::kill(-group, 0) } == 0 {
+        if begun.elapsed() > Duration::from_secs(2) {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+fn group_rc(folder: &Folder, more: &str) -> String {
+    format!("open(my $f, '>', '{}'); print $f getpgrp(); close $f;\n{more}\n", folder.path("group").display())
+}
+
+#[test]
+fn rc_of_the_user_is_not_read() {
+    if std::env::var_os("UNDERLEAF_APART").is_some() {
+        let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
+        for name in ["home/p", "link/p", "home/q/r"] {
+            assert!(run(&paper(&base.join(name).join("main.tex")).within(&base.join("cache"))).ok, "{name}");
+        }
+        assert_eq!(find_root(&base.join("home/other/notes.tex"), None), None);
+        assert_eq!(find_root(&base.join("link/other/notes.tex"), None), None);
+        return;
+    }
+    let folder = Folder::with(&[
+        ("home/main.tex", PLAIN),
+        ("home/other/notes.tex", "x"),
+        ("home/p/main.tex", PLAIN),
+        ("home/p/latexmkrc", "system('latexmk -pdf main.tex');\n"),
+        ("home/q/r/main.tex", PLAIN),
+    ]);
+    std::os::unix::fs::symlink(folder.path("home"), folder.path("link")).unwrap();
+    let marker = format!("open(my $f, '>', '{}'); close $f;\n", folder.path("marker").display());
+    folder.write("home/.latexmkrc", &marker);
+    folder.write("xdg/latexmk/latexmkrc", &marker);
+    let (base, link) = (folder.path(""), folder.path("link"));
+    for xdg in ["xdg", "none"] {
+        let xdg = folder.path(xdg);
+        let vars = [("UNDERLEAF_BASE", base.as_path()), ("HOME", &link), ("XDG_CONFIG_HOME", &xdg)];
+        assert!(apart("rc_of_the_user_is_not_read", &vars, &[]));
+        assert!(!folder.path("marker").exists(), "{}", xdg.display());
+    }
+}
+
+#[test]
+fn rc_of_the_paper_opens_no_viewer() {
+    let folder = Folder::new();
+    let mark = format!("touch {}", folder.path("marker").display());
+    let rc = format!(
+        "$preview_continuous_mode = $preview_mode = $printout_mode = 1;\n$out_dir = $aux_dir = 'here';\n$pdf_update_method = 0;\n$pdf_previewer = $lpr = $lpr_pdf = $lpr_dvi = '{mark}';\n"
+    );
+    folder.write("a/.git/HEAD", "");
+    folder.write("a/latexmkrc", &rc);
+    folder.write("a/p/main.tex", PLAIN);
+    folder.write("b/latexmkrc", &format!("{rc}system('latexmk -pdf other.tex');\n"));
+    folder.write("b/main.tex", PLAIN);
+    folder.write("b/other.tex", PLAIN);
+    for name in ["a", "b"] {
+        let before = folder.listing(name);
+        let root = if name == "a" { "a/p/main.tex" } else { "b/main.tex" };
+        assert!(within_a_minute(&folder.target(root)).ok, "{name}");
+        assert_eq!(folder.listing(name), before);
+        assert!(!folder.path("marker").exists(), "{name}");
+    }
+}
+
+#[test]
+fn rc_of_the_repository_is_read() {
+    let folder = Folder::with(&[
+        ("a/.git/HEAD", ""),
+        ("a/latexmkrc", "$pdf_mode = 4;\n"),
+        ("a/p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
+    ]);
+    assert!(run(&folder.target("a/p/main.tex")).ok);
+}
+
+#[test]
+fn cache_is_never_relative() {
+    if std::env::var_os("UNDERLEAF_APART").is_some() {
+        let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
+        let target = paper(&base.join("p/main.tex"));
+        assert!(target.folder().is_absolute(), "{:?}", target.folder());
+        if std::env::home_dir().is_none_or(|home| !home.is_absolute()) {
+            assert!(save_copy(&base.join("a.pdf"), &target.root).is_err());
+        }
+        return;
+    }
+    let folder = Folder::with(&[("p/main.tex", PLAIN), ("a.pdf", "1")]);
+    let base = folder.path("");
+    let (empty, home) = (Path::new(""), folder.path("home"));
+    for (cache, home) in [(empty, home.as_path()), (Path::new("p"), &home), (empty, empty), (empty, Path::new("p"))] {
+        let vars = [("UNDERLEAF_BASE", base.as_path()), ("UNDERLEAF_CACHE", cache), ("HOME", home)];
+        assert!(apart("cache_is_never_relative", &vars, &[]), "{cache:?} {home:?}");
+    }
+    let vars = [("UNDERLEAF_BASE", base.as_path())];
+    assert!(apart("cache_is_never_relative", &vars, &["HOME", "UNDERLEAF_CACHE"]));
+
+    let target = paper(&folder.path("p/main.tex")).within(Path::new("relative-cache"));
+    let result = target.build(&Options::default(), &Cancel::default());
+    let made = Path::new("relative-cache").exists();
+    let _ = std::fs::remove_dir_all("relative-cache");
+    assert!(matches!(result, Err(Error::Io(_))) && !made);
+}
+
+#[test]
+fn no_process_outlives_a_build() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    folder.write("p/latexmkrc", &group_rc(&folder, "system('sleep 300 &');"));
+    assert!(run(&folder.target("p/main.tex")).ok);
+    assert!(is_gone(group(&folder)));
+
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    folder.write("p/latexmkrc", &group_rc(&folder, "$SIG{TERM} = 'IGNORE'; $pdflatex = 'sleep 300';"));
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| folder.target("p/main.tex").build(&Options::default(), &cancel));
+        while !folder.path("group").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+        assert!(matches!(running.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert!(is_gone(group(&folder)));
+}
+
+#[test]
+fn a_build_that_hangs_is_stopped() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300';"));
+    let target = folder.target("p/main.tex");
+    let begun = Instant::now();
+    let limit = Duration::from_secs(3);
+    let outcome = super::run::build_within(&target, &Options::default(), &Cancel::default(), limit).unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+    assert!(!outcome.ok && !outcome.in_place && outcome.pdf.is_none() && outcome.log.is_file(), "{outcome:?}");
+    assert!(is_gone(group(&folder)));
+    assert!(!target.building() && !target.stale());
+    folder.write("p/latexmkrc", "");
+    assert!(run(&target).ok);
+}
+
+#[test]
+fn nothing_is_started_after_a_cancel() {
+    let folder = Folder::new();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let mut command = std::process::Command::new("/usr/bin/touch");
+    command.arg(folder.path("marker"));
+    let result = super::run::supervise(command, &cancel, Instant::now() + Duration::from_secs(5));
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(!folder.path("marker").exists());
+}
+
+#[test]
+fn nothing_is_deleted_in_the_folder_of_a_paper() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{made}\n\\end{document}\n"),
+        ("p/latexmkrc", NEEDS_ITS_FOLDER),
+    ]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).in_place);
+    folder.write("p/main.toc", "mine");
+    folder.write("p/main.thm", "mine");
+    for text in ["\\nope", "\\input{absent}", "x"] {
+        folder.write("p/main.aux", "\\relax\n\\newlabel{a}{{1}{1}{\n");
+        folder.write("p/main.tex", &format!("\\documentclass{{article}}\n\\begin{{document}}\n\\input{{made}}{text}\n\\end{{document}}\n"));
+        let before = folder.listing("p");
+        let outcome = run(&target);
+        assert!(outcome.in_place);
+        assert_eq!(outcome.ok, text == "x", "{outcome:?}");
+        let after = folder.listing("p");
+        assert!(before.iter().filter(|path| !path.ends_with("main.synctex.gz")).all(|path| after.contains(path)), "{before:?} {after:?}");
+        assert_eq!(std::fs::read(folder.path("p/main.toc")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(folder.path("p/main.thm")).unwrap(), b"mine");
+    }
 }
 
 #[test]

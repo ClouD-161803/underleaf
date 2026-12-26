@@ -1,5 +1,5 @@
 use super::Target;
-use super::source::{Command, clean, code, commands, read, real};
+use super::source::{Command, clean, code, commands, home, read, real};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -167,10 +167,10 @@ pub fn latexmkrc(folder: &Path) -> Option<PathBuf> {
 }
 
 pub fn ancestors(folder: &Path) -> Vec<PathBuf> {
-    let home = std::env::home_dir();
+    let home = home().map(|home| real(&home));
     let mut out = Vec::new();
     for folder in folder.ancestors().take(6) {
-        if home.as_deref() == Some(folder) || folder.parent().is_none() {
+        if home.as_ref() == Some(&real(folder)) || folder.parent().is_none() {
             break;
         }
         out.push(folder.to_path_buf());
@@ -223,10 +223,10 @@ pub fn find_root(path: &Path, shown: Option<&Path>) -> Option<PathBuf> {
     }
     let folder = path.parent()?;
     let own = class(&text);
-    if let Some(main) = own.as_ref().filter(|class| class.args[0].trim() == "subfiles") {
-        if let Some(root) = resolve(folder, &main.option, TEX) {
-            return Some(root);
-        }
+    if let Some(main) = own.as_ref().filter(|class| class.args[0].trim() == "subfiles")
+        && let Some(root) = resolve(folder, &main.option, TEX)
+    {
+        return Some(root);
     }
     let above = ancestors(folder);
     let mut nearest = Vec::new();
@@ -244,10 +244,10 @@ pub fn find_root(path: &Path, shown: Option<&Path>) -> Option<PathBuf> {
     if own.is_some() {
         return Some(path);
     }
-    if let Some(shown) = shown.map(clean) {
-        if shown.parent().is_some_and(|folder| above.iter().any(|above| above == folder)) {
-            return Some(shown);
-        }
+    if let Some(shown) = shown.map(clean)
+        && shown.parent().is_some_and(|folder| above.iter().any(|above| above == folder))
+    {
+        return Some(shown);
     }
     above.iter().find_map(|folder| defaults(folder).into_iter().next()).or_else(|| choose(&nearest, shown))
 }

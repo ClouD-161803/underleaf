@@ -256,11 +256,12 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         } else if let Some(name) = raw.message.contains("' not found").then(|| quoted(&raw.message)).flatten() {
             raw.token = Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string());
         }
-        if let Some(text) = runaway.take() {
-            if raw.message.contains("ended") && !text.is_empty() {
-                raw.token = None;
-                raw.before = format!("\u{0}{text}");
-            }
+        if let Some(text) = runaway.take()
+            && raw.message.contains("ended")
+            && !text.is_empty()
+        {
+            raw.token = None;
+            raw.before = format!("\u{0}{text}");
         }
         raws.push(raw);
     }
@@ -304,11 +305,11 @@ fn find_entry(cache: &mut Cache, place: &Place, key: &str) -> Option<(PathBuf, u
             if !line.starts_with('@') {
                 continue;
             }
-            if let Some((_, rest)) = line.split_once('{') {
-                if rest.trim().trim_end_matches(',').trim() == key {
-                    let (start, end) = whole(text);
-                    return Some((path.clone(), index as u32 + 1, start, end));
-                }
+            if let Some((_, rest)) = line.split_once('{')
+                && rest.trim().trim_end_matches(',').trim() == key
+            {
+                let (start, end) = whole(text);
+                return Some((path.clone(), index as u32 + 1, start, end));
             }
         }
     }
@@ -346,16 +347,16 @@ fn settle(cache: &mut Cache, place: &Place, raw: &Raw) -> (PathBuf, u32, u32, u3
             token = None;
         }
     }
-    if let Some(text) = raw.before.strip_prefix('\u{0}') {
-        if let Some((path, number)) = runaway(cache, place, &file, text) {
-            file = path;
-            line = number;
-        }
+    if let Some(text) = raw.before.strip_prefix('\u{0}')
+        && let Some((path, number)) = runaway(cache, place, &file, text)
+    {
+        file = path;
+        line = number;
     }
-    if file.extension().is_some_and(|extension| extension == "bbl") {
-        if let Some(found) = entry(cache, place, &file, line) {
-            return found;
-        }
+    if file.extension().is_some_and(|extension| extension == "bbl")
+        && let Some(found) = entry(cache, place, &file, line)
+    {
+        return found;
     }
     if !place.is_source(&file) {
         if let Some(found) = loader(cache, place, &file) {
