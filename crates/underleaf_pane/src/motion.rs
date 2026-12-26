@@ -62,12 +62,6 @@ pub const KEYS: &[(&str, Motion)] = &[
     ("ctrl-u", Motion::HalfPageUp),
     ("{", Motion::ParagraphBackward),
     ("}", Motion::ParagraphForward),
-    ("v", Motion::ToggleVisual),
-    ("y", Motion::Yank),
-    ("n", Motion::NextMatch),
-    ("shift-n", Motion::PreviousMatch),
-    ("g d", Motion::FollowLink),
-    ("ctrl-o", Motion::JumpBack),
 ];
 
 impl Motion {
@@ -90,12 +84,6 @@ impl Motion {
             Self::HalfPageUp => Command::HalfPageUp,
             Self::ParagraphBackward => Command::ParagraphBackward,
             Self::ParagraphForward => Command::ParagraphForward,
-            Self::ToggleVisual => Command::ToggleVisual,
-            Self::Yank => Command::Yank,
-            Self::NextMatch => Command::NextMatch,
-            Self::PreviousMatch => Command::PrevMatch,
-            Self::FollowLink => Command::FollowLink,
-            Self::JumpBack => Command::JumpBack,
         }
     }
 }

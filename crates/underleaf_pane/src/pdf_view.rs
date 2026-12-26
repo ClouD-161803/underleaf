@@ -5,7 +5,7 @@ use std::{
 };
 
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable,
+    App, BorderStyle, Bounds, ContentMask, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, PaintQuad, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
     ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase, WeakEntity, Window, canvas, fill, outline,
     point, px, size,
@@ -14,9 +14,9 @@ use image::{Frame, RgbaImage};
 use ui::{ButtonLike, ButtonStyle, CommonAnimationExt as _, TintColor, Tooltip, prelude::*};
 use underleaf::{
     page::{PageText, Rect},
-    pdf::{Bitmap, RenderRequest, Target},
+    pdf::{Bitmap, RenderRequest},
     synctex::{At, Spot},
-    view::{Command, CommandOutcome, Link, LinkTarget, Mode, PageSource, Place, View, VisiblePage},
+    view::{Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage},
 };
 use util::ResultExt as _;
 use workspace::{
@@ -110,7 +110,6 @@ pub struct PdfView {
     rendering: HashMap<Slot, Rendering>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
-    link_task: Option<Task<()>>,
     waiting: Option<Waiting>,
     gesture: Option<Gesture>,
     settle: Option<Task<()>>,
@@ -137,7 +136,6 @@ impl PdfView {
             rendering: HashMap::new(),
             texts: Texts::default(),
             text_tasks: HashMap::new(),
-            link_task: None,
             waiting: None,
             gesture: None,
             settle: None,
@@ -186,10 +184,15 @@ impl PdfView {
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
-        let outcome =
-            self.view
-                .arrive_from_source(spot.page, spot.glyph, spot.rect, true, &self.texts);
-        self.finish(outcome, Waiting::Arrive(spot), cx);
+        self.view.viewport_mut().reveal(spot.page, spot.rect);
+        if let Some(glyph) = spot.glyph {
+            let caret = Caret {
+                page: spot.page,
+                glyph,
+            };
+            self.view.set_caret(caret, &self.texts);
+        }
+        self.finish(CommandOutcome::Done, Waiting::Arrive(spot), cx);
     }
 
     fn motion(&mut self, motion: &Motion, _: &mut Window, cx: &mut Context<Self>) {
@@ -205,15 +208,9 @@ impl PdfView {
         self.waiting = None;
         match outcome {
             CommandOutcome::Done => {}
-            CommandOutcome::Yank(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            CommandOutcome::OpenUri(uri) => cx.open_url(&uri),
             CommandOutcome::NeedPage(page) => {
                 self.waiting = Some(waiting);
                 self.request_text(page, cx);
-            }
-            CommandOutcome::NeedLinks(page) => {
-                self.waiting = Some(waiting);
-                self.request_links(page, cx);
             }
         }
         self.place_changed(cx);
@@ -384,7 +381,6 @@ impl PdfView {
                 ),
             )
         };
-        let selection = self.view.selection_rects(&self.texts).unwrap_or_default();
         let caret = self.view.caret_rects(&self.texts);
         let focused = self.focus_handle.is_focused(window);
         let player = cx.theme().players().local();
@@ -408,11 +404,6 @@ impl PdfView {
                         .images
                         .push((shown.image.clone(), place(origin, shown.rect)));
                 }
-            }
-            for (_, rect) in selection.iter().filter(|(on, _)| *on == page.page) {
-                frames
-                    .marks
-                    .push(fill(place(origin, *rect), player.selection.opacity(0.35)));
             }
             if let Some(caret) = caret.filter(|caret| caret.page == page.page) {
                 frames
@@ -529,37 +520,6 @@ impl PdfView {
             .ok();
         });
         self.text_tasks.insert(page, task);
-    }
-
-    fn request_links(&mut self, page: usize, cx: &mut Context<Self>) {
-        let Some(pdf) = self.paper.read(cx).pdf() else {
-            return;
-        };
-        let pending = pdf.document.links(page);
-        self.link_task = Some(cx.spawn(async move |this, cx| {
-            let Some(links) = pending.await.log_err() else {
-                return;
-            };
-            let links = links
-                .iter()
-                .map(|link| Link {
-                    rect: link.rect,
-                    target: match &link.target {
-                        Target::Page { page, x, y } => LinkTarget::Page {
-                            page: *page,
-                            x: *x,
-                            y: *y,
-                        },
-                        Target::Uri(uri) => LinkTarget::Uri(uri.clone()),
-                    },
-                })
-                .collect();
-            this.update(cx, |this, cx| {
-                this.view.set_page_links(page, links);
-                this.resume(cx);
-            })
-            .ok();
-        }));
     }
 
     fn local(&self, position: Point<Pixels>) -> (f32, f32) {
