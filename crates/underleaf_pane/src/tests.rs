@@ -692,8 +692,8 @@ async fn the_pdf_follows_the_cursor_until_it_is_switched_off(cx: &mut TestAppCon
 async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
-    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
-    let (view, _) = jump_in_the_first_build(&workspace, &editor, cx);
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, _) = jump_in_the_first_build(&workspace, &source, cx);
     let figure = folder.root().with_file_name("figures/diagram.tex");
     let shown = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, cx| {
@@ -720,6 +720,19 @@ async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
     edit(cx);
     rest(cx);
     assert!(!shown(cx).0);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&source, true, true, window, cx)
+    });
+    rest(cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&editor, true, true, window, cx)
+        });
+        editor.update(cx, |editor, cx| editor.insert(" ", window, cx));
+    });
+    wait(cx, |cx| shown(cx) == (true, true)).await;
+    rest(cx);
+    assert_eq!(shown(cx), (true, true));
 }
 
 #[gpui::test]

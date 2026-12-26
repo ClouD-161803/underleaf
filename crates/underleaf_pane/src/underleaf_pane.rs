@@ -404,13 +404,16 @@ fn follow_active_paper(
         return;
     };
     view.update(cx, |view, _| view.activated(&path));
-    let target = find_target(workspace, path, cx);
+    let shown = shown_target(workspace, cx);
+    let target = find_target(workspace, path.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(target) = target.await else {
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
-            if shown_view(workspace, cx).is_some() {
+            let shown_still = shown.is_some() && shown_target(workspace, cx) == shown;
+            let other = active_tex(workspace, cx).is_some_and(|active| active != path);
+            if shown_still && !other {
                 show_paper(workspace, target, window, cx);
             }
         })
