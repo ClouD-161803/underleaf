@@ -1,11 +1,11 @@
 mod diagnostics;
+mod motion;
 mod paper;
 mod pdf_view;
 mod persistence;
 #[cfg(test)]
 mod tests;
 mod text;
-mod viewport;
 
 use std::{
     path::{Path, PathBuf},
@@ -26,7 +26,7 @@ use underleaf::{
 use util::ResultExt as _;
 use workspace::{Pane, SaveIntent, SplitDirection, Workspace, register_serializable_item};
 
-use crate::{paper::Paper, pdf_view::PdfView};
+use crate::{motion::Motion, paper::Paper, pdf_view::PdfView};
 
 actions!(underleaf, [OpenPdf, Jump, Recompile, FitText, FitPage]);
 
@@ -49,6 +49,7 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Recompile, Some(TEX)),
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
     ]);
+    cx.bind_keys(motion::KEYS.iter().map(|(keys, motion)| KeyBinding::new(keys, *motion, Some(PDF))));
 }
 
 fn watch_workspace(
@@ -231,7 +232,8 @@ fn show_paper(
     if let Some(view) = same {
         return view.clone();
     }
-    let paper = Paper::open(root, workspace.project(), cx);
+    let paper = Paper::open(root, cx);
+    paper.update(cx, |paper, cx| paper.attach(workspace.project(), cx));
     if let Some(view) = views.first() {
         view.update(cx, |view, cx| view.set_paper(paper, window, cx));
         return view.clone();
@@ -343,11 +345,11 @@ fn jump_to_pdf(
                 paper.read(cx).forward(path, position, Some(text), page, cx)
             })
             .await;
-        let Some(spot) = spot else {
+        let Some((spot, text)) = spot else {
             return Ok(());
         };
         workspace.update_in(cx, |workspace, window, cx| {
-            view.update(cx, |view, cx| view.show(spot, cx));
+            view.update(cx, |view, cx| view.show(spot, text, cx));
             workspace.activate_item(&view, true, true, window, cx);
         })
     })

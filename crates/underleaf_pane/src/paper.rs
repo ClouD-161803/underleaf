@@ -14,7 +14,9 @@ use project::Project;
 use underleaf::{
     build::{self, Cancel, Options, Outcome, Target},
     pdf::Document,
+    page::PageText,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
+    view::compute_text_box,
 };
 use util::ResultExt as _;
 use worktree::PathChange;
@@ -73,21 +75,19 @@ pub struct Paper {
 impl EventEmitter<PaperEvent> for Paper {}
 
 impl Paper {
-    pub fn open(root: PathBuf, project: &Entity<Project>, cx: &mut App) -> Entity<Self> {
+    pub fn open(root: PathBuf, cx: &mut App) -> Entity<Self> {
         let known = cx
             .default_global::<Papers>()
             .0
             .get(&root)
             .and_then(WeakEntity::upgrade);
-        let paper = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let paper = cx.new(|cx| Self::new(root.clone(), cx));
             let papers = &mut cx.default_global::<Papers>().0;
             papers.retain(|_, paper| paper.upgrade().is_some());
             papers.insert(root, paper.downgrade());
             paper
-        });
-        paper.update(cx, |paper, cx| paper.attach(project, cx));
-        paper
+        })
     }
 
     fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -136,7 +136,7 @@ impl Paper {
         }
     }
 
-    fn attach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
+    pub fn attach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
         self.projects
             .retain(|_, attached| attached.project.upgrade().is_some());
         if self.projects.contains_key(&project.entity_id()) {
@@ -277,7 +277,7 @@ impl Paper {
         text: Option<String>,
         near: Option<usize>,
         cx: &App,
-    ) -> Task<Option<Spot>> {
+    ) -> Task<Option<(Spot, Arc<PageText>)>> {
         let Some(pdf) = self.pdf.clone() else {
             return Task::ready(None);
         };
@@ -287,8 +287,11 @@ impl Paper {
                 position,
                 text: text.as_deref(),
             };
-            pdf.sync?
-                .forward(source, near, |page| pdf.document.text(page).wait().ok())
+            let spot = pdf
+                .sync?
+                .forward(source, near, |page| pdf.document.text(page).wait().ok())?;
+            let text = pdf.document.text(spot.page).wait().ok()?;
+            Some((spot, text))
         })
     }
 
@@ -340,7 +343,14 @@ fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
         .as_ref()
         .and_then(|path| SyncTex::open(path).log_err())
         .map(Arc::new);
-    let text_box = text_box(&document);
+    let texts: Vec<_> = (0..document.page_count().min(TEXT_PAGES))
+        .map(|page| document.text(page))
+        .collect();
+    let texts: Vec<_> = texts
+        .into_iter()
+        .filter_map(|text| text.wait().ok())
+        .collect();
+    let text_box = compute_text_box(texts.iter().map(|text| text.as_ref()));
     Some(Pdf {
         document,
         sync,
@@ -348,40 +358,4 @@ fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
         revision: 0,
         written,
     })
-}
-
-fn text_box(document: &Document) -> Option<(f32, f32)> {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    let pages: Vec<_> = (0..document.page_count().min(TEXT_PAGES))
-        .map(|page| document.text(page))
-        .collect();
-    for page in pages {
-        let Ok(page) = page.wait() else {
-            continue;
-        };
-        let lines = page
-            .lines
-            .iter()
-            .filter(|line| line.len() > 30)
-            .filter_map(|line| page.glyphs.get(line.clone()));
-        for line in lines {
-            left.push(
-                line.iter()
-                    .map(|glyph| glyph.rect.x0)
-                    .fold(f32::MAX, f32::min),
-            );
-            right.push(
-                line.iter()
-                    .map(|glyph| glyph.rect.x1)
-                    .fold(f32::MIN, f32::max),
-            );
-        }
-    }
-    let at = |edges: &mut Vec<f32>, share: f32| {
-        edges.sort_by(f32::total_cmp);
-        let index = (edges.len() as f32 * share) as usize;
-        edges.get(index.min(edges.len().saturating_sub(1))).copied()
-    };
-    Some((at(&mut left, 0.05)?, at(&mut right, 0.95)?))
 }

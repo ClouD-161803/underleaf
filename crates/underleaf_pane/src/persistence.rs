@@ -8,6 +8,7 @@ use db::{
 };
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity, Window};
 use project::Project;
+use underleaf::view::{Mode, Place};
 use workspace::{
     ItemId, Workspace, WorkspaceDb, WorkspaceId, delete_unloaded_items, item::SerializableItem,
 };
@@ -82,9 +83,18 @@ impl SerializableItem for PdfView {
             let (root, place) = db
                 .find(item_id, workspace_id)?
                 .context("the PDF is not in the database")?;
-            let place = serde_json::from_str(&place).ok();
+            let place = serde_json::from_str(&place)
+                .ok()
+                .map(|(page, x, y, zoom, mode)| Place {
+                    page,
+                    x,
+                    y,
+                    zoom,
+                    mode: Mode::from_u8(mode),
+                });
             cx.update(|window, cx| {
-                let paper = Paper::open(root, &project, cx);
+                let paper = Paper::open(root, cx);
+                paper.update(cx, |paper, cx| paper.attach(&project, cx));
                 cx.new(|cx| PdfView::new(paper, place, workspace, window, cx))
             })
         })
@@ -99,7 +109,9 @@ impl SerializableItem for PdfView {
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let root = self.paper().read(cx).root().to_path_buf();
-        let place = serde_json::to_string(&self.place()).ok()?;
+        let place = self.place();
+        let place = (place.page, place.x, place.y, place.zoom, place.mode.to_u8());
+        let place = serde_json::to_string(&place).ok()?;
         let db = PdfViewDb::global(cx);
         Some(cx.background_spawn(async move { db.save(item_id, workspace_id, root, place).await }))
     }

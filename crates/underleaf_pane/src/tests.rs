@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -8,11 +9,18 @@ use gpui::{
     VisualTestContext, Window, actions, canvas, div, prelude::*, px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
-use project::{FakeFs, Project};
+use editor::Editor;
+use language::Point;
+use project::{FakeFs, Project, RealFs};
 use underleaf::build::{Finding, Kind};
 use workspace::{AppState, MultiWorkspace, Workspace};
 
-use crate::diagnostics::Panel;
+use crate::{
+    Jump,
+    diagnostics::Panel,
+    paper::{BuildState, Paper},
+    pdf_view::PdfView,
+};
 
 actions!(underleaf_test, [First, Both, Alone]);
 
@@ -144,4 +152,175 @@ fn a_window_is_captured_without_a_screen() {
         shot.get_pixel(shot.width() / 2, shot.height() / 2).0,
         [0, 0, 255, 255]
     );
+}
+
+struct Folder {
+    cache: tempfile::TempDir,
+    paper: tempfile::TempDir,
+}
+
+impl Folder {
+    fn new() -> Self {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper");
+        let folder = Self {
+            cache: tempfile::tempdir().unwrap(),
+            paper: tempfile::tempdir().unwrap(),
+        };
+        copy(&source, folder.paper.path());
+        unsafe { std::env::set_var("UNDERLEAF_CACHE", folder.cache.path()) };
+        folder
+    }
+
+    fn root(&self) -> PathBuf {
+        self.paper.path().canonicalize().unwrap().join("main.tex")
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(120);
+
+#[test]
+fn a_page_is_drawn_in_the_pane() {
+    let folder = Folder::new();
+    let text = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text,
+        Arc::new(assets::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let paper = cx.update(|cx| Paper::open(folder.root(), cx));
+    let window = cx
+        .open_window(size(px(700.0), px(900.0)), |window, cx| {
+            cx.new(|cx| PdfView::new(paper.clone(), None, gpui::WeakEntity::new_invalid(), window, cx))
+        })
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        cx.update(|cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let state = cx.update(|cx| paper.read(cx).state());
+        let drawn = window
+            .read_with(&cx.app.borrow(), |view, _| view.is_sharp())
+            .unwrap();
+        if state == BuildState::Ready && drawn {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{state:?} {drawn}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shot = cx.capture_screenshot(window.into()).unwrap();
+    if let Some(path) = std::env::var_os("UNDERLEAF_SHOT") {
+        shot.save(path).unwrap();
+    }
+    let dark = shot
+        .pixels()
+        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel < 90))
+        .count();
+    let white = shot
+        .pixels()
+        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel > 250))
+        .count();
+    let all = shot.pixels().len();
+    assert!(white > all / 2, "{white} of {all}");
+    assert!(dark > all / 200, "{dark} of {all}");
+}
+
+async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui::test]
+async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = Folder::new();
+    init(cx);
+    let fs = Arc::new(RealFs::new(None, cx.executor()));
+    let project = Project::test(fs, [folder.root().parent().unwrap()], cx).await;
+    let (windows, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+    let editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(folder.root(), Default::default(), window, cx)
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    let text = std::fs::read_to_string(folder.root()).unwrap();
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .skip_while(|(_, line)| !line.contains("\\begin{document}"))
+        .find(|(_, line)| line.len() > 40 && !line.contains(['\\', '$', '%', '{']))
+        .unwrap();
+    let column = (line.len() / 2..line.len())
+        .find(|column| line.as_bytes()[*column].is_ascii_alphabetic())
+        .unwrap();
+    let from = Point::new(row as u32, column as u32);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.go_to_singleton_buffer_point(from, window, cx)
+    });
+
+    cx.dispatch_action(Jump);
+    let view = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<PdfView>(cx))
+    };
+    wait(cx, |cx| view(cx).is_some()).await;
+    let view = view(cx).unwrap();
+    workspace.read_with(cx, |workspace, _| {
+        assert_eq!(workspace.panes().len(), 2);
+        assert_ne!(workspace.pane_for(&view), workspace.pane_for(&editor));
+    });
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.go_to_singleton_buffer_point(Point::new(0, 0), window, cx)
+    });
+    cx.dispatch_action(Jump);
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).is_some()
+        })
+    })
+    .await;
+    let mut cursor = Point::default();
+    wait(cx, |cx| {
+        cursor = editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head()
+        });
+        cursor != Point::default()
+    })
+    .await;
+    assert_eq!(cursor, from);
 }
