@@ -421,7 +421,11 @@ impl View {
         let Some((from, to)) = self.selection() else {
             return Ok(Vec::new());
         };
-        selection_rects(from, to, source)
+        let mut out = Vec::new();
+        for visible in self.viewport.visible() {
+            selection::push_page_rects(from, to, visible.page, source, &mut out)?;
+        }
+        Ok(out)
     }
 
     pub fn selection_text(&self, source: &impl PageSource) -> Result<String, usize> {

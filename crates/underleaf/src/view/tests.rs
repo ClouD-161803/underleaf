@@ -1042,7 +1042,8 @@ fn visual_selection_rects_and_yank_across_pages_and_paragraphs() {
     view.run(Command::DocEnd, &doc);
     view.run(Command::LineEnd, &doc);
 
-    let multi_rects = view.selection_rects(&doc).unwrap();
+    let (first, last) = view.selection().unwrap();
+    let multi_rects = selection_rects(first, last, &doc).unwrap();
     assert_eq!(multi_rects.len(), 5);
     assert_eq!(multi_rects[0].0, 0);
     assert_eq!(multi_rects[1].0, 0);
@@ -1979,4 +1980,120 @@ fn link_target_stays_in_the_column_of_its_position() {
     assert_eq!(follow_to(&doc, Some(54.0), Some(109.0)), at(1));
     assert_eq!(follow_to(&doc, Some(318.0), Some(92.0)), at(2));
     assert_eq!(follow_to(&doc, Some(318.0), Some(105.0)), at(3));
+}
+
+struct Counted<'a> {
+    pages: &'a [PageText],
+    calls: std::cell::Cell<usize>,
+}
+
+impl PageSource for Counted<'_> {
+    fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn page_text(&self, page: usize) -> Option<&PageText> {
+        self.calls.set(self.calls.get() + 1);
+        self.pages.get(page)
+    }
+}
+
+#[test]
+fn word_motions_read_each_page_a_few_times_whatever_the_count() {
+    let page = build_page(
+        612.0,
+        792.0,
+        &[&[line(
+            90.0,
+            100.0,
+            &["one", "two", "three", "four", "five", "six", "seven"],
+        )]],
+    );
+    let pages = vec![page; 300];
+    let source = Counted {
+        pages: &pages,
+        calls: std::cell::Cell::new(0),
+    };
+    let first = Caret { page: 0, glyph: 0 };
+    let last = Caret {
+        page: 299,
+        glyph: pages[299].glyphs.len() - 1,
+    };
+    for (command, from, to) in [
+        (Command::WordBackward, last, first),
+        (Command::WordForward, first, last),
+        (Command::WordEnd, first, last),
+    ] {
+        let mut view = View::new(sizes_of(&pages));
+        view.set_caret(from, &source);
+        source.calls.set(0);
+        view.run_with_count(command, Some(100_000), &source);
+        assert_eq!(view.caret(), Some(to));
+        assert!(source.calls.get() < 1000, "{}", source.calls.get());
+    }
+}
+
+#[test]
+fn selection_rects_need_only_the_visible_pages() {
+    let doc = twenty_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.set_caret(Caret { page: 0, glyph: 40 }, &doc);
+    view.run(Command::ToggleVisual, &doc);
+    view.run(Command::DocEnd, &doc);
+
+    let visible: Vec<usize> = view.viewport().visible().iter().map(|v| v.page).collect();
+    assert!(visible.len() < 4);
+    let partial: Vec<Option<PageText>> = doc
+        .iter()
+        .enumerate()
+        .map(|(p, pt)| visible.contains(&p).then(|| pt.clone()))
+        .collect();
+    let rects = view.selection_rects(&partial).unwrap();
+    let mut pages: Vec<usize> = rects.iter().map(|r| r.0).collect();
+    pages.dedup();
+    assert_eq!(pages, visible);
+    let (from, to) = view.selection().unwrap();
+    let mut all = selection_rects(from, to, &doc).unwrap();
+    all.retain(|r| visible.contains(&r.0));
+    assert_eq!(rects, all);
+
+    view.viewport_mut().scroll_to(0.0, 0.0);
+    assert_eq!(view.selection_rects(&partial), Err(0));
+}
+
+#[test]
+fn yank_joins_only_a_word_that_was_broken_at_the_line_end() {
+    for (first, second, expected) in [
+        ("equi-", "librium", "equilibrium"),
+        ("Newton-", "Raphson", "Newton-Raphson"),
+        ("10-", "fold", "10-fold"),
+        ("5-", "7", "5-7"),
+        ("x-", "3", "x-3"),
+        ("a -", "b", "a - b"),
+        ("(a)-", "stable", "(a)- stable"),
+        ("equi\u{AD}", "librium", "equilibrium"),
+    ] {
+        let first: Vec<&str> = first.split(' ').collect();
+        let spec = |y0: f32, words| LineSpec {
+            x0: 90.0,
+            y0,
+            height: 12.0,
+            advance: 6.0,
+            size: 10.0,
+            words,
+        };
+        let second = [second];
+        let doc = vec![build_page(
+            612.0,
+            792.0,
+            &[&[spec(100.0, &first[..]), spec(120.0, &second[..])]],
+        )];
+        let to = Caret {
+            page: 0,
+            glyph: doc[0].glyphs.len() - 1,
+        };
+        let text = selection_text(Caret::default(), to, &doc).unwrap();
+        assert_eq!(text, expected);
+    }
 }
