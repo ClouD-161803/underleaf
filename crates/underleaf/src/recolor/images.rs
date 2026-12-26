@@ -1,5 +1,5 @@
 use crate::pdf::{Figure, FigureKind};
-use hayro::hayro_interpret::{CacheKey, FillRule, RasterImage};
+use hayro::hayro_interpret::{CacheKey, FillRule, LumaData, RasterImage};
 use hayro::kurbo::{Affine, BezPath, Rect};
 use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use hayro::vello_cpu::peniko::{Extend, Fill, ImageQuality, ImageSampler};
@@ -13,17 +13,18 @@ use std::sync::Arc;
 const STEPS: usize = 1 << 18;
 const CURVES: usize = 1 << 20;
 const SAMPLES: usize = 1 << 26;
+const MASKS: usize = 4 * SAMPLES;
 const SIDE: u32 = u16::MAX as u32 / 2;
 const BESIDE: f64 = 36.0;
 
-struct Alpha {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
-    smooth: bool,
+pub(super) struct Alpha {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub smooth: bool,
 }
 
-struct Picture {
+pub(super) struct Picture {
     transform: Affine,
     size: (f64, f64),
     seen: Rect,
@@ -43,6 +44,7 @@ enum Step {
 pub(crate) struct Images {
     steps: Vec<Step>,
     full: bool,
+    raster: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +118,7 @@ impl Recorder {
     }
 
     pub fn draw(&mut self, image: &RasterImage<'_>, transform: Affine, seen: Rect) {
+        self.images.raster = true;
         if self.images.full {
             return;
         }
@@ -147,6 +150,23 @@ impl Recorder {
         }));
     }
 
+    #[cfg(test)]
+    pub fn spend(&mut self, spare: usize) {
+        self.samples = SAMPLES - spare;
+    }
+
+    #[cfg(test)]
+    pub(super) fn draw_mask(&mut self, alpha: &Arc<Alpha>, transform: Affine) {
+        let size = (alpha.width as f64, alpha.height as f64);
+        self.images.raster = true;
+        self.push(Step::Draw(Picture {
+            transform,
+            size,
+            seen: transform.transform_rect_bbox(Rect::new(0.0, 0.0, size.0, size.1)),
+            alpha: Some(alpha.clone()),
+        }));
+    }
+
     pub fn finish(self) -> Images {
         self.images
     }
@@ -156,6 +176,13 @@ fn alpha(image: &RasterImage<'_>, samples: &mut usize) -> Option<Option<Arc<Alph
     let mut found = None;
     image.with_rgba(
         |_, luma| {
+            let whole = |luma: &LumaData| {
+                let size = (luma.width as usize).checked_mul(luma.height as usize);
+                size == Some(luma.data.len())
+            };
+            if luma.as_ref().is_some_and(|luma| !whole(luma)) {
+                return;
+            }
             let luma = luma.filter(|luma| luma.data.iter().any(|a| *a != 255));
             *samples += luma.as_ref().map_or(0, |luma| luma.data.len());
             found = Some(luma.filter(|_| *samples <= SAMPLES).map(|luma| {
@@ -199,7 +226,58 @@ fn resize(data: &[u8], width: usize, height: usize, to: usize) -> Vec<u8> {
     out
 }
 
-fn paint(context: &mut RenderContext, picture: &Picture, place: Affine) {
+pub(super) fn target(width: u32, height: u32, transform: Affine) -> (u32, u32) {
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let side = |side: u32, scale: f64| {
+        let share = scale as f32;
+        let share = if share < 1.0 { share } else { 1.0 };
+        ((side as f32 * share).ceil() as u32).clamp(1, SIDE)
+    };
+    (side(width, a.hypot(b)), side(height, c.hypot(d)))
+}
+
+#[derive(Default)]
+pub(super) struct Masks {
+    built: HashMap<(usize, u32, u32), Arc<Pixmap>>,
+    pub bytes: usize,
+}
+
+impl Masks {
+    fn get(&mut self, alpha: &Arc<Alpha>, x: u32, y: u32) -> Option<Arc<Pixmap>> {
+        let key = (Arc::as_ptr(alpha) as usize, x, y);
+        if let Some(found) = self.built.get(&key) {
+            return Some(found.clone());
+        }
+        self.bytes += x as usize * y as usize * 4;
+        if self.bytes > MASKS {
+            return None;
+        }
+        let (from, rows) = (alpha.width as usize, alpha.height as usize);
+        let resized = ((x, y) != (alpha.width, alpha.height)).then(|| {
+            let turned = resize(&alpha.data, from, rows, x as usize);
+            resize(&turned, rows, x as usize, y as usize)
+        });
+        let data = resized.as_ref().unwrap_or(&alpha.data);
+        let pixmap = Arc::new(Pixmap::from_parts(
+            data.iter().flat_map(|a| [*a; 4]).collect(),
+            x as u16,
+            y as u16,
+            PixelMetadata {
+                may_have_transparency: true,
+                ..Default::default()
+            },
+        ));
+        self.built.insert(key, pixmap.clone());
+        Some(pixmap)
+    }
+}
+
+fn paint(
+    context: &mut RenderContext,
+    masks: &mut Masks,
+    picture: &Picture,
+    place: Affine,
+) -> Option<()> {
     let (width, height) = picture.size;
     let mut transform = place * picture.transform;
     let mut size = picture.size;
@@ -208,37 +286,18 @@ fn paint(context: &mut RenderContext, picture: &Picture, place: Affine) {
         Some(alpha) => {
             let (wide, tall) = (alpha.width as f64, alpha.height as f64);
             transform *= Affine::scale_non_uniform(width / wide, height / tall);
+            let (x, y) = target(alpha.width, alpha.height, transform);
             let [a, b, c, d, _, _] = transform.as_coeffs();
-            let (across, down) = (a.hypot(b) as f32, c.hypot(d) as f32);
-            let smaller = across < 1.0 || down < 1.0;
-            let target = |side: u32, scale: f32| {
-                let share = if smaller { scale } else { 1.0 };
-                ((side as f32 * share).ceil() as u32).clamp(1, SIDE)
-            };
-            let (x, y) = (target(alpha.width, across), target(alpha.height, down));
-            let resized = ((x, y) != (alpha.width, alpha.height)).then(|| {
-                let (from, rows) = (alpha.width as usize, alpha.height as usize);
-                let turned = resize(&alpha.data, from, rows, x as usize);
-                resize(&turned, rows, x as usize, y as usize)
-            });
-            let data = resized.as_ref().unwrap_or(&alpha.data);
+            let (across, down) = (a.hypot(b), c.hypot(d));
+            let mixed = across.min(down) < 1.0 && across.max(down) > 1.0;
             transform *= Affine::scale_non_uniform(wide / x as f64, tall / y as f64);
             size = (x as f64, y as f64);
-            let pixmap = Pixmap::from_parts(
-                data.iter().flat_map(|a| [*a; 4]).collect(),
-                x as u16,
-                y as u16,
-                PixelMetadata {
-                    may_have_transparency: true,
-                    ..Default::default()
-                },
-            );
             context.set_paint(Image {
-                image: ImageSource::Pixmap(Arc::new(pixmap)),
+                image: ImageSource::Pixmap(masks.get(alpha, x, y)?),
                 sampler: ImageSampler {
                     x_extend: Extend::Pad,
                     y_extend: Extend::Pad,
-                    quality: if alpha.smooth {
+                    quality: if alpha.smooth || mixed {
                         ImageQuality::Medium
                     } else {
                         ImageQuality::Low
@@ -253,6 +312,7 @@ fn paint(context: &mut RenderContext, picture: &Picture, place: Affine) {
     context.set_aliasing_threshold(Some(1));
     context.fill_rect(&Rect::new(0.0, 0.0, size.0, size.1));
     context.set_aliasing_threshold(None);
+    Some(())
 }
 
 #[derive(Default)]
@@ -285,6 +345,44 @@ fn apart(a: Rect, b: Rect) -> f64 {
 }
 
 impl Images {
+    #[cfg(test)]
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    pub(super) fn replay(
+        &self,
+        context: &mut RenderContext,
+        place: Affine,
+        shown: impl Fn(&Picture) -> bool,
+    ) -> Option<Masks> {
+        let mut masks = Masks::default();
+        for step in &self.steps {
+            context.set_transform(place);
+            match step {
+                Step::Rect(rect) => {
+                    context.set_fill_rule(Fill::NonZero);
+                    context.push_clip_rect(rect);
+                }
+                Step::Path(path, fill) => {
+                    context.set_fill_rule(*fill);
+                    context.push_clip_path(path);
+                }
+                Step::Unclip => context.pop_clip(),
+                Step::Fade(opacity) => {
+                    context.push_layer(None, None, Some(*opacity), None, None);
+                }
+                Step::Unfade => context.pop_layer(),
+                Step::Draw(picture) => {
+                    if shown(picture) {
+                        paint(context, &mut masks, picture, place)?;
+                    }
+                }
+            }
+        }
+        Some(masks)
+    }
+
     pub(super) fn cover(
         &self,
         place: Affine,
@@ -294,6 +392,7 @@ impl Images {
         switched: &[usize],
     ) -> Option<Cover> {
         let mut areas = Vec::new();
+        let mut unsure = figures.is_empty();
         let mut held = Vec::new();
         for (index, figure) in figures.iter().enumerate() {
             let rect = figure.rect;
@@ -306,11 +405,12 @@ impl Images {
             let raster = figure.kind == FigureKind::Raster;
             let kept = raster != switched.contains(&index);
             areas.push((rect, kept));
+            unsure |= raster && kept;
             if kept && !raster {
                 held.extend(pixels(place, rect, size));
             }
         }
-        if self.full && (areas.is_empty() || areas.iter().any(|(_, kept)| *kept)) {
+        if self.full && self.raster && unsure {
             return None;
         }
         let shown = |picture: &Picture| {
@@ -352,29 +452,7 @@ impl Images {
             context.set_aliasing_threshold(None);
             context.set_transform(place);
             context.push_clip_rect(&page);
-            for step in &self.steps {
-                context.set_transform(place);
-                match step {
-                    Step::Rect(rect) => {
-                        context.set_fill_rule(Fill::NonZero);
-                        context.push_clip_rect(rect);
-                    }
-                    Step::Path(path, fill) => {
-                        context.set_fill_rule(*fill);
-                        context.push_clip_path(path);
-                    }
-                    Step::Unclip => context.pop_clip(),
-                    Step::Fade(opacity) => {
-                        context.push_layer(None, None, Some(*opacity), None, None);
-                    }
-                    Step::Unfade => context.pop_layer(),
-                    Step::Draw(picture) => {
-                        if shown(picture).is_some() {
-                            paint(&mut context, picture, place);
-                        }
-                    }
-                }
-            }
+            self.replay(&mut context, place, |picture| shown(picture).is_some())?;
             context.pop_clip();
             context.flush();
             let mut pixmap = Pixmap::new(width as u16, height as u16);

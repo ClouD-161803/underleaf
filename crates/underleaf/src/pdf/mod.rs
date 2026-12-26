@@ -133,6 +133,11 @@ pub enum FigureKind {
 pub struct Document(Arc<engine::Handle>);
 
 impl Document {
+    #[cfg(test)]
+    pub(crate) fn heavy(&self) -> usize {
+        self.0.heavy()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::from_bytes(std::fs::read(path)?)
     }

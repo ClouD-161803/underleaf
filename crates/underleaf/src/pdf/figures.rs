@@ -10,6 +10,14 @@ use hayro::kurbo::{BezPath, PathEl, Point, Rect, Shape};
 const NEAR: f64 = 8.0;
 const LABEL: f64 = 6.0;
 const THIN: f64 = 1.5;
+const LONG: usize = 40;
+const BODY: usize = 8;
+const SHEETS: [(f64, f64); 4] = [
+    (612.0, 792.0),
+    (595.3, 841.9),
+    (272.1, 362.8),
+    (255.1, 453.5),
+];
 
 #[derive(Clone, Copy)]
 struct Cluster {
@@ -32,6 +40,9 @@ pub(super) struct Sketch {
     clusters: Vec<Cluster>,
     rules: Vec<Rect>,
     glyphs: Vec<Rect>,
+    alone: bool,
+    line: usize,
+    lines: usize,
 }
 
 fn near(a: Rect, b: Rect, distance: f64) -> bool {
@@ -68,7 +79,7 @@ fn straight(path: &BezPath) -> bool {
 }
 
 impl Sketch {
-    pub fn new(width: f32, height: f32) -> Self {
+    pub fn new(width: f32, height: f32, alone: bool) -> Self {
         Self {
             images: Recorder::default(),
             page: Rect::new(0.0, 0.0, width as f64, height as f64),
@@ -77,6 +88,9 @@ impl Sketch {
             clusters: Vec::new(),
             rules: Vec::new(),
             glyphs: Vec::new(),
+            alone,
+            line: 0,
+            lines: 0,
         }
     }
 
@@ -138,12 +152,40 @@ impl Sketch {
         });
     }
 
+    fn glyph(&mut self, rect: Rect) {
+        let follows = self.glyphs.last().is_some_and(|last| {
+            (last.y1 - rect.y1).abs() < 0.1 * rect.height()
+                && rect.x0 > last.x0
+                && rect.x0 - last.x0 < 4.0 * rect.width()
+        });
+        self.line = if follows { self.line + 1 } else { 1 };
+        self.lines += usize::from(self.line == LONG);
+        self.glyphs.push(rect);
+    }
+
+    fn is_figure(&self) -> bool {
+        let (width, height) = (self.page.width(), self.page.height());
+        let (short, long) = (width.min(height), width.max(height));
+        let sheet = SHEETS
+            .iter()
+            .any(|(a, b)| (a - short).abs() < 1.0 && (b - long).abs() < 1.0);
+        self.alone && !sheet && self.lines < BODY
+    }
+
     pub fn finish(mut self) -> Vec<Figure> {
         let mut found: Vec<Cluster> = std::mem::take(&mut self.clusters)
             .into_iter()
             .filter(|c| c.raster > 0.0 || c.marks > 0 || c.boxes > 3)
             .filter(|c| c.rect.width() > 12.0 && c.rect.height() > 12.0)
             .collect();
+        if self.is_figure() && !found.is_empty() {
+            found = vec![Cluster {
+                rect: self.page,
+                marks: 1,
+                boxes: 0,
+                raster: found.iter().map(|c| c.raster).sum(),
+            }];
+        }
         for cluster in &mut found {
             let seed = cluster.rect;
             for rule in &self.rules {
@@ -247,7 +289,7 @@ impl<'a> Device<'a> for Sketch {
             let transform = props.transform * glyph.transform();
             let rect = transform.transform_rect_bbox(Rect::new(0.0, 0.0, 500.0, 700.0));
             if let Some(rect) = self.visible(rect) {
-                self.glyphs.push(rect);
+                self.glyph(rect);
             }
         }
     }

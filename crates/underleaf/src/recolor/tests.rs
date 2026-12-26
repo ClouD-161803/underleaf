@@ -1,13 +1,15 @@
 use super::color::{PaletteMap, fast_cbrt, rgb_to_oklab};
+use super::images::{Alpha, target};
 use super::{Images, Recorder, darken};
 use crate::page::Rect;
-use crate::pdf::tests::{PAGES, assemble, paper, pdfs, stream};
+use crate::pdf::tests::{assemble, paper, pdfs, stream};
 use crate::pdf::{Bitmap, Document, Figure, FigureKind, Palette, RenderRequest, Theme};
 use hayro::hayro_interpret::FillRule;
 use hayro::kurbo::{self, Affine, BezPath};
-use hayro::vello_cpu::{PixelMetadata, Pixmap};
+use hayro::vello_cpu::{PixelMetadata, Pixmap, RenderContext};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 const MOCHA_BG: [u8; 3] = [0x1e, 0x1e, 0x2e];
@@ -84,7 +86,14 @@ fn grayscale_ramp_is_monotonic_and_smooth() {
 
 #[test]
 fn colored_antialiased_edge_is_smooth_without_halo() {
-    let inks = [[0, 0, 153], [0, 90, 90], [180, 30, 30]];
+    let inks = [
+        [0, 0, 153],
+        [0, 90, 90],
+        [180, 30, 30],
+        [253, 231, 37],
+        [255, 127, 14],
+        [0, 255, 255],
+    ];
     for ink in inks {
         let mut prev_l = rgb_to_oklab(recolor_rgb([255, 255, 255], MOCHA_BG, MOCHA_FG))[0];
         for step in 1..=20 {
@@ -160,6 +169,24 @@ fn text_contrast_ratio_is_preserved() {
 }
 
 #[test]
+fn a_bright_color_is_read_on_the_dark_page() {
+    for ink in [
+        [253, 231, 37],
+        [255, 127, 14],
+        [230, 159, 0],
+        [255, 255, 0],
+        [0, 255, 255],
+    ] {
+        let contrast = contrast_ratio(recolor_rgb(ink, MOCHA_BG, MOCHA_FG), MOCHA_BG);
+        assert!(contrast >= 3.0, "{ink:?} {contrast:.2}");
+    }
+    for fill in [[255, 249, 242], [230, 240, 250], [255, 250, 220]] {
+        let contrast = contrast_ratio(recolor_rgb(fill, MOCHA_BG, MOCHA_FG), MOCHA_BG);
+        assert!(contrast < 1.3, "{fill:?} {contrast:.2}");
+    }
+}
+
+#[test]
 fn fast_cbrt_matches_std_cbrt() {
     for i in 0..=10000 {
         let x = i as f32 / 10000.0;
@@ -196,18 +223,37 @@ fn photo(extra: &str) -> String {
     image(4, 4, extra, &data)
 }
 
-fn document(content: &str, objects: &[String], extra: &str) -> Document {
+fn file(
+    content: &str,
+    objects: &[String],
+    extra: &str,
+    size: (u32, u32),
+    pages: usize,
+) -> Document {
     let names: String = (0..objects.len())
         .map(|i| format!("/X{i} {} 0 R ", i + 5))
         .collect();
+    let (width, height) = size;
     let page = format!(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] {extra} /Contents 4 0 R \
-         /Resources << /XObject << {names}>> /ExtGState << /G0 << /ca 0.4 >> >> >> >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] {extra} /Contents 4 0 R \
+         /Resources << /XObject << {names}>> \
+         /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /ExtGState << /G0 << /ca 0.4 >> \
+         /G1 << /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >> >> >> >>"
     );
+    let more: String = (1..pages)
+        .map(|i| format!(" {} 0 R", objects.len() + 4 + i))
+        .collect();
+    let tree = format!("<< /Type /Pages /Kids [3 0 R{more}] /Count {pages} >>");
     let content = stream(content);
-    let mut all = vec!["<< /Type /Catalog /Pages 2 0 R >>", PAGES, &page, &content];
+    let mut all = vec!["<< /Type /Catalog /Pages 2 0 R >>", &tree, &page, &content];
     all.extend(objects.iter().map(String::as_str));
+    all.extend((1..pages).map(|_| page.as_str()));
     Document::from_bytes(assemble(&all)).unwrap()
+}
+
+fn document(content: &str, objects: &[String], extra: &str) -> Document {
+    file(content, objects, extra, (400, 400), 2)
 }
 
 fn mocha(switched: &[usize]) -> Theme {
@@ -274,13 +320,20 @@ fn a_picture_is_kept_as_on_dark_paper() {
     let holes: Vec<u8> = (0..64 * 64)
         .map(|i| if (i / 5 + i / 320) % 2 == 0 { 0 } else { 255 })
         .collect();
+    let smooth: Vec<u8> = (0..64 * 64)
+        .map(|i| (4 * (i % 64)).min(4 * (i / 64)) as u8)
+        .collect();
     let plain = "q 200.4 0 0 150.7 100.3 100.2 cm /X0 Do Q ";
-    let small = "q 25 0 0 20 100 100 cm /X0 Do Q ";
+    let small = "q 23 0 0 20 100 100 cm /X0 Do Q ";
     let turned = "q 141.4 141.4 -80.2 80.2 180.3 60.1 cm /X0 Do Q ";
     let round = format!("q {CIRCLE} 200 0 0 200 100 100 cm /X0 Do Q ");
     let trim = "q 110.3 100 150.4 90.6 re W n 200 0 0 200 100 100 cm /X0 Do Q ";
     let faded = "q /G0 gs 200 0 0 200 100 100 cm /X0 Do Q ";
-    let cases: [(&str, &str, &[u8], &str, u8); 14] = [
+    let mixed = "q 200 0 0 20 100 100 cm /X0 Do Q ";
+    let often: String = (0..6)
+        .map(|i| format!("q 60 0 0 60 {} {} cm /X0 Do Q ", 100 + 20 * i, 100 + 10 * i))
+        .collect();
+    let cases: [(&str, &str, &[u8], &str, u8); 16] = [
         ("plain", plain, &[], "", 0),
         ("turned", turned, &[], "", 0),
         ("round", &round, &[], "", 2),
@@ -301,6 +354,8 @@ fn a_picture_is_kept_as_on_dark_paper() {
         ("small", small, &fine, "", 6),
         ("small holes", small, &holes, "", 6),
         ("fine", plain, &fine, "", 2),
+        ("mixed", mixed, &smooth, "", 3),
+        ("often", &often, &soft, "", 3),
     ];
     let mut wrong = Vec::new();
     for (name, content, alpha, extra, limit) in cases {
@@ -325,6 +380,132 @@ fn a_picture_is_kept_as_on_dark_paper() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_mask_is_not_made_larger() {
+    let at = |x: f64, y: f64| Affine::scale_non_uniform(x, y);
+    assert_eq!(target(2000, 32000, at(20.0, 0.99)), (2000, 31680));
+    assert_eq!(target(100, 10000, at(500.0, 0.99)), (100, 9900));
+    assert_eq!(target(10000, 100, at(0.5, 300.0)), (5000, 100));
+    assert_eq!(target(64, 64, at(0.0, f64::INFINITY)), (1, 64));
+    assert_eq!(target(64, 64, at(f64::NAN, 2.0)), (64, 64));
+}
+
+fn mask(side: u32) -> Arc<Alpha> {
+    Arc::new(Alpha {
+        data: vec![90; 64 * 64],
+        width: side,
+        height: side,
+        smooth: false,
+    })
+}
+
+fn mask_bytes(masks: &[Arc<Alpha>], draws: usize) -> Option<usize> {
+    let mut recorder = Recorder::default();
+    for draw in 0..draws {
+        let place = Affine::translate(((draw % 40) as f64, (draw / 40) as f64));
+        recorder.draw_mask(&masks[draw % masks.len()], place);
+    }
+    let mut context = RenderContext::new(100, 100);
+    let images = recorder.finish();
+    let built = images.replay(&mut context, Affine::IDENTITY, |_| true)?;
+    Some(built.bytes)
+}
+
+#[test]
+fn a_mask_is_built_once_for_its_draws() {
+    assert_eq!(mask_bytes(&[mask(64)], 1000), Some(64 * 64 * 4));
+    assert_eq!(mask_bytes(&[mask(64), mask(64)], 10), Some(2 * 64 * 64 * 4));
+}
+
+#[test]
+fn the_masks_of_a_page_are_bounded() {
+    assert_eq!(mask_bytes(&[mask(8200)], 1), None);
+}
+
+#[test]
+fn a_document_keeps_the_images_of_few_pages() {
+    let shown = file(
+        "q 200 0 0 120 100 60 cm /X0 Do Q",
+        &[photo("")],
+        "",
+        (400, 400),
+        20,
+    );
+    let first = shot(&shown, 0, 1.0, None, mocha(&[]));
+    for page in 1..20 {
+        shot(&shown, page, 1.0, None, mocha(&[]));
+        assert!(shown.heavy() <= 6, "{page} {}", shown.heavy());
+    }
+    for page in 0..20 {
+        assert_eq!(shown.figures(page).wait().unwrap().len(), 1);
+    }
+    let again = shot(&shown, 0, 1.0, None, mocha(&[]));
+    assert_eq!(first.bgra, again.bgra);
+}
+
+#[test]
+fn a_figure_file_is_one_figure() {
+    let bar = "q 8 0 0 120 350 60 cm /X0 Do Q ";
+    let few = format!("{PLOT} q 60 0 0 120 270 60 cm /X0 Do Q {bar}");
+    let many = format!("q 160 0 0 360 10 20 cm /X0 Do Q q 160 0 0 360 185 20 cm /X0 Do Q {bar}");
+    for (content, kind) in [(&few, FigureKind::Vector), (&many, FigureKind::Raster)] {
+        let alone = file(content, &[photo("")], "", (400, 400), 1);
+        let figures = alone.figures(0).wait().unwrap();
+        let page = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 400.0,
+            y1: 400.0,
+        };
+        assert_eq!(*figures, [Figure { rect: page, kind }]);
+        let light = shot(&alone, 0, 1.0, None, Theme::Light);
+        let dark = colors(&shot(&alone, 0, 1.0, None, mocha(&[])));
+        if kind == FigureKind::Vector {
+            assert_eq!(dark, recolored(&light));
+        }
+        assert!(
+            document(content, &[photo("")], "")
+                .figures(0)
+                .wait()
+                .unwrap()
+                .len()
+                > 1
+        );
+        assert!(
+            file(content, &[photo("")], "", (612, 792), 1)
+                .figures(0)
+                .wait()
+                .unwrap()
+                .len()
+                > 1
+        );
+    }
+    let line = "Body text of a page with a plot and a photo in it, line by line";
+    let mut text = format!("{few} BT /F 6 Tf 10 180 Td 7 TL ");
+    for _ in 0..10 {
+        let _ = write!(text, "({line}) Tj T* ");
+    }
+    text.push_str("ET");
+    let page = file(&text, &[photo("")], "", (400, 400), 1);
+    assert_eq!(page.text(0).wait().unwrap().lines.len(), 10);
+    assert!(page.figures(0).wait().unwrap().len() > 1);
+}
+
+#[test]
+fn the_mask_of_a_group_is_ignored() {
+    let form = "<< /Type /XObject /Subtype /Form /BBox [0 0 400 400] \
+        /Group << /S /Transparency /CS /DeviceGray >> /Length 27 >>\nstream\n1 g 100 100 100 200 re f   \nendstream";
+    let content = "q /G1 gs 200 0 0 200 100 100 cm /X0 Do Q";
+    let shown = document(content, &[photo(""), form.into()], "");
+    let light = colors(&shot(&shown, 0, 1.0, None, Theme::Light));
+    let dark = colors(&shot(&shown, 0, 1.0, None, mocha(&[])));
+    let (seen, hidden, outside) = (200 * 400 + 150, 200 * 400 + 250, 200 * 400 + 350);
+    assert_ne!(light[seen], [255; 3]);
+    assert_eq!(dark[seen], light[seen]);
+    assert_eq!((light[hidden], dark[hidden]), ([255; 3], [255; 3]));
+    assert_eq!(dark[outside], MOCHA_BG);
 }
 
 #[test]
@@ -482,6 +663,11 @@ fn strange_images_do_not_stop_the_page() {
             let dark = shot(&shown, 0, 1.5, clip, mocha(&switched));
             let light = shot(&shown, 0, 1.5, clip, Theme::Light);
             assert_eq!((dark.width, dark.height), (light.width, light.height));
+            if clip.is_none() {
+                for (light, dark) in colors(&light).iter().zip(colors(&dark)) {
+                    assert!(*light != [255; 3] || dark == MOCHA_BG, "{content}");
+                }
+            }
         }
     }
 }
@@ -516,9 +702,47 @@ fn zigzag(points: usize) -> BezPath {
     path
 }
 
+fn corners(images: &Images, figures: &[Figure], switched: &[usize]) -> [[u8; 3]; 2] {
+    let mut bitmap = Bitmap {
+        width: 4,
+        height: 1,
+        bgra: vec![255; 16],
+        rect: Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 4.0,
+            y1: 1.0,
+        },
+    };
+    let Theme::Dark(palette) = mocha(switched) else {
+        unreachable!()
+    };
+    let page = kurbo::Rect::new(0.0, 0.0, 4.0, 1.0);
+    darken(
+        &mut bitmap,
+        Affine::IDENTITY,
+        page,
+        images,
+        figures,
+        &palette,
+    );
+    [colors(&bitmap)[0], colors(&bitmap)[3]]
+}
+
 #[test]
-fn a_page_with_too_many_clips_is_returned_light() {
+fn a_page_over_the_limits_is_light_when_its_images_are_kept() {
     let path = zigzag(1 << 17);
+    let light = [255; 3];
+    let half = |kind| Figure {
+        rect: Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 1.0,
+        },
+        kind,
+    };
+    let (vector, raster) = ([half(FigureKind::Vector)], [half(FigureKind::Raster)]);
     let mut recorder = Recorder::default();
     for _ in 0..100 {
         recorder.clip_path(&path, FillRule::NonZero);
@@ -526,44 +750,61 @@ fn a_page_with_too_many_clips_is_returned_light() {
         recorder.unfade();
         recorder.unclip();
     }
-    let light = Bitmap {
-        width: 2,
-        height: 2,
-        bgra: vec![255; 16],
-        rect: Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 2.0,
-            y1: 2.0,
-        },
+    recorder.draw_mask(&mask(64), Affine::translate((9.0, 9.0)));
+    assert_eq!(corners(&recorder.finish(), &raster, &[]), [MOCHA_BG; 2]);
+    let curves = |recorder: &mut Recorder| {
+        for _ in 0..9 {
+            recorder.clip_path(&path, FillRule::NonZero);
+        }
     };
-    let after = |images: &Images, kind: FigureKind| {
-        let mut bitmap = light.clone();
-        let Theme::Dark(palette) = mocha(&[]) else {
-            unreachable!()
-        };
-        darken(
-            &mut bitmap,
-            Affine::IDENTITY,
-            kurbo::Rect::new(0.0, 0.0, 2.0, 2.0),
-            images,
-            &[Figure {
-                rect: light.rect,
-                kind,
-            }],
-            &palette,
-        );
-        colors(&bitmap)[0]
+    let steps = |recorder: &mut Recorder| {
+        for _ in 0..=1 << 18 {
+            recorder.clip_rect(&kurbo::Rect::new(0.0, 0.0, 9.0, 9.0));
+        }
     };
-    let images = recorder.finish();
-    assert_eq!(after(&images, FigureKind::Raster), MOCHA_BG);
-    let mut recorder = Recorder::default();
-    for _ in 0..9 {
-        recorder.clip_path(&path, FillRule::NonZero);
+    let fills: [&dyn Fn(&mut Recorder); 2] = [&curves, &steps];
+    for fill in fills {
+        let mut recorder = Recorder::default();
+        fill(&mut recorder);
+        let plain = recorder.finish();
+        assert_eq!(corners(&plain, &[], &[]), [MOCHA_BG; 2]);
+        assert_eq!(corners(&plain, &vector, &[]), [MOCHA_BG; 2]);
+        assert_eq!(corners(&plain, &vector, &[0]), [light, MOCHA_BG]);
+        let mut recorder = Recorder::default();
+        fill(&mut recorder);
+        recorder.draw_mask(&mask(64), Affine::IDENTITY);
+        let images = recorder.finish();
+        assert_eq!(corners(&images, &[], &[]), [light; 2]);
+        assert_eq!(corners(&images, &raster, &[]), [light; 2]);
+        assert_eq!(corners(&images, &raster, &[0]), [MOCHA_BG; 2]);
+        assert_eq!(corners(&images, &vector, &[]), [MOCHA_BG; 2]);
+        assert_eq!(corners(&images, &vector, &[0]), [light, MOCHA_BG]);
     }
-    let images = recorder.finish();
-    assert_eq!(after(&images, FigureKind::Raster), [255; 3]);
-    assert_eq!(after(&images, FigureKind::Vector), MOCHA_BG);
+}
+
+#[test]
+fn a_bitmap_of_a_wrong_size_is_not_touched() {
+    let Theme::Dark(palette) = mocha(&[]) else {
+        unreachable!()
+    };
+    let rect = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 1.0,
+        y1: 1.0,
+    };
+    for (width, height, bytes) in [(0, 0, 0), (0, 3, 0), (3, 0, 8), (2, 2, 15), (2, 2, 20)] {
+        let mut bitmap = Bitmap {
+            width,
+            height,
+            bgra: vec![255; bytes],
+            rect,
+        };
+        let page = kurbo::Rect::new(0.0, 0.0, 1.0, 1.0);
+        let images = Images::default();
+        darken(&mut bitmap, Affine::IDENTITY, page, &images, &[], &palette);
+        assert_eq!(bitmap.bgra, vec![255; bytes]);
+    }
 }
 
 #[test]
