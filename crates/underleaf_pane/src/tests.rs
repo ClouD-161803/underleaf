@@ -336,26 +336,24 @@ fn go_to(editor: &Entity<Editor>, row: u32, cx: &mut VisualTestContext) {
     });
 }
 
-async fn jump_in_the_first_build<'a>(
-    folder: &Folder,
-    cx: &'a mut TestAppContext,
-) -> (
-    Entity<Workspace>,
-    Entity<Editor>,
-    Entity<PdfView>,
-    &'a mut VisualTestContext,
-) {
-    let project = real_project(folder, cx).await;
-    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
-    go_to(&editor, 22, cx);
-    cx.dispatch_action(Jump);
-    let mut view = None;
-    wait(cx, |cx| {
-        view = workspace.read_with(cx, |workspace, cx| workspace.item_of_type::<PdfView>(cx));
-        view.is_some()
-    })
-    .await;
-    (workspace, editor, view.unwrap(), cx)
+fn jump_in_the_first_build(
+    workspace: &Entity<Workspace>,
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+) -> (Entity<PdfView>, Entity<Paper>) {
+    go_to(editor, 22, cx);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.dispatch_action(Box::new(Jump), cx));
+    let view = loop {
+        let view = workspace.read_with(cx, |workspace, cx| workspace.item_of_type::<PdfView>(cx));
+        if let Some(view) = view {
+            break view;
+        }
+        assert!(cx.executor().tick());
+    };
+    let paper = view.read_with(cx, |view, _| view.paper().clone());
+    assert!(paper.read_with(cx, |paper, _| paper.pdf().is_none()));
+    (view, paper)
 }
 
 async fn end_of_build(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
@@ -374,9 +372,9 @@ async fn end_of_build(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
 #[gpui::test]
 async fn a_late_jump_does_not_interrupt_typing(cx: &mut TestAppContext) {
     let folder = Folder::new();
-    let (workspace, editor, view, cx) = jump_in_the_first_build(&folder, cx).await;
-    let paper = view.read_with(cx, |view, _| view.paper().clone());
-    assert!(paper.read_with(cx, |paper, _| paper.pdf().is_none()));
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
     go_to(&editor, 5, cx);
     end_of_build(&paper, cx).await;
     workspace.read_with(cx, |workspace, cx| {
@@ -391,10 +389,13 @@ async fn a_late_jump_does_not_reach_another_paper(cx: &mut TestAppContext) {
     let other = folder.root().with_file_name("other.tex");
     let text = "\\documentclass{article}\n\\begin{document}\nTides.\n\\end{document}\n";
     std::fs::write(&other, text).unwrap();
-    let (workspace, _, view, cx) = jump_in_the_first_build(&folder, cx).await;
-    let paper = view.read_with(cx, |view, _| view.paper().clone());
-    assert!(paper.read_with(cx, |paper, _| paper.pdf().is_none()));
-    let editor = open(&workspace, &other, cx).await;
+    let project = real_project(&folder, cx).await;
+    let (workspace, other, cx) = open_source(project, &other, cx).await;
+    let editor = open(&workspace, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&other, true, true, window, cx)
+    });
     wait(cx, |cx| {
         view.read_with(cx, |view, _| *view.paper() != paper)
     })
@@ -403,7 +404,7 @@ async fn a_late_jump_does_not_reach_another_paper(cx: &mut TestAppContext) {
     let shown = view.read_with(cx, |view, _| view.paper().clone());
     end_of_build(&shown, cx).await;
     workspace.read_with(cx, |workspace, cx| {
-        assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor));
+        assert_eq!(workspace.active_item_as::<Editor>(cx), Some(other));
     });
     view.read_with(cx, |view, _| assert!(view.caret_text().is_none()));
 }
