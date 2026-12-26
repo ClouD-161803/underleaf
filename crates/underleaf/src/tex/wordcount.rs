@@ -300,14 +300,14 @@ fn find_begin_document(text: &str) -> Option<usize> {
             b'%' => i = skip_to_eol(bytes, i),
             b'\\' => {
                 let (name, after) = read_command_name(bytes, i);
-                if name == "begin" {
-                    if let Some((env, end)) = read_brace_content(text, after) {
-                        if env.trim() == "document" {
-                            return Some(end);
-                        }
-                        i = end;
-                        continue;
+                if name == "begin"
+                    && let Some((env, end)) = read_brace_content(text, after)
+                {
+                    if env.trim() == "document" {
+                        return Some(end);
                     }
+                    i = end;
+                    continue;
                 }
                 i = after;
             }
@@ -341,17 +341,17 @@ fn skip_env_body(text: &str, start: usize, env_name: &str, verbatim: bool) -> us
                         i = end;
                         continue;
                     }
-                } else if name == "end" {
-                    if let Some((env, end)) = read_brace_content(text, after) {
-                        if env.trim() == env_name {
-                            depth -= 1;
-                            if depth == 0 {
-                                return end;
-                            }
+                } else if name == "end"
+                    && let Some((env, end)) = read_brace_content(text, after)
+                {
+                    if env.trim() == env_name {
+                        depth -= 1;
+                        if depth == 0 {
+                            return end;
                         }
-                        i = end;
-                        continue;
                     }
+                    i = end;
+                    continue;
                 }
                 i = after;
             }

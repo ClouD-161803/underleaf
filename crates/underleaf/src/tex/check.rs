@@ -122,30 +122,30 @@ fn count_remaining_ends(lines: &[(&str, &str)]) -> HashMap<String, usize> {
                         i = end;
                         continue;
                     }
-                    if name == "begin" {
-                        if let Some((env, _, _, end)) = parse_simple_brace_arg(line, after) {
-                            let env = env.trim();
-                            if is_verbatim_env(env) {
-                                let needle = format!("\\end{{{env}}}");
-                                if let Some(rel) = line[end..].find(&needle) {
-                                    *counts.entry(env.to_string()).or_insert(0) += 1;
-                                    i = end + rel + needle.len();
-                                } else {
-                                    verbatim_env = Some(env.to_string());
-                                    break;
-                                }
-                                continue;
+                    if name == "begin"
+                        && let Some((env, _, _, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        let env = env.trim();
+                        if is_verbatim_env(env) {
+                            let needle = format!("\\end{{{env}}}");
+                            if let Some(rel) = line[end..].find(&needle) {
+                                *counts.entry(env.to_string()).or_insert(0) += 1;
+                                i = end + rel + needle.len();
+                            } else {
+                                verbatim_env = Some(env.to_string());
+                                break;
                             }
-                            i = end;
                             continue;
                         }
+                        i = end;
+                        continue;
                     }
-                    if name == "end" {
-                        if let Some((env, _, _, end)) = parse_simple_brace_arg(line, after) {
-                            *counts.entry(env.trim().to_string()).or_insert(0) += 1;
-                            i = end;
-                            continue;
-                        }
+                    if name == "end"
+                        && let Some((env, _, _, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        *counts.entry(env.trim().to_string()).or_insert(0) += 1;
+                        i = end;
+                        continue;
                     }
                     i = after;
                 }
@@ -183,10 +183,10 @@ fn scan_file_internal(file: &Path, text: &str) -> FileScanResult {
                 if let Some(c) = remaining_ends.get_mut(env_name) {
                     *c = c.saturating_sub(1);
                 }
-                if let Some(top) = env_stack.last() {
-                    if top.name == *env_name {
-                        env_stack.pop();
-                    }
+                if let Some(top) = env_stack.last()
+                    && top.name == *env_name
+                {
+                    env_stack.pop();
                 }
                 verbatim_env = None;
                 i = end_pos;
@@ -239,135 +239,133 @@ fn scan_file_internal(file: &Path, text: &str) -> FileScanResult {
                         i = after;
                         continue;
                     }
-                    if name == "begin" {
-                        if let Some((env, _, _, end)) = parse_simple_brace_arg(line, after) {
-                            let env_trimmed = env.trim();
-                            if !env_trimmed.contains('#') {
-                                let start_col = utf16_col(line, i);
-                                let end_col = utf16_col(line, end);
-                                env_stack.push(OpenEnv {
-                                    name: env_trimmed.to_string(),
-                                    line: line_no,
-                                    start: start_col,
-                                    end: end_col,
-                                });
-                                if is_verbatim_env(env_trimmed) {
-                                    let needle = format!("\\end{{{env_trimmed}}}");
-                                    if let Some(rel) = line[end..].find(&needle) {
-                                        if let Some(c) = remaining_ends.get_mut(env_trimmed) {
-                                            *c = c.saturating_sub(1);
-                                        }
-                                        env_stack.pop();
-                                        i = end + rel + needle.len();
-                                        continue;
-                                    } else {
-                                        verbatim_env = Some(env_trimmed.to_string());
-                                        break;
+                    if name == "begin"
+                        && let Some((env, _, _, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        let env_trimmed = env.trim();
+                        if !env_trimmed.contains('#') {
+                            let start_col = utf16_col(line, i);
+                            let end_col = utf16_col(line, end);
+                            env_stack.push(OpenEnv {
+                                name: env_trimmed.to_string(),
+                                line: line_no,
+                                start: start_col,
+                                end: end_col,
+                            });
+                            if is_verbatim_env(env_trimmed) {
+                                let needle = format!("\\end{{{env_trimmed}}}");
+                                if let Some(rel) = line[end..].find(&needle) {
+                                    if let Some(c) = remaining_ends.get_mut(env_trimmed) {
+                                        *c = c.saturating_sub(1);
                                     }
+                                    env_stack.pop();
+                                    i = end + rel + needle.len();
+                                    continue;
+                                } else {
+                                    verbatim_env = Some(env_trimmed.to_string());
+                                    break;
                                 }
                             }
-                            i = end;
-                            continue;
                         }
+                        i = end;
+                        continue;
                     }
-                    if name == "end" {
-                        if let Some((env, _, _, end)) = parse_simple_brace_arg(line, after) {
-                            let env_trimmed = env.trim();
-                            if let Some(c) = remaining_ends.get_mut(env_trimmed) {
-                                *c = c.saturating_sub(1);
-                            }
-                            if !env_trimmed.contains('#') {
-                                let start_col = utf16_col(line, i);
-                                let end_col = utf16_col(line, end);
-                                if let Some(top) = env_stack.last() {
-                                    if top.name == env_trimmed {
-                                        env_stack.pop();
-                                    } else if let Some(pos) =
-                                        env_stack.iter().rposition(|e| e.name == env_trimmed)
-                                    {
-                                        for unclosed in env_stack.drain(pos + 1..) {
-                                            findings.push(Finding {
-                                                file: file.to_path_buf(),
-                                                line: unclosed.line,
-                                                start: unclosed.start,
-                                                end: unclosed.end,
-                                                kind: FindingKind::Unbalanced,
-                                                message: format!(
-                                                    "Unclosed \\begin{{{}}}",
-                                                    unclosed.name
-                                                ),
-                                            });
-                                        }
-                                        env_stack.pop();
-                                    } else {
-                                        let top_name = top.name.clone();
-                                        let top_line = top.line;
-                                        let top_remaining =
-                                            remaining_ends.get(&top_name).copied().unwrap_or(0);
+                    if name == "end"
+                        && let Some((env, _, _, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        let env_trimmed = env.trim();
+                        if let Some(c) = remaining_ends.get_mut(env_trimmed) {
+                            *c = c.saturating_sub(1);
+                        }
+                        if !env_trimmed.contains('#') {
+                            let start_col = utf16_col(line, i);
+                            let end_col = utf16_col(line, end);
+                            if let Some(top) = env_stack.last() {
+                                if top.name == env_trimmed {
+                                    env_stack.pop();
+                                } else if let Some(pos) =
+                                    env_stack.iter().rposition(|e| e.name == env_trimmed)
+                                {
+                                    for unclosed in env_stack.drain(pos + 1..) {
                                         findings.push(Finding {
                                             file: file.to_path_buf(),
-                                            line: line_no,
-                                            start: start_col,
-                                            end: end_col,
+                                            line: unclosed.line,
+                                            start: unclosed.start,
+                                            end: unclosed.end,
                                             kind: FindingKind::Unbalanced,
                                             message: format!(
-                                                "\\begin{{{top_name}}} on line {top_line} ended by \\end{{{env_trimmed}}}"
+                                                "Unclosed \\begin{{{}}}",
+                                                unclosed.name
                                             ),
                                         });
-                                        if top_remaining == 0 {
-                                            env_stack.pop();
-                                        }
                                     }
+                                    env_stack.pop();
                                 } else {
+                                    let top_name = top.name.clone();
+                                    let top_line = top.line;
+                                    let top_remaining =
+                                        remaining_ends.get(&top_name).copied().unwrap_or(0);
                                     findings.push(Finding {
                                         file: file.to_path_buf(),
                                         line: line_no,
                                         start: start_col,
                                         end: end_col,
                                         kind: FindingKind::Unbalanced,
-                                        message: format!("Unmatched \\end{{{env_trimmed}}}"),
+                                        message: format!(
+                                            "\\begin{{{top_name}}} on line {top_line} ended by \\end{{{env_trimmed}}}"
+                                        ),
                                     });
+                                    if top_remaining == 0 {
+                                        env_stack.pop();
+                                    }
                                 }
-                                if env_trimmed == "document" {
-                                    ended_document = true;
-                                    break;
-                                }
-                            }
-                            i = end;
-                            continue;
-                        }
-                    }
-                    if name == "label" {
-                        if let Some((key, inner_start, inner_end, end)) =
-                            parse_simple_brace_arg(line, after)
-                        {
-                            let trimmed = key.trim();
-                            if !trimmed.is_empty() && !trimmed.contains('#') {
-                                let lead = key.len() - key.trim_start().len();
-                                let trail = key.len() - key.trim_end().len();
-                                let ks = inner_start + lead;
-                                let ke = inner_end.saturating_sub(trail);
-                                labels.push(LabelOccurrence {
+                            } else {
+                                findings.push(Finding {
                                     file: file.to_path_buf(),
                                     line: line_no,
-                                    start: utf16_col(line, ks),
-                                    end: utf16_col(line, ke),
-                                    key: trimmed.to_string(),
+                                    start: start_col,
+                                    end: end_col,
+                                    kind: FindingKind::Unbalanced,
+                                    message: format!("Unmatched \\end{{{env_trimmed}}}"),
                                 });
                             }
-                            i = end;
-                            continue;
-                        }
-                    }
-                    if name == "input" || name == "include" {
-                        if let Some((arg, _, _, end)) = parse_simple_brace_arg(line, after) {
-                            let target = arg.trim();
-                            if !target.is_empty() && !target.contains('#') {
-                                inputs.push(target.to_string());
+                            if env_trimmed == "document" {
+                                ended_document = true;
+                                break;
                             }
-                            i = end;
-                            continue;
                         }
+                        i = end;
+                        continue;
+                    }
+                    if name == "label"
+                        && let Some((key, inner_start, inner_end, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        let trimmed = key.trim();
+                        if !trimmed.is_empty() && !trimmed.contains('#') {
+                            let lead = key.len() - key.trim_start().len();
+                            let trail = key.len() - key.trim_end().len();
+                            let ks = inner_start + lead;
+                            let ke = inner_end.saturating_sub(trail);
+                            labels.push(LabelOccurrence {
+                                file: file.to_path_buf(),
+                                line: line_no,
+                                start: utf16_col(line, ks),
+                                end: utf16_col(line, ke),
+                                key: trimmed.to_string(),
+                            });
+                        }
+                        i = end;
+                        continue;
+                    }
+                    if name == "input" || name == "include"
+                        && let Some((arg, _, _, end)) = parse_simple_brace_arg(line, after)
+                    {
+                        let target = arg.trim();
+                        if !target.is_empty() && !target.contains('#') {
+                            inputs.push(target.to_string());
+                        }
+                        i = end;
+                        continue;
                     }
                     i = after;
                 }
@@ -597,10 +595,10 @@ pub fn find_key_column(line: &str, kind: KeyKind, key: &str) -> Option<(u32, u32
                         let p = skip_ws(bytes, after);
                         if p < bytes.len() && bytes[p] == b'[' {
                             let end = skip_options(bytes, p);
-                            if end > p + 1 && bytes[end - 1] == b']' {
-                                if let Some(span) = find_key_in_comma_list(line, p + 1, end - 1, key) {
-                                    return Some(span);
-                                }
+                            if end > p + 1 && bytes[end - 1] == b']'
+                                && let Some(span) = find_key_in_comma_list(line, p + 1, end - 1, key)
+                            {
+                                return Some(span);
                             }
                             i = end;
                             continue;

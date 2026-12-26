@@ -233,7 +233,7 @@ fn git_diff_rules_coauthor_untracked_no_history_and_symlink() {
         "\\documentclass{article}\n",
         "\\begin{document}\n",
         "Coauthor line with Section \\ref{a} and e.g. space   \n",
-        "My new line with Section~\\ref{a}, i.e.\\ test, and \\dots\n",
+        "My new line with Section~\\ref{a}, i.e.\\ test, and \\dots{}\n",
         "Another coauthor line with ...\n",
         "\\end{document}\n",
     );
@@ -503,8 +503,8 @@ fn find_key_column_handles_refs_cites_labels_utf16_and_comments() {
     let cite_doc = std::fs::read_to_string(broken.join("undefined-cite/main.tex")).unwrap();
     let cite_line = cite_doc.lines().nth(6).unwrap();
     let span = find_key_column(cite_line, KeyKind::Citation, "missing2026").unwrap();
-    assert_eq!(span, (59, 70));
-    assert_eq!(&cite_line[59..70], "missing2026");
+    assert_eq!(span, (61, 72));
+    assert_eq!(&cite_line[61..72], "missing2026");
 
     let multi = "See \\citep[note,][p.~2]{alpha, beta, gamma} and \\hyperref[sec:r1]{Eq} and \\cref{a,b}.";
     assert_eq!(find_key_column(multi, KeyKind::Citation, "beta"), Some((31, 35)));
