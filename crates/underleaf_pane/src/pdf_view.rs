@@ -376,8 +376,7 @@ impl PdfView {
                 self.waiting = Some((page, waiting));
                 self.request_text(page, cx);
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
+            CommandOutcome::OpenUri(_) | CommandOutcome::NeedLinks(_) => {}
         }
         self.place_changed(cx);
         cx.notify();
