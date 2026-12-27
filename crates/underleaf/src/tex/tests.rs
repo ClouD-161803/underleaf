@@ -166,12 +166,12 @@ fn fix_protected_regions_and_edge_cases() {
         "Comma form (e.g., alpha) and already (e.g.\\ beta) and cap E.g.\\ gamma and I.e.\\ delta.\n",
         "Trailing after abbrev e.g.\n",
         "Four dots .... stay, three \\dots{} change, prefix worde.g. stays.\n",
-        "Comment % Section \\ref{a} e.g. x ...   \n",
+        "Comment % Section \\ref{a} e.g. x ...\n",
         "Path \\includegraphics[width=1cm]{../figs/.../plot.pdf} and \\href{https://ex.org/...}{Section~\\ref{a}}.\n",
     );
     let res = fix_all(src);
     assert_eq!(res.text, expected);
-    assert_eq!(res.fixes, 6);
+    assert_eq!(res.fixes, 7);
     assert_eq!(fix_all(&res.text).fixes, 0);
 }
 

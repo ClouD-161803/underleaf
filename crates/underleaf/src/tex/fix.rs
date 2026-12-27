@@ -119,7 +119,7 @@ fn fix_line(line: &str, scan: &LineScan, text_follows: bool) -> (String, usize) 
     if scan.whole_line_verbatim {
         return (line.to_string(), 0);
     }
-    let kept = if scan.comment_start.is_some() { line } else { line.trim_end_matches(BLANK) };
+    let kept = line.trim_end_matches(BLANK);
     let mut fixes = usize::from(kept.len() < line.len());
     let bytes = kept.as_bytes();
     let mut out = String::with_capacity(kept.len() + 16);
