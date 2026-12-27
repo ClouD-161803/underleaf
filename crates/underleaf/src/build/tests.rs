@@ -302,6 +302,7 @@ fn unclosed_environment_group_and_document() {
         ("\\documentclass{article}\n\\begin{document}\na\n", 2),
         ("\\documentclass{article}\n\\begin{document}\na}\n\\end{document}\n", 3),
         ("\\documentclass{article}\n\\begin{document}\n$a_1\n\nb\n\\end{document}\n", 3),
+        ("\\documentclass{article}\n\\begin{document}\n\\nope\na\n", 2),
     ];
     let mut wrong = Vec::new();
     for (text, line) in cases {

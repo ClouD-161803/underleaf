@@ -249,14 +249,18 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         let context: Vec<&str> = lines[index + 1..].iter().take(12).copied().collect();
         let mut text = message.to_string();
         if message.starts_with("Emergency stop") {
-            if let Some(last) = raws.last_mut() {
+            let reason = context.iter().find_map(|line| line.strip_prefix("*** ("));
+            let lost = reason.is_some_and(|reason| reason.contains("no legal \\end found"));
+            if let Some(last) = raws.last_mut()
+                && (last.file.is_none() || !lost)
+            {
                 if last.file.is_none() {
                     last.file = file;
                     last.line = number;
                 }
                 continue;
             }
-            if let Some(reason) = context.iter().find_map(|line| line.strip_prefix("*** (")) {
+            if let Some(reason) = reason {
                 text = reason.trim_end_matches(')').to_string();
             }
         }
