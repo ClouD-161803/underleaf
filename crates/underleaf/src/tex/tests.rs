@@ -928,6 +928,13 @@ fn environments_that_a_paper_makes_verbatim_are_left_alone() {
 }
 
 #[test]
+fn the_parameter_text_of_a_definition_stays() {
+    let text = "\\def\\tide#1...#2{#1}\n\\gdef\\surge...{a}\n\\long\\edef \\moon#1...{#1}\n";
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("\\def\\tide{a ... b}\n").text, "\\def\\tide{a \\dots{} b}\n");
+}
+
+#[test]
 fn dots_between_numbers_stay() {
     let text = "\\includepdf[pages=1...5]{a.pdf} or 1...5\n";
     assert_eq!(fix_all(text).text, text);

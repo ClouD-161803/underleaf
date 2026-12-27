@@ -437,6 +437,12 @@ fn scan_command(line: &str, start: usize, state: &mut ScanState, scan: &mut Line
         "[" => scan.set_math(state, start, Some(Math::Display)),
         "]" => scan.set_math(state, start, None),
         "foreach" | "pgfplotsforeachungrouped" => state.awaiting_in = true,
+        "def" | "gdef" | "edef" | "xdef" => {
+            let (_, defined) = read_command_name(bytes, skip_ws(bytes, after));
+            let end = line[defined..].find('{').map_or(line.len(), |at| defined + at);
+            scan.protect(start, end);
+            return end;
+        }
         "begin" | "end" => {
             let Some((env, end)) = environment(line, after) else { return after };
             if name == "begin" && state.is_verbatim(env) {
