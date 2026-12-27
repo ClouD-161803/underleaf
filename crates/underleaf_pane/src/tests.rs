@@ -2615,7 +2615,7 @@ async fn a_hidden_pane_prepares_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn a_save_during_a_prepare_shows_its_page_when_it_lands(cx: &mut TestAppContext) {
+async fn a_save_during_a_prepare_builds_at_once_and_shows_its_page_when_it_lands(cx: &mut TestAppContext) {
     for formatted in [false, true] {
         let folder = Folder::new();
         let (_, editor, _, paper, cx) = editing(&folder, cx).await;
@@ -2627,11 +2627,47 @@ async fn a_save_during_a_prepare_shows_its_page_when_it_lands(cx: &mut TestAppCo
         let text = editor.read_with(cx, |editor, cx| editor.text(cx));
         let text = if formatted { text.replacen("Tides We", "Tides  We", 1) } else { text };
         std::fs::write(&root, text).unwrap();
+        let (builds, glimpses) = paper.read_with(cx, |paper, _| (paper.builds(), paper.glimpses()));
         paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+        let started = paper.read_with(cx, |paper, _| (paper.builds(), paper.glimpses()));
+        assert_eq!(started, (builds + 1, glimpses));
         rebuilt(&paper, cx).await;
         let shown = shown.borrow();
         let (glimpse, _, words) = &shown[0];
-        assert!(glimpse, "{formatted} {shown:?}");
+        assert_eq!(*glimpse, !formatted, "{shown:?}");
         assert!(words.contains("TidesWepresent"), "{formatted} {words}");
     }
+}
+
+fn signal(folder: &Folder, signal: &str) {
+    let found = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(folder.cache.path().file_name().unwrap())
+        .output()
+        .unwrap();
+    for pid in String::from_utf8_lossy(&found.stdout).lines() {
+        std::process::Command::new("kill").args([signal, pid]).status().unwrap();
+    }
+}
+
+#[gpui::test]
+async fn a_prepare_that_lands_after_the_exact_build_changes_nothing(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    signal(&folder, "-STOP");
+    paper.update(cx, |paper, cx| paper.save_key(cx));
+    assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
+    let root = folder.root();
+    std::fs::write(&root, editor.read_with(cx, |editor, cx| editor.text(cx))).unwrap();
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    rebuilt(&paper, cx).await;
+    let shown = loads(&paper, cx);
+    let revision = paper.read_with(cx, |paper, _| paper.revision());
+    signal(&folder, "-CONT");
+    wait(cx, |cx| paper.read_with(cx, |paper, _| !paper.is_preparing())).await;
+    cx.run_until_parked();
+    assert!(shown.borrow().is_empty(), "{:?}", shown.borrow());
+    let now = paper.read_with(cx, |paper, _| (paper.shows_glimpse(), paper.revision()));
+    assert_eq!(now, (false, revision));
 }

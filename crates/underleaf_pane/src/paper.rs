@@ -61,12 +61,12 @@ fn engine(target: &Target, options: Options, texts: &Texts) -> Option<Engine> {
     Some(Engine { standby, options })
 }
 
-struct Waking {
+struct Job {
     cancel: Cancel,
     _task: Task<()>,
 }
 
-impl Drop for Waking {
+impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
@@ -204,15 +204,15 @@ pub struct Paper {
     pdf: Option<Pdf>,
     early: Option<Pdf>,
     standby: Option<Engine>,
-    waking: Option<Waking>,
+    waking: Option<Job>,
     settling: Option<Task<()>>,
     edited: Vec<PathBuf>,
     editors: Vec<(WeakEntity<Editor>, PathBuf)>,
     prepared: Option<Prepared>,
     pause: Option<Task<()>>,
-    preparing: Option<(Texts, Task<()>)>,
+    preparing: Option<(Texts, Job)>,
     keyed: Option<Keyed>,
-    deferred: Option<(Vec<PathBuf>, bool)>,
+    builds: usize,
     #[cfg(test)]
     glimpses: usize,
     bars: Bars,
@@ -317,6 +317,7 @@ impl Paper {
         cx.on_app_quit(|this, cx| {
             this.cancel.cancel();
             this.waking = None;
+            this.preparing = None;
             cx.background_executor().timer(STOP)
         })
         .detach();
@@ -334,7 +335,7 @@ impl Paper {
             pause: None,
             preparing: None,
             keyed: None,
-            deferred: None,
+            builds: 0,
             #[cfg(test)]
             glimpses: 0,
             bars: Bars::new(),
@@ -434,6 +435,11 @@ impl Paper {
     #[cfg(test)]
     pub fn has_prepared(&self) -> bool {
         self.prepared.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn builds(&self) -> usize {
+        self.builds
     }
 
     #[cfg(test)]
@@ -577,23 +583,21 @@ impl Paper {
         });
         let served = keyed.as_ref().filter(|keyed| keyed.shown || flying);
         let matched = !saved.is_empty() && served.is_some_and(|keyed| written(&keyed.texts));
-        if flying && !saved.is_empty() {
-            let waiting = |keyed: Keyed| Keyed { _expire: Task::ready(()), ..keyed };
-            self.keyed = keyed.filter(|_| matched).map(waiting);
-            self.started = Some(SystemTime::now());
-            self.deferred = Some((saved, matched));
-            self.set_state(BuildState::Building, cx);
-            return;
+        let beside = flying && matched;
+        self.run(saved, matched, beside, cx);
+        if beside {
+            self.keyed = keyed.map(|keyed| Keyed { _expire: Task::ready(()), ..keyed });
         }
-        self.run(saved, matched, cx);
     }
 
-    fn run(&mut self, saved: Vec<PathBuf>, matched: bool, cx: &mut Context<Self>) {
+    fn run(&mut self, saved: Vec<PathBuf>, matched: bool, beside: bool, cx: &mut Context<Self>) {
         self.started = Some(SystemTime::now());
-        self.preparing = None;
+        if !beside {
+            self.preparing = None;
+        }
         self.pause = None;
-        self.deferred = None;
         self.keyed = None;
+        self.builds += 1;
         discard(self.prepared.take(), cx);
         self.fault = None;
         self.cancel.cancel();
@@ -734,7 +738,7 @@ impl Paper {
             })
             .ok();
         });
-        self.waking = Some(Waking { cancel, _task: task });
+        self.waking = Some(Job { cancel, _task: task });
     }
 
     fn keep(&mut self, next: Option<Engine>, cx: &mut Context<Self>) {
@@ -797,9 +801,10 @@ impl Paper {
         {
             self.glimpses += 1;
         }
-        let (target, options, cancel) = (self.target.clone(), self.options, self.cancel.clone());
-        let given = texts.clone();
+        let (target, options, cancel) = (self.target.clone(), self.options, Cancel::default());
+        let (given, stop, builds) = (texts.clone(), cancel.clone(), self.builds);
         let task = guarded(cx, move || {
+            let cancel = stop;
             let glimpse = shield::run(|| standby.glimpse_of(&given, &cancel)).flatten();
             let early = glimpse.filter(|_| !cancel.cancelled());
             let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
@@ -809,29 +814,41 @@ impl Paper {
         let made = texts.clone();
         let landing = cx.spawn(async move |this, cx| {
             let (early, next) = task.await.unwrap_or((None, None));
-            this.update(cx, |this, cx| this.landed(made, early, next, cx)).ok();
+            this.update(cx, |this, cx| this.landed(made, builds, early, next, cx)).ok();
         });
-        self.preparing = Some((texts, landing));
+        self.preparing = Some((texts, Job { cancel, _task: landing }));
     }
 
-    fn landed(&mut self, texts: Texts, early: Option<Early>, next: Option<Engine>, cx: &mut Context<Self>) {
+    fn landed(
+        &mut self,
+        texts: Texts,
+        builds: usize,
+        early: Option<Early>,
+        next: Option<Engine>,
+        cx: &mut Context<Self>,
+    ) {
         self.preparing = None;
-        self.keep(next, cx);
-        self.waking = None;
+        let fresh = builds == self.builds;
+        let building = self.state == BuildState::Building;
+        let keyed = self.keyed.as_mut().filter(|keyed| keyed.texts == texts && (fresh || building));
+        let wanted = keyed.map(|keyed| keyed.shown = true).is_some();
+        if fresh {
+            self.keep(next, cx);
+            self.waking = None;
+        } else {
+            discard(next, cx);
+        }
+        let early = early.filter(|_| fresh || wanted);
         if let Some(pdf) = early.and_then(|early| self.join(early, cx)) {
-            let keyed = self.keyed.as_mut().filter(|keyed| keyed.texts == texts);
-            if keyed.map(|keyed| keyed.shown = true).is_some() {
+            if wanted {
                 self.show(pdf.clone(), cx);
             }
-            if texts == self.texts(cx) {
+            if fresh && texts == self.texts(cx) {
                 discard(self.prepared.replace(Prepared { texts, pdf }), cx);
                 cx.emit(PaperEvent::Prepared);
             }
         }
-        match self.deferred.take() {
-            Some((saved, matched)) => self.run(saved, matched, cx),
-            None => self.resume(cx),
-        }
+        self.resume(cx);
     }
 
     pub fn save_key(&mut self, cx: &mut Context<Self>) {
@@ -915,6 +932,7 @@ impl Paper {
             cx.emit(PaperEvent::Message(text::IN_PLACE.into()));
         }
         self.outcome = Some(outcome);
+        self.keyed = None;
         self.publish_findings(cx);
         let loaded = pdf.is_some();
         if let Some(pdf) = pdf {
