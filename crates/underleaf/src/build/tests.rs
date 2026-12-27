@@ -1113,3 +1113,10 @@ fn only_an_error_of_a_file_read_again_is_swept() {
     assert!(!read_log(&folder, &hook).generated);
     assert!(read_log(&folder, &stale).generated);
 }
+
+#[test]
+fn a_root_named_copy_keeps_its_transcript() {
+    let folder = Folder::with(&[("p/copy.tex", PLAIN), ("p/latexmkrc", "$pdflatex = 'false';\n")]);
+    let outcome = run(&folder.target("p/copy.tex"));
+    assert!(!outcome.ok && outcome.log.is_file(), "{outcome:?}");
+}

@@ -495,7 +495,7 @@ fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error>
         folder: copy.clone(),
         out: copy.clone(),
         force: false,
-        transcript: job.home.join("copy.txt"),
+        transcript: job.home.join("trial"),
         ..job.clone()
     };
     let passed = run(&trial, cancel);
