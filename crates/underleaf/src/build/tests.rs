@@ -1158,3 +1158,20 @@ fn a_figure_beside_a_paper_built_in_place_is_a_source() {
     std::fs::write(folder.path("p/diagram.pdf"), bytes).unwrap();
     assert!(target.stale());
 }
+
+#[test]
+fn draft_keeps_the_commands_of_the_paper() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let marker = folder.path("marker");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "$pdflatex = 'internal mark %O %S';\nsub mark {{ open(my $f, '>', '{}'); print $f \"@_\"; close $f; return system('pdflatex', @_); }}\n",
+            marker.display()
+        ),
+    );
+    let draft = Options { draft: true, ..Options::default() };
+    let outcome = folder.target("p/main.tex").build(&draft, &Cancel::default()).unwrap();
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(std::fs::read_to_string(marker).unwrap().contains("\\PassOptionsToPackage{draft}{graphicx}"));
+}

@@ -21,6 +21,7 @@ unshift @ARGV, "-outdir=$ENV{UNDERLEAF_OUT}", "-auxdir=$ENV{UNDERLEAF_OUT}";
 push @ARGV, '-pvc-', '-pv-', '-p-';
 "#;
 const DRAFT: &str = r"\PassOptionsToPackage{draft}{graphicx}\PassOptionsToPackage{draft}{graphics}";
+const PRETEX: &str = "s/%S/%P/g for $pdflatex, $lualatex, $xelatex;";
 const GENERATED: &[&str] = &[
     "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
     "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
@@ -250,7 +251,7 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
         command.arg("-halt-on-error");
     }
     if job.options.draft {
-        command.arg(format!("-usepretex={DRAFT}"));
+        command.arg(format!("-pretex={DRAFT}")).args(["-e", PRETEX]);
     }
     if job.force {
         command.arg("-g");
