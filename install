@@ -67,7 +67,7 @@ stage_folder() {
 swap() {
   local new=$1 old=$2
   trap '' INT TERM HUP
-  [[ ! -e $app ]] || mv $app $old || fail "macOS did not allow $app to be moved. Allow your terminal app in System Settings > Privacy & Security > App Management and run the command again. The build is kept, hence the next run is fast."
+  [[ ! -e $app ]] || mv $app $old || fail "macOS did not allow $app to be moved. Allow your terminal app in System Settings > Privacy & Security > App Management and run the command again.${${restore:#1}:+ The build is kept, hence the next run is fast.}"
   if ! mv $new $app; then
     [[ -e $old ]] || fail "The new app could not be moved to $app. Check permissions and run the command again."
     if ! mv $old $app; then
