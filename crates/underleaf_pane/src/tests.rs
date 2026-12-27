@@ -21,7 +21,10 @@ use underleaf::{
     page::{Glyph, PageText},
     synctex::Position,
 };
-use workspace::{AppState, MultiWorkspace, Workspace, item::Item as _};
+use workspace::{
+    AppState, MultiWorkspace, Workspace,
+    item::{Item as _, SaveOptions},
+};
 
 use crate::{
     FitPage, FitText, Jump, Recompile, ShowPaper, ToggleFollow, ToggleWindow,
@@ -251,6 +254,7 @@ fn a_page_is_drawn_in_the_pane() {
                 PdfView::new(
                     paper.clone(),
                     None,
+                    gpui::WeakEntity::new_invalid(),
                     gpui::WeakEntity::new_invalid(),
                     window,
                     cx,
@@ -733,6 +737,25 @@ async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
     wait(cx, |cx| shown(cx) == (true, true)).await;
     rest(cx);
     assert_eq!(shown(cx), (true, true));
+
+    let new = figure.with_file_name("new.tex");
+    std::fs::write(&new, "").unwrap();
+    let editor = open(&workspace, &new, cx).await;
+    rest(cx);
+    editor.update_in(cx, |editor, window, cx| {
+        let text = "\\begin{tikzpicture}\\draw (0,0) -- (1,1);\\end{tikzpicture}\n";
+        editor.insert(text, window, cx)
+    });
+    rest(cx);
+    assert!(!shown(cx).0);
+    editor
+        .update_in(cx, |editor, window, cx| {
+            let project = workspace.read(cx).project().clone();
+            editor.save(SaveOptions::default(), project, window, cx)
+        })
+        .await
+        .unwrap();
+    wait(cx, |cx| shown(cx) == (true, true)).await;
 }
 
 #[gpui::test]
@@ -772,11 +795,11 @@ fn show(
     cx: &mut TestAppContext,
 ) -> (Entity<Paper>, Entity<PdfView>, VisualTestContext) {
     let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
-    paper.update(cx, |paper, cx| paper.attach(project, cx));
     let window = cx.add_window(|window, cx| {
         PdfView::new(
             paper.clone(),
             None,
+            project.downgrade(),
             gpui::WeakEntity::new_invalid(),
             window,
             cx,
@@ -974,7 +997,7 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
             (paper.state(), paper.pdf().map_or(0, |pdf| pdf.revision))
         })
     };
-    let errors = |cx: &mut VisualTestContext| {
+    let errors = |project: &Entity<Project>, cx: &mut VisualTestContext| {
         project.read_with(cx, |project, cx| {
             project.diagnostic_summary(false, cx).error_count
         })
@@ -984,7 +1007,7 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     let text = std::fs::read_to_string(&root).unwrap();
     std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
     wait(cx, |cx| state(cx) == (BuildState::Ready, 2)).await;
-    assert_eq!(errors(cx), 0);
+    assert_eq!(errors(&project, cx), 0);
     let position = Position {
         line: text.lines().position(|line| line == "\\maketitle").unwrap() as u32,
         column: 3,
@@ -1001,18 +1024,24 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     std::fs::write(&root, text.replace("\\maketitle", "\\maketitl")).unwrap();
     wait(cx, |cx| state(cx).0 == BuildState::Failed).await;
     assert_eq!(state(cx), (BuildState::Failed, 2));
-    assert!(errors(cx) > 0);
+    assert!(errors(&project, cx) > 0);
+    let fs = RealFs::new(None, cx.executor());
+    let other = Project::test(fs, [root.parent().unwrap()], cx).await;
+    let (same, second, mut apart) = show(&folder, &other, cx);
+    assert_eq!(same, paper);
+    drop(same);
+    assert!(errors(&other, cx) > 0);
+    drop(second);
+    apart.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(errors(&other, cx), 0);
+    assert!(errors(&project, cx) > 0);
     view.read_with(cx, |view, _| assert!(view.viewport().page_count() > 1));
     drop(view);
     drop(paper);
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
-    assert_eq!(
-        project.read_with(cx, |project, cx| project
-            .diagnostic_summary(false, cx)
-            .error_count),
-        0
-    );
+    assert_eq!(errors(&project, cx), 0);
 }
 
 #[gpui::test]
@@ -1037,15 +1066,7 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
             .and_then(|item| item.text())
             .unwrap_or_default()
     };
-    let at_the_end = |cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, _| {
-            let last = view.viewport().page_count() - 1;
-            view.current_page() == Some(last) && view.caret_text().is_some()
-        })
-    };
-    cx.simulate_keystrokes("g g v G");
-    wait(cx, at_the_end).await;
-    cx.simulate_keystrokes("y");
+    cx.simulate_keystrokes("g g v G y");
     wait(cx, |cx| copied(cx).contains("Sunrise")).await;
     cx.simulate_keystrokes("g g");
     write("Moonrise");
@@ -1055,12 +1076,57 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
     })
     .await;
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-    cx.simulate_keystrokes("v G");
-    wait(cx, at_the_end).await;
-    cx.simulate_keystrokes("y");
+    cx.simulate_keystrokes("v G y");
     wait(cx, |cx| !copied(cx).is_empty()).await;
     let copied = copied(cx);
     assert!(copied.contains("Moonrise") && !copied.contains("Sunrise"));
+}
+
+#[gpui::test]
+async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+    })
+    .await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    let at = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (text, glyph) = view.caret_text()?;
+            let rest = text.glyphs[glyph..].iter().take(12);
+            let rest: String = rest.map(|glyph| glyph.text.as_str()).collect();
+            Some((view.current_page()?, glyph, rest))
+        })
+    };
+    let title = "Rotating Shallow";
+    cx.simulate_keystrokes("/");
+    cx.simulate_input(title);
+    cx.simulate_keystrokes("enter");
+    wait(cx, |cx| at(cx).is_some()).await;
+    let entry = at(cx).unwrap();
+    assert!(title.replace(' ', "").starts_with(&entry.2.replace(' ', "")));
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+    cx.simulate_keystrokes("n");
+    wait(cx, |cx| at(cx).is_some_and(|at| at != entry)).await;
+    let heading = at(cx).unwrap();
+    assert!(heading.0 > entry.0);
+    assert_eq!(heading.2, entry.2);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(at(cx).as_ref(), Some(&entry));
+    cx.simulate_keystrokes("g d");
+    wait(cx, |cx| at(cx).is_some_and(|at| at != entry)).await;
+    assert_eq!(at(cx).unwrap().0, heading.0);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(at(cx), Some(entry));
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("escape 2 shift-g");
+    wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
 }
 
 #[gpui::test]
@@ -1186,7 +1252,7 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
     git(theirs, &["init", "-q", "-b", "main"]);
     commit(theirs, "coauthor@example.org");
     git(&own, &["init", "-q", "-b", "start"]);
-    git(&own, &["config", "user.email", "own@example.org"]);
+    git(&own, &["config", "user.email", "Own@Example.org"]);
     git(&own, &["remote", "add", "origin", theirs.to_str().unwrap()]);
     git(&own, &["fetch", "-q"]);
     git(&own, &["checkout", "-q", "-f", "-b", "main", "origin/main"]);
@@ -1197,10 +1263,15 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
         std::fs::write(path, text.replace(from, to)).unwrap();
     };
     edit(theirs, "Verify station timestamps", "Compare station timestamps");
+    let end = "gauges.\\label{item:stations} % Study";
+    edit(theirs, "neighboring gauges.", &format!("neighboring {end}"));
+    std::fs::write(theirs.join("sections/extra.tex"), "Extra\n").unwrap();
     commit(theirs, "coauthor@example.org");
     edit(theirs, "Inspect the residual", "Study the residual");
     commit(theirs, "own@example.org");
     git(&own, &["pull", "-q", "--ff-only"]);
+    std::fs::remove_file(own.join("sections/extra.tex")).unwrap();
+    edit(&own, "Long-term", "% Note\n\nLong-term");
     edit(&own, "Solve the least-squares", "Treat the least-squares");
 
     let project = real_project(&folder, cx).await;

@@ -16,14 +16,25 @@ use crate::{
 };
 
 struct Detached {
+    number: usize,
     view: Entity<PdfView>,
     window: Option<AnyWindowHandle>,
 }
 
 #[derive(Default)]
-struct AllDetached(HashMap<EntityId, Detached>);
+struct AllDetached {
+    views: HashMap<EntityId, Detached>,
+    count: usize,
+}
 
 impl Global for AllDetached {}
+
+impl AllDetached {
+    fn has(&self, workspace: EntityId, number: usize) -> bool {
+        let detached = self.views.get(&workspace);
+        detached.is_some_and(|detached| detached.number == number)
+    }
+}
 
 struct PdfWindow {
     view: Entity<PdfView>,
@@ -34,7 +45,7 @@ struct PdfWindow {
 pub fn shown_view(workspace: &Workspace, cx: &App) -> Option<Entity<PdfView>> {
     workspace.item_of_type::<PdfView>(cx).or_else(|| {
         let all = cx.try_global::<AllDetached>()?;
-        let detached = all.0.get(&workspace.weak_handle().entity_id())?;
+        let detached = all.views.get(&workspace.weak_handle().entity_id())?;
         Some(detached.view.clone())
     })
 }
@@ -50,7 +61,7 @@ pub fn reveal(
     }
     let handle = cx
         .try_global::<AllDetached>()
-        .and_then(|all| all.0.get(&cx.entity_id())?.window);
+        .and_then(|all| all.views.get(&cx.entity_id())?.window);
     let Some(handle) = handle else {
         return;
     };
@@ -66,7 +77,8 @@ pub fn reveal(
 }
 
 pub fn close(workspace: EntityId, cx: &mut App) -> Option<Entity<PdfView>> {
-    let detached = cx.default_global::<AllDetached>().0.remove(&workspace)?;
+    let all = cx.default_global::<AllDetached>();
+    let detached = all.views.remove(&workspace)?;
     if let Some(handle) = detached.window {
         cx.defer(move |cx| {
             handle
@@ -92,11 +104,15 @@ pub fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<W
     let Some(pane) = workspace.pane_for(&view) else {
         return;
     };
+    let all = cx.default_global::<AllDetached>();
+    all.count += 1;
+    let number = all.count;
     let detached = Detached {
+        number,
         view: view.clone(),
         window: None,
     };
-    cx.default_global::<AllDetached>().0.insert(id, detached);
+    all.views.insert(id, detached);
     pane.update(cx, |pane, cx| {
         pane.remove_item(view.entity_id(), false, true, window, cx)
     });
@@ -105,30 +121,36 @@ pub fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<W
     let weak = cx.weak_entity();
     let opened = cx.open_window(options, move |window, cx| {
         let handle = window.window_handle();
-        if let Some(detached) = cx.default_global::<AllDetached>().0.get_mut(&id) {
+        let all = cx.default_global::<AllDetached>();
+        if all.has(id, number)
+            && let Some(detached) = all.views.get_mut(&id)
+        {
             detached.window = Some(handle);
         }
         cx.new(|cx| PdfWindow::new(view, main, weak, window, cx))
     });
-    cx.spawn_in(window, async move |workspace, cx| {
+    cx.spawn(async move |workspace, cx| {
         let opened = opened.await;
-        workspace.update_in(cx, |workspace, window, cx| match &opened {
-            Ok(handle) if !cx.default_global::<AllDetached>().0.contains_key(&id) => {
-                let handle = *handle;
-                cx.defer(move |cx| {
-                    handle
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
-                });
+        let kept = cx.update(|cx| cx.default_global::<AllDetached>().has(id, number));
+        match opened {
+            Ok(_) if kept => Ok(()),
+            Ok(handle) => {
+                cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()).ok());
+                Ok(())
             }
-            Ok(_) => {}
-            Err(_) => {
-                if let Some(view) = close(id, cx) {
-                    dock(workspace, &view, window, cx);
+            Err(error) => {
+                if kept {
+                    main.update(cx, |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            if let Some(view) = close(id, cx) {
+                                dock(workspace, &view, window, cx);
+                            }
+                        })
+                    })??;
                 }
+                Err(error)
             }
-        })?;
-        opened.map(|_| ())
+        }
     })
     .detach_and_log_err(cx);
 }
@@ -143,8 +165,12 @@ fn options(view: &Entity<PdfView>, window: &Window, cx: &App) -> WindowOptions {
     let height = display
         .as_ref()
         .map_or(px(1000.0), |display| display.bounds().size.height * 0.85);
+    let widest = display
+        .as_ref()
+        .map_or(px(800.0), |display| display.bounds().size.width * 0.9);
     let display_id = display.map(|display| display.id());
-    let bounds = Bounds::centered(display_id, size(height * 0.8, height), cx);
+    let width = (height * 0.8).min(widest);
+    let bounds = Bounds::centered(display_id, size(width, height), cx);
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(view.read(cx).tab_content_text(0, cx)),
@@ -178,7 +204,7 @@ impl PdfWindow {
         let back = this.relay(crate::toggle_window);
         let workspace = this.workspace.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            let all = &mut cx.default_global::<AllDetached>().0;
+            let all = &mut cx.default_global::<AllDetached>().views;
             if let Some(detached) = all.get_mut(&workspace.entity_id()) {
                 detached.window = None;
             }
