@@ -323,7 +323,7 @@ fn a_page_is_drawn_in_the_pane() {
         let figures = figures.now_or_never().flatten().unwrap();
         names.extend(figures.into_iter().filter_map(|figure| figure.name));
     }
-    assert!(names.contains(&"photo".to_string()), "{names:?}");
+    assert!(names.contains(&"figures/photo".to_string()), "{names:?}");
     assert!(names.contains(&"fig:diagram".to_string()), "{names:?}");
 }
 
@@ -385,11 +385,14 @@ fn a_figure_is_named_by_its_file_or_its_label() {
         \\includegraphics{b}\n\\caption{Two.}\n\\label{fig:two}\n\\end{figure}\n\
         \\includegraphics*{c.png}\n";
     let name = |line| switches::name(source, line);
-    assert_eq!(name(2).as_deref(), Some("wind"));
+    assert_eq!(name(2).as_deref(), Some("plots/wind"));
     assert_eq!(name(4), None);
     assert_eq!(name(8).as_deref(), Some("fig:two"));
     assert_eq!(name(11).as_deref(), Some("c"));
     assert_eq!(name(40), None);
+    let two = "\\includegraphics{results/loss.pdf}\n\\includegraphics{./ablation/loss.pdf}\n";
+    assert_eq!(switches::name(two, 0).as_deref(), Some("results/loss"));
+    assert_eq!(switches::name(two, 1).as_deref(), Some("ablation/loss"));
 }
 
 async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {

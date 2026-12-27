@@ -177,6 +177,7 @@ fn argument(text: &str) -> Option<&str> {
 }
 
 fn stem(file: &str) -> Option<String> {
-    let stem = Path::new(file).file_stem()?;
-    Some(stem.to_string_lossy().into_owned())
+    let file = file.strip_prefix("./").unwrap_or(file);
+    Path::new(file).file_stem()?;
+    Some(Path::new(file).with_extension("").to_string_lossy().into_owned())
 }

@@ -348,7 +348,10 @@ impl Paper {
         let Some(pdf) = self.pdf.clone() else {
             return Task::ready(None);
         };
-        let file = self.target.figure.clone();
+        let folder = self.root().parent().unwrap_or(self.root());
+        let file = self.target.figure.as_ref().map(|file| {
+            file.strip_prefix(folder).unwrap_or(file).to_path_buf()
+        });
         guarded(cx, move || switches::on_page(&pdf, file.as_deref(), page))
     }
 
