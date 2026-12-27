@@ -463,6 +463,7 @@ fn a_short_entry_of_the_contents_leads_to_its_heading() {
         (1, 2, "1 Mud"),
         (1, 3, "Mud."),
         (1, 5, "3 Mud"),
+        (2, 2, "2 Reed 1"),
     ];
     let files = [("main.tex", text), ("main.toc", contents.as_str())];
     let made = made_of("contents", &files, &printed);
@@ -470,6 +471,13 @@ fn a_short_entry_of_the_contents_leads_to_its_heading() {
         let origin = made.sync.inverse(0, &made.page, At::Glyph(glyph), &[]);
         let place = Position { line, column: 10 };
         assert_eq!(origin.unwrap().position, place);
+    }
+    for at in 0..4 {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(30 + at), &[]);
+        let origin = origin.unwrap();
+        let column = 9 + at as u32;
+        assert_eq!(origin.position, Position { line: 3, column });
+        assert_eq!(origin.precision, Precision::Character);
     }
     for (line, glyph) in [(1, 17), (4, 26)] {
         assert_eq!(made.forward(line, 10, None).unwrap().glyph, Some(glyph));
@@ -541,6 +549,164 @@ fn a_short_running_head_leads_to_its_heading() {
         assert_eq!(origin.precision, Precision::Character);
     }
     assert_eq!(made.forward(202, 9, None).unwrap().glyph, Some(24));
+}
+
+#[test]
+fn a_line_of_a_bibliography_leads_to_its_own_entry() {
+    let entry = |key: &str, title: &str| {
+        format!("@book{{{key},\n  title = {{{title}}},\n  month = may\n}}\n\n")
+    };
+    let entries = entry("a", "Mud and reeds") + &entry("b", "Sand and stone");
+    let item =
+        "\\begin{thebibliography}{1}\n\\bibitem{a}\nMud and reeds.\n\\end{thebibliography}\n";
+    let files = [("main.tex", "\\bibliography{refs}\n"), ("main.bbl", item)];
+    let mut made = made_of("entries", &files, &[(2, 3, "[1] Mud and reeds.")]);
+    made.path = made.folder.join("refs.bib");
+    std::fs::write(&made.path, entries).unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    for line in 0..5 {
+        assert_eq!(made.sync.pages(&made.path, line), [0], "{line}");
+        assert_eq!(made.forward(line, 0, None).unwrap().page, 0, "{line}");
+    }
+    for line in 5..10 {
+        assert!(made.sync.pages(&made.path, line).is_empty(), "{line}");
+        assert_eq!(made.forward(line, 0, None), None, "{line}");
+    }
+}
+
+#[test]
+fn only_a_bibliography_written_by_hand_is_a_source() {
+    let text = "\\printbibliography\n";
+    for (name, bibliography, count) in [
+        (
+            "made",
+            "\\entry{a}{book}{}\n\\field{title}{Mud}\n\\endentry\n",
+            1,
+        ),
+        ("written", "\\bibitem{a}\nReed. Mud.\n", 2),
+    ] {
+        let files = [("main.tex", text), ("main.bbl", bibliography)];
+        let made = made_of(name, &files, &[(1, 1, "Mud")]);
+        assert_eq!(made.sync.inputs().len(), count, "{name}");
+    }
+}
+
+#[test]
+fn a_broken_archive_is_refused() {
+    use std::io::Write;
+    let folder = std::env::temp_dir().join(format!("underleaf-synctex-{}-cut", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("main.synctex.gz");
+    let content = "SyncTeX Version:1\nInput:1:main.tex\nContent:\n{1\ng1,1:0,0\n}1\nPostamble:\n";
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(content.as_bytes()).unwrap();
+    let packed = packed.finish().unwrap();
+    std::fs::write(&file, &packed).unwrap();
+    assert!(SyncTex::open(&file).is_ok());
+    for end in 0..packed.len() {
+        std::fs::write(&file, &packed[..end]).unwrap();
+        assert!(matches!(SyncTex::open(&file), Err(Error::Invalid)), "{end}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(matches!(SyncTex::open(&file), Err(Error::Io(_))));
+}
+
+#[test]
+fn a_source_in_another_encoding_keeps_its_letters() {
+    let mut made = made(
+        "latin",
+        "Some \u{e9}lan here.\n",
+        &[(1, "Some \u{e9}lan here.")],
+    );
+    std::fs::write(&made.path, b"Some \xe9lan here.\n").unwrap();
+    made.sync = SyncTex::open(made.folder.join("main.synctex")).unwrap();
+    let origin = made.sync.inverse(0, &made.page, At::Glyph(5), &[]).unwrap();
+    assert_eq!(
+        (origin.position.column, origin.precision),
+        (5, Precision::Character)
+    );
+    for column in 0..20 {
+        assert!(made.forward(0, column, None).is_some(), "{column}");
+    }
+}
+
+#[test]
+fn a_running_head_leads_to_the_short_title() {
+    let filler = "Rain fell over the hills.\n".repeat(200);
+    let text = format!("\\section[Mud]{{The colour of the banks}}\n{filler}Sand and stone.\n");
+    let made = made(
+        "short",
+        &text,
+        &[(202, "2 1 MUD"), (202, "Sand and stone.")],
+    );
+    for at in 0..3 {
+        let origin = made.sync.inverse(0, &made.page, At::Glyph(4 + at), &[]);
+        let column = 9 + at as u32;
+        assert_eq!(origin.unwrap().position, Position { line: 0, column });
+    }
+}
+
+#[test]
+fn a_word_at_the_edge_of_a_column_keeps_its_line() {
+    let mut seed = 11u32;
+    let mut word = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let letter = |at: u32| char::from(b'a' + (seed >> (8 + 3 * at)) as u8 % 26);
+        (0..6).map(letter).collect::<String>()
+    };
+    let lines: Vec<String> = (0..80)
+        .map(|_| (0..5).map(|_| word()).collect::<Vec<_>>().join(" "))
+        .collect();
+    let mut made = made("columns", &(lines.join("\n") + "\n"), &[]);
+    let mut records = String::new();
+    let mut glue = |row: usize, x: f32, y: f32| {
+        let place = |value: f32| (value * 65781.76) as i64;
+        records += &format!("g1,{}:{},{}\n", row + 1, place(x), place(y));
+    };
+    let mut page = PageText::default();
+    for (row, line) in lines.iter().enumerate() {
+        let baseline = 100.0 + 12.0 * (row % 40) as f32;
+        let mut x = 72.0 + 175.0 * (row / 40) as f32;
+        for ch in line.chars() {
+            if ch == ' ' {
+                glue(row, x, baseline);
+            }
+            let rect = Rect {
+                x0: x,
+                y0: baseline - 8.0,
+                x1: x + 5.0,
+                y1: baseline + 2.0,
+            };
+            page.glyphs.push(Glyph {
+                text: ch.to_string(),
+                rect,
+                baseline,
+                size: 10.0,
+                order: page.glyphs.len() as u32,
+            });
+            x += 5.0;
+        }
+        glue(row, x, baseline);
+    }
+    let file = made.folder.join("main.synctex");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace('}', &(records + "}"))).unwrap();
+    made.sync = SyncTex::open(&file).unwrap();
+    let mut glyph = 0;
+    for (row, line) in lines.iter().enumerate() {
+        for (at, ch) in line.chars().enumerate() {
+            let origin = made.sync.inverse(0, &page, At::Glyph(glyph), &[]).unwrap();
+            let place = Position {
+                line: row as u32,
+                column: at as u32,
+            };
+            assert!(
+                ch == ' ' || origin.position == place,
+                "{row} {at} {origin:?}"
+            );
+            glyph += 1;
+        }
+    }
 }
 
 #[test]
@@ -788,10 +954,13 @@ fn papers_return_to_the_same_letter() {
                 };
                 let spot = sync.forward(source, Some(page), |page| pages.get(page).cloned());
                 exact += 1;
-                back += spot.is_some_and(|spot| spot.precision == Precision::Character) as usize;
+                let again = spot.and_then(|spot| {
+                    let at = At::Glyph(spot.glyph?);
+                    sync.inverse(spot.page, pages.get(spot.page)?, at, &[])
+                });
+                back += (again.as_ref() == Some(&origin)) as usize;
             }
         }
-        println!("{name}: {count} boxes, {back} of {exact} letters return");
-        assert!(back * 100 >= exact * 98, "{name}: {back} of {exact}");
+        assert!(back * 100 >= exact * 99, "{name}: {back} of {exact}");
     }
 }

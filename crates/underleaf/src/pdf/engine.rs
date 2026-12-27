@@ -3,8 +3,9 @@ use super::layout::{Raw, layout};
 use super::links::{Destinations, links};
 use super::pending::{Pending, Reply, pending};
 use super::search::Query;
-use super::{Bitmap, Error, Figure, Link, MAX_PIXELS, MAX_SIDE, Match, RenderRequest, Size};
+use super::{Bitmap, Error, Figure, Link, MAX_PIXELS, MAX_SIDE, Match, RenderRequest, Size, Theme};
 use crate::page::{PageText, Rect};
+use crate::recolor::{Images, darken};
 use crate::shield;
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
@@ -19,14 +20,15 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const STACK: usize = 8 << 20;
 const RENDERERS: usize = 2;
 const TAIL: usize = 1024;
 const ROUND: f64 = 1e-3;
+const RECENT: usize = 6;
 
 const SETTINGS: RenderSettings = RenderSettings {
     force_image_interpolation: false,
@@ -48,6 +50,29 @@ struct Pages {
     texts: Slots<PageText>,
     links: Slots<Vec<Link>>,
     figures: Slots<Vec<Figure>>,
+    recent: Recent,
+}
+
+struct Drawing {
+    figures: Arc<Vec<Figure>>,
+    images: Images,
+}
+
+type Slot = Arc<OnceLock<Arc<Drawing>>>;
+
+#[derive(Default)]
+struct Recent(Mutex<VecDeque<(usize, Slot)>>);
+
+impl Recent {
+    fn slot(&self, page: usize) -> Slot {
+        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = pages.iter().position(|(at, _)| *at == page);
+        let slot = found.and_then(|at| pages.remove(at));
+        let (_, slot) = slot.unwrap_or_default();
+        pages.push_front((page, slot.clone()));
+        pages.truncate(RECENT);
+        slot
+    }
 }
 
 fn slots<T>(count: usize) -> Slots<T> {
@@ -91,6 +116,7 @@ impl Handle {
                 texts: slots(sizes.len()),
                 links: slots(sizes.len()),
                 figures: slots(sizes.len()),
+                recent: Recent::default(),
             });
             opened.send(Ok((pdf.clone(), sizes, pages.clone())));
             drop(opened);
@@ -99,8 +125,8 @@ impl Handle {
         let (pdf, sizes, pages) = open.wait()?;
         let queue = Arc::new(Mutex::new(render_queue));
         for _ in 0..RENDERERS {
-            let (pdf, queue) = (pdf.clone(), queue.clone());
-            spawn("pdf-render", move || render_loop(&pdf, &queue))?;
+            let (pdf, pages, queue) = (pdf.clone(), pages.clone(), queue.clone());
+            spawn("pdf-render", move || render_loop(&pdf, &pages, &queue))?;
         }
         Ok(Self {
             sizes,
@@ -110,6 +136,11 @@ impl Handle {
             #[cfg(test)]
             alive: Arc::downgrade(&pdf),
         })
+    }
+
+    #[cfg(test)]
+    pub fn heavy(&self) -> usize {
+        self.pages.recent.0.lock().unwrap().len()
     }
 
     #[cfg(test)]
@@ -174,17 +205,19 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<(), Error> 
     Ok(())
 }
 
-fn render_loop(pdf: &Pdf, queue: &Mutex<Receiver<(RenderRequest, Reply<Bitmap>)>>) {
+fn render_loop(pdf: &Pdf, pages: &Pages, queue: &Mutex<Receiver<(RenderRequest, Reply<Bitmap>)>>) {
     let mut cache = RenderCache::new();
+    let mut walks = InterpreterCache::new();
     let next = || queue.lock().ok()?.recv().ok();
     while let Some((request, reply)) = next() {
         if reply.cancelled() {
             continue;
         }
-        match shield::run(|| render(pdf, &cache, &request)) {
+        match shield::run(|| render(pdf, &cache, pages, &mut walks, &request)) {
             Some(result) => reply.send(result),
             None => {
                 cache = RenderCache::new();
+                walks = InterpreterCache::new();
                 reply.send(Err(Error::Invalid));
             }
         }
@@ -202,7 +235,12 @@ fn read_loop(pdf: &Pdf, pages: &Pages, queue: Receiver<Read>) {
                 reply.send(cached(pdf, &mut reader, &pages.links, page, page_links));
             }
             Read::Figures(page, reply) if !reply.cancelled() => {
-                reply.send(cached(pdf, &mut reader, &pages.figures, page, page_figures));
+                let found = match pages.figures.get(page).and_then(OnceLock::get) {
+                    Some(found) => Ok(found.clone()),
+                    None => drawing(pdf, &mut reader.cache, pages, page)
+                        .map(|found| found.figures.clone()),
+                };
+                reply.send(found);
             }
             Read::Search(query, reply) => {
                 let mut found = Vec::new();
@@ -233,8 +271,8 @@ fn cached<'a, T>(
         return Ok(found.clone());
     }
     let page = pdf.pages().get(index).ok_or(Error::Page)?;
-    match shield::run(|| work(pdf, reader, page)) {
-        Some(found) => Ok(slot.get_or_init(|| Arc::new(found)).clone()),
+    match shield::run(|| slot.get_or_init(|| Arc::new(work(pdf, reader, page)))) {
+        Some(found) => Ok(found.clone()),
         None => {
             *reader = Reader::default();
             Err(Error::Invalid)
@@ -249,11 +287,34 @@ fn page_links<'a>(pdf: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> 
     links(pdf, destinations, page)
 }
 
-fn page_figures<'a>(_: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> Vec<Figure> {
+fn drawing<'a>(
+    pdf: &'a Pdf,
+    cache: &mut InterpreterCache<'a>,
+    pages: &Pages,
+    index: usize,
+) -> Result<Arc<Drawing>, Error> {
+    let page = pdf.pages().get(index).ok_or(Error::Page)?;
+    let slot = pages.recent.slot(index);
+    let work = || Arc::new(sketch(page, cache, pdf.pages().len() == 1));
+    let Some(found) = shield::run(|| slot.get_or_init(work).clone()) else {
+        *cache = InterpreterCache::new();
+        return Err(Error::Invalid);
+    };
+    if let Some(figures) = pages.figures.get(index) {
+        figures.get_or_init(|| found.figures.clone());
+    }
+    Ok(found)
+}
+
+fn sketch<'a>(page: &'a Page<'a>, cache: &InterpreterCache<'a>, alone: bool) -> Drawing {
     let (width, height) = page.render_dimensions();
-    let mut sketch = Sketch::new(width, height);
-    walk(page, &reader.cache, &mut sketch);
-    sketch.finish()
+    let mut sketch = Sketch::new(width, height, alone);
+    walk(page, cache, &mut sketch);
+    let images = std::mem::take(&mut sketch.images).finish();
+    Drawing {
+        figures: Arc::new(sketch.finish()),
+        images,
+    }
 }
 
 fn walk<'a>(page: &'a Page<'a>, cache: &InterpreterCache<'a>, device: &mut impl Device<'a>) {
@@ -305,15 +366,16 @@ fn region(size: (f32, f32), request: &RenderRequest) -> Result<(u32, u32, u32, u
 fn render<'a>(
     pdf: &'a Pdf,
     cache: &RenderCache<'a>,
+    pages: &Pages,
+    walks: &mut InterpreterCache<'a>,
     request: &RenderRequest,
 ) -> Result<Bitmap, Error> {
     let page = pdf.pages().get(request.page).ok_or(Error::Page)?;
     let (x, y, width, height) = region(page.render_dimensions(), request)?;
     let scale = request.scale as f64;
     let mut context = RenderContext::new(width as u16, height as u16);
-    let transform = Affine::translate((-(x as f64), -(y as f64)))
-        * Affine::scale(scale)
-        * page.initial_transform(true).to_kurbo();
+    let place = Affine::translate((-(x as f64), -(y as f64))) * Affine::scale(scale);
+    let transform = place * page.initial_transform(true).to_kurbo();
     render_into(
         page,
         cache,
@@ -339,7 +401,7 @@ fn render<'a>(
         pixel[3] = 255;
     }
     let point = |pixels: u32| pixels as f32 / request.scale;
-    Ok(Bitmap {
+    let mut bitmap = Bitmap {
         width,
         height,
         bgra,
@@ -349,7 +411,21 @@ fn render<'a>(
             x1: point(x + width),
             y1: point(y + height),
         },
-    })
+    };
+    if let Theme::Dark(palette) = &request.theme
+        && let Ok(drawing) = drawing(pdf, walks, pages, request.page)
+    {
+        let (wide, tall) = page.render_dimensions();
+        darken(
+            &mut bitmap,
+            place,
+            kurbo::Rect::new(0.0, 0.0, wide as f64, tall as f64),
+            &drawing.images,
+            &drawing.figures,
+            palette,
+        );
+    }
+    Ok(bitmap)
 }
 
 #[derive(Default)]
@@ -483,9 +559,36 @@ impl<'a> Device<'a> for Collector<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{PAGES, assemble};
+    use super::super::tests::{PAGES, assemble, stream};
     use super::*;
     use std::process::{Command, exit};
+
+    #[test]
+    fn the_bytes_of_the_masks_of_a_page_are_bounded() {
+        let image = |extra: &str| {
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8 /Filter /ASCIIHexDecode {extra} /Length 9 >>\n\
+                 stream\n10203040>\nendstream"
+            )
+        };
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            PAGES,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+             /Resources << /XObject << /X 5 0 R >> >> >>",
+            &stream("q 90 0 0 90 9 9 cm /X Do Q"),
+            &image("/SMask 6 0 R"),
+            &image(""),
+        ]);
+        let pdf = Pdf::new(bytes).unwrap();
+        for (spare, full) in [(4, false), (3, true)] {
+            let mut sketch = Sketch::new(200.0, 200.0, false);
+            sketch.images.spend(spare);
+            walk(&pdf.pages()[0], &InterpreterCache::new(), &mut sketch);
+            assert_eq!(std::mem::take(&mut sketch.images).finish().is_full(), full);
+        }
+    }
 
     #[test]
     fn a_panic_in_the_module_does_not_close_the_editor() {

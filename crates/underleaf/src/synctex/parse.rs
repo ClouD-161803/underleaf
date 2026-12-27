@@ -4,6 +4,9 @@ use std::path::{Component, Path, PathBuf};
 
 use super::Error;
 
+const BYTES: u64 = 128 << 20;
+const ITEMS: usize = 4_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Vertical,
@@ -54,10 +57,14 @@ pub(super) fn read(path: &Path) -> Result<Records, Error> {
     let mut content = Vec::new();
     if bytes.starts_with(&[0x1f, 0x8b]) {
         flate2::read::MultiGzDecoder::new(&bytes[..])
+            .take(BYTES + 1)
             .read_to_end(&mut content)
             .map_err(|_| Error::Invalid)?;
     } else {
         content = bytes;
+    }
+    if content.len() as u64 > BYTES {
+        return Err(Error::Invalid);
     }
     parse(&content)
 }
@@ -163,11 +170,16 @@ pub(super) fn parse(content: &[u8]) -> Result<Records, Error> {
     }
     let scale = unit * magnification / 1000.0 / 65781.76;
     let shift = (offset.0 * unit / 65781.76, offset.1 * unit / 65781.76);
+    let far = 4.0 * i64::MAX as f64 * scale.abs() + shift.0.abs() + shift.1.abs();
+    if !(far as f32).is_finite() {
+        return Err(Error::Invalid);
+    }
     let count = sheets.iter().map(|(page, _)| *page).max().unwrap_or(0);
     let mut pages = vec![Vec::new(); count.min(100_000)];
+    let mut left = ITEMS;
     for (page, items) in &sheets {
         if let Some(records) = page.checked_sub(1).and_then(|page| pages.get_mut(page)) {
-            place(items, &forms, (0, 0), scale, shift, 0, records);
+            place(items, &forms, (0, 0), (scale, shift), 0, &mut left, records);
         }
     }
     Ok(Records { inputs, pages })
@@ -177,12 +189,16 @@ fn place(
     items: &[Item],
     forms: &HashMap<u32, Vec<Item>>,
     origin: (i64, i64),
-    scale: f64,
-    shift: (f64, f64),
+    (scale, shift): (f64, (f64, f64)),
     depth: usize,
+    left: &mut usize,
     records: &mut Vec<Record>,
 ) {
     for item in items {
+        let Some(rest) = left.checked_sub(1) else {
+            return;
+        };
+        *left = rest;
         match item {
             Item::Record(raw) => {
                 let size = |value: i64| (value as f64 * scale) as f32;
@@ -203,7 +219,15 @@ fn place(
                         origin.0.saturating_add(point.0),
                         origin.1.saturating_add(point.1),
                     );
-                    place(items, forms, origin, scale, shift, depth + 1, records);
+                    place(
+                        items,
+                        forms,
+                        origin,
+                        (scale, shift),
+                        depth + 1,
+                        left,
+                        records,
+                    );
                 }
             }
         }
@@ -282,7 +306,8 @@ fn number(bytes: &[u8]) -> Option<i64> {
 }
 
 fn decimal(text: &str) -> Option<f64> {
-    text.trim().parse().ok()
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then_some(value)
 }
 
 pub(super) fn normalize(path: &Path) -> PathBuf {
@@ -304,6 +329,7 @@ pub(super) fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     const FILE: &str = "SyncTeX Version:1\nInput:1:/a/b.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n<7\ng1,2:9223372036854775807,9223372036854775807\nf7:9223372036854775807,-9223372036854775808\n>\n{1\n[1,1:0,0:100,200,300\nf7:9223372036854775807,9223372036854775807\nx1,3:5,=\n]\n}1\nPostamble:\n";
 
@@ -313,6 +339,51 @@ mod tests {
         assert!(records.pages[0].len() > 2);
         for record in &records.pages[0] {
             assert!(record.x.is_finite() && record.y.is_finite());
+        }
+    }
+
+    #[test]
+    fn a_form_that_prints_itself_is_cut() {
+        let form = format!("<7\ng1,1:0,0\n{}>\n", "f7:0,0\n".repeat(9));
+        let sheet = "{1\nf7:0,0\n}1\n";
+        let text = format!("SyncTeX Version:1\nContent:\n{form}{sheet}Postamble:\n");
+        let records = parse(text.as_bytes()).unwrap();
+        let count = records.pages[0].len();
+        assert!((1..=4_000_000).contains(&count), "{count}");
+    }
+
+    #[test]
+    fn a_file_that_unpacks_without_end_is_refused() {
+        let name = format!("underleaf-synctex-{}-bomb.gz", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut packed = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        packed.write_all(b"SyncTeX Version:1\n").unwrap();
+        let block = vec![b'x'; 1 << 20];
+        for _ in 0..128 {
+            packed.write_all(&block).unwrap();
+        }
+        packed.write_all(b"\nPostamble:\n").unwrap();
+        packed.finish().unwrap();
+        let found = read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(found, Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn units_without_a_finite_value_do_not_reach_a_place() {
+        for (from, to) in [
+            ("Magnification:1000", "Magnification:NaN"),
+            ("Unit:1", "Unit:inf"),
+            ("X Offset:0", "X Offset:-inf"),
+        ] {
+            let records = parse(FILE.replace(from, to).as_bytes()).unwrap();
+            for record in &records.pages[0] {
+                assert!(record.x.is_finite() && record.width.is_finite(), "{to}");
+            }
+        }
+        for (from, to) in [("Unit:1", "Unit:1e300"), ("Unit:1", "Unit:1e30")] {
+            assert!(parse(FILE.replace(from, to).as_bytes()).is_err(), "{to}");
         }
     }
 

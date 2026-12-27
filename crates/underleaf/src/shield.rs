@@ -12,14 +12,14 @@ struct Guard;
 
 impl Guard {
     fn new() -> Self {
-        DEPTH.with(|depth| depth.set(depth.get() + 1));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_add(1)));
         Guard
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
@@ -42,7 +42,15 @@ pub fn install(report: impl Fn(&PanicHookInfo) + Send + Sync + 'static) {
 
 pub fn run<T>(work: impl FnOnce() -> T) -> Option<T> {
     let _guard = Guard::new();
-    catch_unwind(AssertUnwindSafe(work)).ok()
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            if let Err(other) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(other);
+            }
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +103,21 @@ mod tests {
         assert_eq!(other.join().unwrap(), None);
         assert_eq!(REPORTS.load(Ordering::SeqCst), 3);
         std::process::exit(0);
+    }
+
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("dropped");
+        }
+    }
+
+    #[test]
+    fn a_panic_whose_value_panics_is_caught() {
+        let caught = catch_unwind(|| run(|| -> u32 { std::panic::panic_any(Bomb) }));
+        assert!(matches!(caught, Ok(None)));
+        assert!(!active());
     }
 
     #[test]

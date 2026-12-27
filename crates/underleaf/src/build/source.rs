@@ -172,26 +172,50 @@ fn step(text: &str, at: usize) -> usize {
     at + first.map_or(1, char::len_utf8) + second.map_or(0, char::len_utf8)
 }
 
-pub fn end_of_false(text: &str, mut at: usize) -> Option<usize> {
-    let mut depth = 1;
+const BRACED: &[&str] = &[
+    "iff", "ifthenelse", "ifdef", "ifundef", "ifcsdef", "ifcsundef", "ifdefmacro", "ifcsmacro", "ifdefparam",
+    "ifcsparam", "ifdefprefix", "ifcsprefix", "ifdefprotected", "ifcsprotected", "ifdefltxprotect", "ifcsltxprotect",
+    "ifdefempty", "ifcsempty", "ifdefvoid", "ifcsvoid", "ifdefequal", "ifcsequal", "ifdefstring", "ifcsstring",
+    "ifdefstrequal", "ifcsstrequal", "ifdefcounter", "ifcscounter", "ifltxcounter", "ifdeflength", "ifcslength",
+    "ifdefdimen", "ifcsdimen", "ifstrequal", "ifstrempty", "ifblank", "ifnumcomp", "ifnumequal", "ifnumgreater",
+    "ifnumless", "ifnumodd", "ifdimcomp", "ifdimequal", "ifdimgreater", "ifdimless", "ifbool", "iftoggle",
+    "ifboolexpr", "ifboolexpe", "ifinlist", "ifinlistcs", "ifrmnum", "ifpatchable", "iflanguage",
+];
+
+pub fn end_of_false(text: &str, start: usize, known: &mut HashMap<usize, Option<usize>>) -> Option<usize> {
+    if let Some(end) = known.get(&start) {
+        return *end;
+    }
+    let mut open = vec![Some(start)];
+    let mut at = start;
     while at < text.len() {
         if text[at..].starts_with('%') {
             at = end_of_line(text, at);
             continue;
         }
         let word = word(&text[at..]);
-        match word {
-            "fi" => depth -= 1,
-            "else" if depth == 1 => depth = 0,
-            "iff" | "ifthenelse" => {}
-            word if word.starts_with("if") => depth += 1,
-            _ => {}
-        }
-        if depth == 0 {
-            return Some(at + 1 + word.len());
-        }
         at = if word.is_empty() { step(text, at) } else { at + 1 + word.len() };
+        let ended = match word {
+            "fi" => open.pop().flatten(),
+            "else" => open.last_mut().and_then(Option::take),
+            "iffalse" => {
+                open.push(Some(at));
+                None
+            }
+            word if word.starts_with("if") && !BRACED.contains(&word) => {
+                open.push(None);
+                None
+            }
+            _ => None,
+        };
+        if let Some(ended) = ended {
+            known.insert(ended, Some(at));
+            if ended == start {
+                return Some(at);
+            }
+        }
     }
+    known.extend(open.into_iter().flatten().map(|open| (open, None)));
     None
 }
 
@@ -204,7 +228,7 @@ fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
         return Some((at + 14, text.len()));
     }
     match word(rest) {
-        "iffalse" => Some((at, end_of_false(text, at + 8).unwrap_or(text.len()))),
+        "iffalse" => Some((at, end_of_false(text, at + 8, &mut HashMap::new()).unwrap_or(text.len()))),
         "verb" => {
             let from = at + 5 + rest[5..].starts_with('*') as usize;
             let mark = text[from..].chars().next()?;

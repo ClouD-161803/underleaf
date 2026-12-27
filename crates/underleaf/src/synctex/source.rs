@@ -6,6 +6,8 @@ use super::symbols::{environment, fold, hidden, symbol};
 
 const DEPTH: usize = 24;
 const ATOMS: usize = 4_000_000;
+const STEPS: usize = 32_000_000;
+const CALL: usize = 1_000_000;
 pub(super) const GROUP: usize = 400;
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +38,7 @@ pub(super) struct Source {
     pub open: Vec<u32>,
     pub close: Vec<u32>,
     pub entries: HashMap<String, (u32, u32)>,
+    pub headings: Vec<(u32, u32)>,
 }
 
 impl Source {
@@ -74,7 +77,7 @@ impl Source {
             Style::Tex => groups(&text, count),
             _ => ((0..count as u32).collect(), (0..count as u32).collect()),
         };
-        Self {
+        let mut source = Self {
             path,
             style,
             text,
@@ -85,7 +88,12 @@ impl Source {
             open,
             close,
             entries,
+            headings: Vec::new(),
+        };
+        if style == Style::Tex {
+            source.find_headings(macros, labels);
         }
+        source
     }
 
     pub fn line_of(&self, offset: u32) -> usize {
@@ -103,12 +111,15 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
-    pub fn headings(&self) -> Vec<(u32, u32)> {
-        let span = Span::file(&self.text);
+    fn find_headings(&mut self, macros: &Macros, labels: &Labels) {
+        let text = self.text.clone();
+        let span = Span::file(&text);
+        let mut scanner = Scanner::new(macros, labels);
+        let count = self.atoms.len();
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(at) = find_command(&self.text, i) {
-            let (name, end) = command(&self.text, at);
+        while let Some(at) = find_command(&text, i) {
+            let (name, end) = command(&text, at);
             i = end;
             if !matches!(
                 name,
@@ -116,19 +127,32 @@ impl Source {
             ) {
                 continue;
             }
-            if let Some((_, title)) = argument(&span, hide(&span, star(&self.text, end), "o")) {
+            let mut end = star(&text, end);
+            if let Some((next, title)) = option(&span, end) {
+                end = next;
+                let start = scanner.atoms.len();
+                scanner.gap = true;
+                scanner.scan(&title);
+                if scanner.atoms.len() > start {
+                    let place = |at: usize| (count + at) as u32;
+                    found.push((place(start), place(scanner.atoms.len())));
+                }
+            }
+            if let Some((_, title)) = argument(&span, end) {
                 let (start, end) = title.range(0, title.text.len());
-                let atom = |offset: u32| self.atoms.partition_point(|atom| atom.start < offset);
+                let atoms = &self.atoms;
+                let atom = |offset: u32| atoms.partition_point(|atom| atom.start < offset);
                 let (start, end) = (atom(start) as u32, atom(end) as u32);
                 if end > start {
                     found.push((start, end));
                 }
             }
         }
-        found
+        self.atoms.append(&mut scanner.atoms);
+        self.headings = found;
     }
 
-    fn line(&self, line: usize) -> &str {
+    pub fn line(&self, line: usize) -> &str {
         let (start, end) = (self.offset(line, 0), self.offset(line, usize::MAX / 2));
         self.text[start as usize..end as usize].trim()
     }
@@ -646,6 +670,8 @@ struct Scanner<'a> {
     picture: Option<usize>,
     braces: usize,
     depth: usize,
+    steps: usize,
+    limit: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -661,6 +687,8 @@ impl<'a> Scanner<'a> {
             picture: None,
             braces: 0,
             depth: 0,
+            steps: 0,
+            limit: 0,
         }
     }
 
@@ -687,7 +715,15 @@ impl<'a> Scanner<'a> {
         });
     }
 
+    fn spend(&mut self, cost: usize) -> bool {
+        self.steps = self.steps.saturating_add(cost);
+        self.depth == 0 || self.steps <= self.limit
+    }
+
     fn emit(&mut self, text: &str, range: (u32, u32)) {
+        if !self.spend(text.len()) {
+            return;
+        }
         for ch in text.chars() {
             if ch.is_whitespace() || ch == '~' {
                 self.gap = true;
@@ -698,6 +734,9 @@ impl<'a> Scanner<'a> {
     }
 
     fn raw(&mut self, span: &Span<'a>) {
+        if !self.spend(span.text.len()) {
+            return;
+        }
         for (i, ch) in span.text.char_indices() {
             if ch.is_whitespace() {
                 self.gap = true;
@@ -708,8 +747,15 @@ impl<'a> Scanner<'a> {
     }
 
     fn nested(&mut self, span: &Span<'a>) {
+        if self.depth == 0 {
+            self.limit = STEPS.min(self.steps.saturating_add(CALL));
+        }
         if self.depth < DEPTH {
             self.depth += 1;
+            if !self.spend(16 + span.text.len()) {
+                self.depth -= 1;
+                return;
+            }
             let braces = self.braces;
             self.braces += 1;
             self.scan(span);
@@ -957,6 +1003,15 @@ impl<'a> Scanner<'a> {
                     return rest;
                 };
                 let math = std::mem::take(&mut self.math);
+                self.nested(&body);
+                self.math = math;
+                return next;
+            }
+            "ensuremath" => {
+                let Some((next, body)) = argument(span, end) else {
+                    return end;
+                };
+                let math = std::mem::replace(&mut self.math, true);
                 self.nested(&body);
                 self.math = math;
                 return next;
@@ -1241,6 +1296,7 @@ impl<'a> Scanner<'a> {
                     let macros = self.macros;
                     let mut scanner = Scanner::new(macros, labels);
                     scanner.depth = DEPTH;
+                    scanner.limit = CALL;
                     scanner.scan(&Span::file(text));
                     for atom in scanner.atoms {
                         self.push(atom.ch, range);
@@ -1407,7 +1463,6 @@ fn is_math(name: &str) -> bool {
             | "math"
             | "alignat"
             | "flalign"
-            | "subequations"
             | "dmath"
     )
 }
@@ -1545,6 +1600,40 @@ mod tests {
             "see(3),[7,12,]"
         );
         assert_eq!(scan("\\label{x}\\textcolor{red}{a}\\hspace{1em}b").1, "ab");
+    }
+
+    #[test]
+    fn math_starts_and_ends_where_tex_does() {
+        assert_eq!(scan("\\ensuremath{x_i^2} a_b").1, "x2iab");
+        let text = "\\begin{subequations}Let $x_i^2$ be.\\begin{equation}y_i^2\\end{equation}\\end{subequations}";
+        let source = scan(text).0;
+        let set = |math: bool| {
+            let atoms = source.atoms.iter().filter(|atom| atom.math == math);
+            atoms.map(|atom| atom.ch).collect::<String>()
+        };
+        assert_eq!(
+            (set(false).as_str(), set(true).as_str()),
+            ("letbe.", "x2iy2i")
+        );
+    }
+
+    #[test]
+    fn a_macro_that_grows_without_end_is_cut() {
+        let names: Vec<String> = ('a'..='n').map(|name| format!("z{name}")).collect();
+        let mut text: String = names
+            .windows(2)
+            .map(|pair| {
+                let next = &pair[1];
+                format!(
+                    "\\newcommand{{\\{}}}{{\\{next}\\{next}\\{next}}}\n",
+                    pair[0]
+                )
+            })
+            .collect();
+        text += "\\newcommand{\\zn}{x}\n\\za \\emph{after}";
+        let out = scan(&text).1;
+        assert!(out.len() < 100_000, "{}", out.len());
+        assert!(out.ends_with("xafter"));
     }
 
     #[test]

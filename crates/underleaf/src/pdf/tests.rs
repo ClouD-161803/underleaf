@@ -65,7 +65,7 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-fn paper() -> &'static Document {
+pub(crate) fn paper() -> &'static Document {
     static PAPER: OnceLock<Document> = OnceLock::new();
     PAPER.get_or_init(|| {
         let folder = folder("paper");
@@ -77,7 +77,7 @@ fn paper() -> &'static Document {
     })
 }
 
-fn pdfs(folder: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn pdfs(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -448,7 +448,7 @@ fn papers_are_read() {
     }
 }
 
-pub(super) fn assemble(objects: &[&str]) -> Vec<u8> {
+pub(crate) fn assemble(objects: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.5\n".to_vec();
     let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (index, object) in objects.iter().enumerate() {
@@ -464,14 +464,14 @@ pub(super) fn assemble(objects: &[&str]) -> Vec<u8> {
     out
 }
 
-fn stream(content: &str) -> String {
+pub(crate) fn stream(content: &str) -> String {
     format!(
         "<< /Length {} >>\nstream\n{content}\nendstream",
         content.len()
     )
 }
 
-pub(super) const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+pub(crate) const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
 const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
 #[test]

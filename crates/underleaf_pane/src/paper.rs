@@ -14,8 +14,8 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{self, Cancel, Finding, Options, Outcome, Target},
-    page::PageText,
+    build::{Cancel, Finding, Options, Outcome, Target},
+    page::{PageText, Rect},
     pdf::Document,
     shield,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
@@ -24,16 +24,23 @@ use underleaf::{
 use util::ResultExt as _;
 use worktree::PathChange;
 
-use crate::{diagnostics::Panel, guarded, text};
+use crate::{
+    changes::{self, Bars},
+    diagnostics::Panel,
+    guarded, text,
+};
 
 const TEXT_PAGES: usize = 8;
+const FOLLOW: &str = "underleaf-follow";
 const GENERATED: &[&str] = &["-blx.bib", "Notes.bib"];
 const STOP: Duration = Duration::from_millis(100);
 const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
 const POLL: Duration = Duration::from_secs(2);
 
+pub type Key = (PathBuf, Option<PathBuf>);
+
 #[derive(Default)]
-struct Papers(HashMap<PathBuf, WeakEntity<Paper>>);
+struct Papers(HashMap<Key, WeakEntity<Paper>>);
 
 impl Global for Papers {}
 
@@ -56,7 +63,8 @@ pub struct Pdf {
 pub enum PaperEvent {
     Loaded,
     StateChanged,
-    Broken(String),
+    BarsChanged,
+    Message(String),
 }
 
 struct Attached {
@@ -69,12 +77,15 @@ pub struct Paper {
     target: Target,
     projects: HashMap<EntityId, Attached>,
     pdf: Option<Pdf>,
+    bars: Bars,
+    find_bars: Option<Task<()>>,
     outcome: Option<Outcome>,
     fault: Option<String>,
     state: BuildState,
     options: Options,
     dark: Option<bool>,
-    running: bool,
+    started: Option<SystemTime>,
+    told_in_place: bool,
     revision: usize,
     cancel: Cancel,
     work: Option<Task<()>>,
@@ -86,25 +97,25 @@ pub struct Paper {
 impl EventEmitter<PaperEvent> for Paper {}
 
 impl Paper {
-    pub fn open(root: PathBuf, cx: &mut App) -> Entity<Self> {
+    pub fn open(target: Target, cx: &mut App) -> Entity<Self> {
+        let key = (target.root.clone(), target.figure.clone());
         let known = cx
             .default_global::<Papers>()
             .0
-            .get(&root)
+            .get(&key)
             .and_then(WeakEntity::upgrade);
         known.unwrap_or_else(|| {
-            let paper = cx.new(|cx| Self::new(root.clone(), cx));
+            let paper = cx.new(|cx| Self::new(target, cx));
             let papers = &mut cx.default_global::<Papers>().0;
             papers.retain(|_, paper| paper.upgrade().is_some());
-            papers.insert(root, paper.downgrade());
+            papers.insert(key, paper.downgrade());
             paper
         })
     }
 
-    fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let target = build::paper(&root);
+    fn new(target: Target, cx: &mut Context<Self>) -> Self {
         let dark = KeyValueStore::global(cx)
-            .read_kvp(&dark_key(&root))
+            .read_kvp(&dark_key(&target.root))
             .log_err()
             .flatten()
             .and_then(|dark| dark.parse().ok());
@@ -156,12 +167,15 @@ impl Paper {
             target,
             projects: HashMap::new(),
             pdf: None,
+            bars: Bars::new(),
+            find_bars: None,
             outcome: None,
             fault: None,
             state: BuildState::Building,
             options: Options::default(),
             dark,
-            running: false,
+            started: None,
+            told_in_place: false,
             revision: 0,
             cancel: Cancel::default(),
             work: Some(work),
@@ -204,6 +218,14 @@ impl Paper {
                 attached.panel.publish(&project, findings, cx);
             }
         }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn key(&self) -> Key {
+        (self.target.root.clone(), self.target.figure.clone())
     }
 
     pub fn root(&self) -> &Path {
@@ -258,7 +280,7 @@ impl Paper {
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
-        self.running = true;
+        self.started = Some(SystemTime::now());
         self.fault = None;
         self.cancel.cancel();
         self.cancel = Cancel::default();
@@ -285,11 +307,27 @@ impl Paper {
                     log::error!("{fault}");
                     this.fault = Some(fault.clone());
                     this.set_state(BuildState::Failed, cx);
-                    cx.emit(PaperEvent::Broken(fault));
+                    cx.emit(PaperEvent::Message(fault));
                 }
             })
             .ok();
         }));
+    }
+
+    pub fn build_saved(&mut self, saved: &[PathBuf], cx: &mut Context<Self>) {
+        let runs = self.state == BuildState::Building || !saved.is_empty();
+        if self.started.is_none() || !runs || self.misses(saved) {
+            self.build(cx);
+        }
+    }
+
+    fn misses<'a>(&self, sources: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        self.started.is_some_and(|started| {
+            sources.into_iter().any(|path| {
+                let written = path.metadata().and_then(|data| data.modified());
+                written.map_or(true, |written| written > started)
+            })
+        })
     }
 
     fn finish(&mut self, outcome: Outcome, pdf: Option<Pdf>, cx: &mut Context<Self>) {
@@ -298,6 +336,10 @@ impl Paper {
         } else {
             BuildState::Failed
         };
+        if outcome.in_place && !self.told_in_place {
+            self.told_in_place = true;
+            cx.emit(PaperEvent::Message(text::IN_PLACE.into()));
+        }
         self.outcome = Some(outcome);
         self.publish_findings(cx);
         if let Some(pdf) = pdf {
@@ -307,8 +349,29 @@ impl Paper {
                 ..pdf
             });
             cx.emit(PaperEvent::Loaded);
+            self.find_bars(cx);
         }
         self.set_state(state, cx);
+    }
+
+    fn find_bars(&mut self, cx: &mut Context<Self>) {
+        let (Some(pdf), Some(folder)) = (self.pdf.clone(), self.root().parent()) else {
+            return;
+        };
+        let folder = folder.to_path_buf();
+        let bars = guarded(cx, move || changes::bars(&folder, &pdf));
+        self.find_bars = Some(cx.spawn(async move |this, cx| {
+            let bars = bars.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.bars = bars;
+                cx.emit(PaperEvent::BarsChanged);
+            })
+            .ok();
+        }));
+    }
+
+    pub fn bars(&self, page: usize) -> &[Rect] {
+        self.bars.get(&page).map_or(&[], Vec::as_slice)
     }
 
     fn set_state(&mut self, state: BuildState, cx: &mut Context<Self>) {
@@ -359,11 +422,12 @@ impl Paper {
             .filter(|path| path.starts_with(folder))
             .collect();
         let edited = paths.iter().any(|path| is_source(path));
+        let sources = paths.iter().filter(|path| is_source(path));
         if self.state != BuildState::Building && !paths.is_empty() {
             if edited || self.fault.is_none() {
                 self.check(cx);
             }
-        } else if self.state == BuildState::Building && edited && self.running {
+        } else if self.state == BuildState::Building && self.misses(sources) {
             self.build(cx);
         }
     }
@@ -467,6 +531,26 @@ pub fn is_source(path: &Path) -> bool {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| SOURCES.contains(&extension))
         && !GENERATED.iter().any(|ending| name.ends_with(ending))
+}
+
+pub fn follows(cx: &App) -> bool {
+    KeyValueStore::global(cx)
+        .read_kvp(FOLLOW)
+        .log_err()
+        .flatten()
+        .is_none()
+}
+
+pub fn set_follows(follows: bool, cx: &App) {
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        if follows {
+            store.delete_kvp(FOLLOW.into()).await
+        } else {
+            store.write_kvp(FOLLOW.into(), "off".into()).await
+        }
+    })
+    .detach_and_log_err(cx);
 }
 
 fn dark_key(root: &Path) -> String {

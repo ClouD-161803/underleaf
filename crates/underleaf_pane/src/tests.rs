@@ -8,24 +8,28 @@ use std::{
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, MouseButton, NoopTextSystem,
-    Render, RenderImage, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
-    canvas, point, prelude::*, px, size,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, NoopTextSystem, Pixels, PinchEvent, Render, RenderImage,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, canvas, point, prelude::*,
+    px, size,
 };
 use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
-    build::{Finding, Kind},
+    build::{self, Finding, Kind},
+    page::{Glyph, PageText},
     synctex::Position,
 };
-use workspace::{AppState, MultiWorkspace, Workspace};
+use workspace::{AppState, MultiWorkspace, Workspace, item::Item as _};
 
 use crate::{
-    Jump,
+    FitPage, FitText, Jump, Recompile, ShowPaper, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
+    motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
     pdf_view::PdfView,
+    pdf_window::shown_view,
 };
 
 fn init(cx: &mut TestAppContext) {
@@ -89,7 +93,7 @@ async fn only_a_visible_folder_opens_the_pane(cx: &mut TestAppContext) {
         let seen = seen.clone();
         cx.subscribe(&project, move |project, event, cx| {
             if let project::Event::WorktreeAdded(_) = event {
-                let opens = crate::adds_folder(project.read(cx), event, cx);
+                let opens = crate::added_folder(project.read(cx), event, cx).is_some();
                 seen.borrow_mut().push(opens);
             }
         })
@@ -121,6 +125,32 @@ fn a_file_made_by_a_build_is_not_a_source() {
     ] {
         assert!(!is_source(Path::new(name)), "{name}");
     }
+}
+
+#[test]
+fn the_caret_stays_on_its_word_after_a_rebuild() {
+    let page = |text: &str| PageText {
+        glyphs: text
+            .chars()
+            .map(|letter| Glyph {
+                text: letter.to_string(),
+                ..Glyph::default()
+            })
+            .collect(),
+        ..PageText::default()
+    };
+    let old = "the tide of the sea and the tide of the lake";
+    let at = old.rfind("tide").unwrap();
+    for new in [
+        "now the tide of the sea and the tide of the lake",
+        "the sea and the tide of the lake",
+        "the tide of the sea and the tide in a lake",
+    ] {
+        let found = follow(&page(old), &page(new), at);
+        assert_eq!(found, new.rfind("tide").unwrap(), "{new}");
+    }
+    assert_eq!(follow(&page(old), &page("moon"), at), at);
+    assert_eq!(follow(&page(""), &page(old), 0), 0);
 }
 
 struct Picture(Arc<RenderImage>);
@@ -214,7 +244,7 @@ fn a_page_is_drawn_in_the_pane() {
         settings::init(cx);
         theme_settings::init(theme::LoadThemes::JustBase, cx);
     });
-    let paper = cx.update(|cx| Paper::open(folder.root(), cx));
+    let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
     let window = cx
         .open_window(size(px(700.0), px(900.0)), |window, cx| {
             cx.new(|cx| {
@@ -341,18 +371,190 @@ async fn end_of_build(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
     .await;
 }
 
-#[gpui::test]
-async fn a_late_jump_does_not_interrupt_typing(cx: &mut TestAppContext) {
+async fn late_jump(
+    cx: &mut TestAppContext,
+    act: impl FnOnce(&Entity<Editor>, &Entity<PdfView>, &mut VisualTestContext),
+) -> (bool, bool) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
     let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
     let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
-    go_to(&editor, 5, cx);
+    act(&editor, &view, cx);
     end_of_build(&paper, cx).await;
-    workspace.read_with(cx, |workspace, cx| {
-        assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor));
+    let focused = cx.update(|window, cx| editor.focus_handle(cx).is_focused(window));
+    let moved = view.read_with(cx, |view, _| view.caret_text().is_some());
+    (focused, moved)
+}
+
+#[gpui::test]
+async fn a_late_jump_does_not_interrupt_a_move(cx: &mut TestAppContext) {
+    let (focused, _) = late_jump(cx, |editor, _, cx| go_to(editor, 5, cx)).await;
+    assert!(focused);
+}
+
+#[gpui::test]
+async fn a_late_jump_does_not_interrupt_an_edit(cx: &mut TestAppContext) {
+    let (focused, _) = late_jump(cx, |editor, _, cx| {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.insert("x", window, cx);
+            editor.backspace(&Default::default(), window, cx);
+        });
+    })
+    .await;
+    assert!(focused);
+}
+
+#[gpui::test]
+async fn a_late_jump_does_not_interrupt_reading(cx: &mut TestAppContext) {
+    let (_, moved) = late_jump(cx, |_, view, cx| {
+        view.update_in(cx, |view, window, cx| {
+            view.focus_handle(cx).focus(window, cx)
+        });
+    })
+    .await;
+    assert!(!moved);
+}
+
+#[gpui::test]
+async fn a_double_click_in_the_source_jumps_at_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (_, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let at = Point::new(22, 5);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&editor, true, true, window, cx);
     });
-    view.read_with(cx, |view, _| assert!(view.caret_text().is_none()));
+    editor.update_in(cx, |editor, window, cx| {
+        editor.go_to_singleton_buffer_point(at, window, cx)
+    });
+    rest(cx);
+    let from = editor.read_with(cx, |editor, cx| editor.pixel_position_of_cursor(cx));
+    let from = from.unwrap() + point(px(1.0), px(1.0));
+    let press = |click_count: usize, to: gpui::Point<Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_event(MouseDownEvent {
+            position: from,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        if to != from {
+            cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        }
+        rest(cx);
+        assert!(cx.update(|window, cx| editor.focus_handle(cx).is_focused(window)));
+        cx.simulate_event(MouseUpEvent {
+            position: to,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        rest(cx);
+    };
+    let selected = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).range()
+        })
+    };
+    let reads = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<PdfView>(cx).is_some()
+        })
+    };
+    press(1, from, cx);
+    press(2, from + point(px(150.0), px(0.0)), cx);
+    let words = selected(cx);
+    assert!(words.end.column - words.start.column > 8, "{words:?}");
+    assert!(!reads(cx));
+    press(1, from, cx);
+    press(2, from, cx);
+    wait(cx, reads).await;
+    assert_eq!(selected(cx), at..at);
+}
+
+#[gpui::test]
+async fn the_log_is_opened_beside_the_pdf(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("g l");
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .is_some_and(|editor| editor.read(cx).text(cx).contains("This is pdfTeX"))
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn unsaved_changes_are_built_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (_, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let builds = count_builds(&paper, cx);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.insert("Tides ", window, cx)
+    });
+    cx.dispatch_action(Recompile);
+    end_of_build(&paper, cx).await;
+    assert!(std::fs::read_to_string(folder.root()).unwrap().contains("Tides We present"));
+    assert_eq!(paper.read_with(cx, |paper, _| paper.revision()), Some(2));
+    assert_eq!(*builds.borrow(), 1);
+}
+
+fn count_builds(paper: &Entity<Paper>, cx: &mut VisualTestContext) -> Rc<RefCell<usize>> {
+    let builds = Rc::new(RefCell::new(0));
+    cx.update(|_, cx| {
+        let builds = builds.clone();
+        cx.subscribe(paper, move |paper, event, cx| {
+            if let PaperEvent::StateChanged = event
+                && paper.read(cx).state() == BuildState::Building
+            {
+                *builds.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+    builds
+}
+
+fn rest(cx: &mut VisualTestContext) {
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_paper_is_found_in_its_own_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let text = "\\documentclass{article}\n\\begin{document}\nTides.\n\\end{document}\n";
+    for name in ["moon", "sun"] {
+        std::fs::create_dir(home.join(name)).unwrap();
+        std::fs::write(home.join(name).join("main.tex"), text).unwrap();
+    }
+    let (moon, sun) = (home.join("moon"), home.join("sun"));
+    let find = |folder: &Path, source: Option<PathBuf>| {
+        crate::find_paper(vec![folder.to_path_buf()], source.as_deref(), &home)
+    };
+    let main = moon.join("main.tex");
+    assert_eq!(find(&moon, None), Some((main.clone(), false)));
+    assert_eq!(find(&moon, Some(main.clone())), Some((main.clone(), true)));
+    assert_eq!(find(&moon, Some(sun.join("main.tex"))), Some((main, false)));
+    assert_eq!(find(&home, None), None);
 }
 
 #[gpui::test]
@@ -452,6 +654,88 @@ async fn a_jump_and_its_way_back_end_on_the_same_character(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn the_pdf_follows_the_cursor_until_it_is_switched_off(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let letter = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (text, glyph) = view.caret_text()?;
+            Some(text.glyphs[glyph].text.clone())
+        })
+    };
+    let move_to = |column: u32, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.go_to_singleton_buffer_point(Point::new(22, column), window, cx)
+        });
+    };
+    move_to(0, cx);
+    wait(cx, |cx| letter(cx).as_deref() == Some("W")).await;
+    move_to(3, cx);
+    wait(cx, |cx| letter(cx).as_deref() == Some("p")).await;
+    cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    cx.dispatch_action(ToggleFollow);
+    move_to(0, cx);
+    rest(cx);
+    assert_eq!(letter(cx).as_deref(), Some("p"));
+}
+
+#[gpui::test]
+async fn an_edited_figure_is_shown_alone(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, _) = jump_in_the_first_build(&workspace, &source, cx);
+    let figure = folder.root().with_file_name("figures/diagram.tex");
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            let paper = view.paper().read(cx);
+            let ready = paper.state() == BuildState::Ready;
+            (paper.target().figure.is_some(), ready)
+        })
+    };
+    let editor = open(&workspace, &figure, cx).await;
+    rest(cx);
+    assert!(!shown(cx).0);
+    let edit = |cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| editor.insert(" ", window, cx));
+    };
+    edit(cx);
+    wait(cx, |cx| shown(cx) == (true, true)).await;
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.viewport().page_count(), 1);
+        assert!(view.viewport().text_box().is_none());
+    });
+    cx.dispatch_action(ShowPaper);
+    rest(cx);
+    assert!(!shown(cx).0);
+    edit(cx);
+    rest(cx);
+    assert!(!shown(cx).0);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&source, true, true, window, cx)
+    });
+    rest(cx);
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&editor, true, true, window, cx)
+        });
+        editor.update(cx, |editor, cx| editor.insert(" ", window, cx));
+    });
+    wait(cx, |cx| shown(cx) == (true, true)).await;
+    rest(cx);
+    assert_eq!(shown(cx), (true, true));
+}
+
+#[gpui::test]
 async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) {
     let (_, workspace, cx) = open_folder(serde_json::json!({"a.tex": ""}), cx).await;
     let editor = workspace
@@ -463,7 +747,7 @@ async fn an_opened_pane_leaves_the_focus_in_the_source(cx: &mut TestAppContext) 
     let _folder = Folder::new();
     cx.executor().allow_parking();
     let view = workspace.update_in(cx, |workspace, window, cx| {
-        crate::show_paper(workspace, "/dir/a.tex".into(), window, cx)
+        crate::show_paper(workspace, build::paper(Path::new("/dir/a.tex")), window, cx)
     });
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, _| {
@@ -487,7 +771,7 @@ fn show(
     project: &Entity<Project>,
     cx: &mut TestAppContext,
 ) -> (Entity<Paper>, Entity<PdfView>, VisualTestContext) {
-    let paper = cx.update(|cx| Paper::open(folder.root(), cx));
+    let paper = cx.update(|cx| Paper::open(build::paper(&folder.root()), cx));
     paper.update(cx, |paper, cx| paper.attach(project, cx));
     let window = cx.add_window(|window, cx| {
         PdfView::new(
@@ -569,8 +853,114 @@ async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
     assert_eq!(copied(cx), word);
     cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
     cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
     cx.simulate_keystrokes("v l l cmd-c");
     assert_eq!(copied(cx), &word[..3]);
+}
+
+#[gpui::test]
+async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let at = point(px(300.0), px(400.0));
+    let under = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let (x, y) = view.local(at);
+            let viewport = view.viewport();
+            (viewport.hit(x, y).unwrap(), viewport.scale())
+        })
+    };
+    let (before, scale) = under(cx);
+    for step in 1..=10 {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(10.0))),
+            modifiers: Modifiers::command(),
+            ..Default::default()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (now, larger) = under(cx);
+        assert!(larger > scale, "{step}");
+        assert_eq!(now.page, before.page);
+        assert!((now.x - before.x).abs() < 0.1 && (now.y - before.y).abs() < 0.1);
+        assert!(view.read_with(cx, |view, _| view.is_sharp()), "{step}");
+    }
+    let (_, larger) = under(cx);
+    let drawn = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.drawn_scale(0));
+    let old = drawn(cx).unwrap();
+    wait(cx, |cx| drawn(cx).unwrap() != old).await;
+    assert!((drawn(cx).unwrap() / old - larger / scale).abs() < 0.01);
+}
+
+#[gpui::test]
+async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let resize = |width: f32, cx: &mut VisualTestContext| {
+        cx.simulate_resize(size(px(width), px(700.0)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let ends = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let viewport = view.viewport();
+            let (left, right) = viewport.text_box().unwrap();
+            let end = |x: f32| viewport.to_window(0, x, 0.0).unwrap().0;
+            (end(left), viewport.window_size().width - end(right))
+        })
+    };
+    let scale = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.viewport().scale())
+    };
+    let mut last = 0.0;
+    for width in [500.0, 700.0, 900.0] {
+        resize(width, cx);
+        let (left, right) = ends(cx);
+        assert!((left - right).abs() < 1.0, "{left} {right}");
+        assert!(left > 0.0 && left < 0.05 * width, "{left} of {width}");
+        assert!(scale(cx) > last);
+        last = scale(cx);
+    }
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    cx.dispatch_action(FitPage);
+    let page = view.read_with(cx, |view, _| view.viewport().page_rect(0).unwrap());
+    assert!(page.y1 - page.y0 <= 700.0 && page.x1 - page.x0 <= 900.0);
+    cx.dispatch_action(FitText);
+    assert!((scale(cx) - last).abs() < 0.001);
+    cx.simulate_event(PinchEvent {
+        position: point(px(300.0), px(400.0)),
+        delta: 0.2,
+        ..Default::default()
+    });
+    let zoomed = scale(cx);
+    assert!((zoomed / last - 0.2_f32.exp()).abs() < 0.001);
+    resize(600.0, cx);
+    assert!((scale(cx) - zoomed).abs() < 0.001);
+    cx.dispatch_action(FitText);
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-1300.0))),
+        ..Default::default()
+    });
+    let place = view.read_with(cx, |view, _| view.place());
+    assert!(place.page > 0);
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.revision() == Some(2))).await;
+    let now = view.read_with(cx, |view, _| view.place());
+    assert_eq!(now.page, place.page);
+    assert_eq!(now.mode, place.mode);
+    assert!((now.y - place.y).abs() < 0.5, "{} {}", now.y, place.y);
 }
 
 #[gpui::test]
@@ -626,6 +1016,54 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    let write = |word: &str| {
+        let end = format!("\\clearpage {word}\n\\end{{document}}");
+        std::fs::write(&root, text.replace("\\end{document}", &end)).unwrap();
+    };
+    write("Sunrise");
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    let copied = |cx: &mut VisualTestContext| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    };
+    let at_the_end = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let last = view.viewport().page_count() - 1;
+            view.current_page() == Some(last) && view.caret_text().is_some()
+        })
+    };
+    cx.simulate_keystrokes("g g v G");
+    wait(cx, at_the_end).await;
+    cx.simulate_keystrokes("y");
+    wait(cx, |cx| copied(cx).contains("Sunrise")).await;
+    cx.simulate_keystrokes("g g");
+    write("Moonrise");
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.revision() == Some(2))).await;
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    cx.simulate_keystrokes("v G");
+    wait(cx, at_the_end).await;
+    cx.simulate_keystrokes("y");
+    wait(cx, |cx| !copied(cx).is_empty()).await;
+    let copied = copied(cx);
+    assert!(copied.contains("Moonrise") && !copied.contains("Sunrise"));
+}
+
+#[gpui::test]
 async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let file = folder.cache.path().join("file");
@@ -634,17 +1072,7 @@ async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
     let project = real_project(&folder, cx).await;
     let (paper, _view, mut cx) = show(&folder, &project, cx);
     let cx = &mut cx;
-    let builds = Rc::new(RefCell::new(0));
-    let _events = cx.update(|_, cx| {
-        let builds = builds.clone();
-        cx.subscribe(&paper, move |paper, event, cx| {
-            if let PaperEvent::StateChanged = event
-                && paper.read(cx).state() == BuildState::Building
-            {
-                *builds.borrow_mut() += 1;
-            }
-        })
-    });
+    let builds = count_builds(&paper, cx);
     wait(cx, |cx| {
         paper.read_with(cx, |paper, _| paper.state() == BuildState::Failed)
     })
@@ -657,4 +1085,181 @@ async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(*builds.borrow(), before);
+}
+
+#[gpui::test]
+async fn the_pdf_moves_to_a_window_of_its_own_and_back(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let main = cx.update(|window, _| window.window_handle());
+    let toggle = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            crate::toggle_window(workspace, &ToggleWindow, window, cx)
+        });
+        cx.run_until_parked();
+    };
+    let state = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(shown_view(workspace, cx).as_ref(), Some(&view));
+            (workspace.pane_for(&view).is_some(), cx.windows().len())
+        })
+    };
+    let own = |cx: &mut VisualTestContext| {
+        let windows = cx.update(|_, cx| cx.windows());
+        let own = windows.into_iter().find(|window| *window != main).unwrap();
+        VisualTestContext::from_window(own, cx)
+    };
+    assert_eq!(state(cx), (true, 1));
+
+    toggle(cx);
+    assert_eq!(state(cx), (false, 2));
+    let mut apart = own(cx);
+    assert!(apart.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+    let title = std::fs::read_to_string(folder.root())
+        .unwrap()
+        .lines()
+        .position(|line| line == "\\maketitle")
+        .unwrap() as u32;
+    go_to(&editor, title, cx);
+    cx.dispatch_action(Jump);
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+    assert_eq!(state(cx), (false, 2));
+
+    go_to(&editor, 0, cx);
+    apart.dispatch_action(Jump);
+    wait(cx, |cx| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head() != Point::default()
+        })
+    })
+    .await;
+
+    apart.dispatch_action(ToggleWindow);
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, 1));
+
+    toggle(cx);
+    let mut apart = own(cx);
+    assert!(apart.simulate_close());
+    apart.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(state(cx), (true, 1));
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+fn commit(folder: &Path, email: &str) {
+    let email = format!("user.email={email}");
+    git(folder, &["add", "."]);
+    git(
+        folder,
+        &[
+            "-c", "user.name=Test", "-c", &email, "commit", "-q", "-m", "Edit",
+        ],
+    );
+}
+
+#[gpui::test]
+async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let own = folder.root().parent().unwrap().to_path_buf();
+    let theirs = tempfile::tempdir().unwrap();
+    let theirs = theirs.path();
+    copy(&own, theirs);
+    git(theirs, &["init", "-q", "-b", "main"]);
+    commit(theirs, "coauthor@example.org");
+    git(&own, &["init", "-q", "-b", "start"]);
+    git(&own, &["config", "user.email", "own@example.org"]);
+    git(&own, &["remote", "add", "origin", theirs.to_str().unwrap()]);
+    git(&own, &["fetch", "-q"]);
+    git(&own, &["checkout", "-q", "-f", "-b", "main", "origin/main"]);
+    let edit = |folder: &Path, from: &str, to: &str| {
+        let path = folder.join("sections/observations.tex");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(path, text.replace(from, to)).unwrap();
+    };
+    edit(theirs, "Verify station timestamps", "Compare station timestamps");
+    commit(theirs, "coauthor@example.org");
+    edit(theirs, "Inspect the residual", "Study the residual");
+    commit(theirs, "own@example.org");
+    git(&own, &["pull", "-q", "--ff-only"]);
+    edit(&own, "Solve the least-squares", "Treat the least-squares");
+
+    let project = real_project(&folder, cx).await;
+    let (paper, _view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    let pages = |cx: &mut VisualTestContext| {
+        paper.read_with(cx, |paper, _| {
+            let count = paper.pdf().map_or(0, |pdf| pdf.document.page_count());
+            (0..count)
+                .filter(|page| !paper.bars(*page).is_empty())
+                .collect::<Vec<_>>()
+        })
+    };
+    wait(cx, |cx| !pages(cx).is_empty()).await;
+    let marked: String = paper.read_with(cx, |paper, _| {
+        let document = &paper.pdf().unwrap().document;
+        let mut marked = String::new();
+        for page in 0..document.page_count() {
+            let text = document.text(page).wait().unwrap();
+            for glyph in &text.glyphs {
+                let middle = (glyph.rect.y0 + glyph.rect.y1) / 2.0;
+                if paper
+                    .bars(page)
+                    .iter()
+                    .any(|bar| (bar.y0..bar.y1).contains(&middle))
+                {
+                    marked.push_str(&glyph.text);
+                }
+            }
+        }
+        marked.retain(|character| !character.is_whitespace());
+        marked
+    });
+    assert!(marked.contains("Comparestationtimestamps"), "{marked}");
+    for other in ["Treat", "Study", "Select"] {
+        assert!(!marked.contains(other), "{marked}");
+    }
+}
+
+#[gpui::test]
+async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
+    let (_, workspace, cx) = open_folder(serde_json::json!({"a.txt": "one"}), cx).await;
+    let actions: [Box<dyn gpui::Action>; 3] = [
+        Box::new(crate::OpenPdf),
+        Box::new(crate::SaveCopy),
+        Box::new(crate::OpenLog),
+    ];
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.active_pane().focus_handle(cx), cx)
+    });
+    let told = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
+    };
+    for action in actions {
+        cx.run_until_parked();
+        assert_eq!(told(cx), 0);
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        cx.run_until_parked();
+        assert_eq!(told(cx), 1);
+        cx.executor().advance_clock(Duration::from_secs(6));
+    }
 }
