@@ -2242,7 +2242,6 @@ fn yank_across_pages_leaves_out_page_numbers_and_running_heads() {
             &[line(90.0, 60.0, &["AN", "AUTHOR"])],
             &[line(500.0, 60.0, &["5"])],
             &[line(90.0, 100.0, &["the", "error", "is", "small."])],
-            &[number(&["5"])],
         ]),
     ];
     assert_eq!(
@@ -2251,7 +2250,7 @@ fn yank_across_pages_leaves_out_page_numbers_and_running_heads() {
     );
     assert_eq!(
         all_text(&doc),
-        "The algorithm converges after ten\n\nWe stop it once the error is small.\n\n5"
+        "The algorithm converges after ten\n\nWe stop it once the error is small."
     );
 }
 
@@ -2332,7 +2331,7 @@ fn paper_with_heads_and_notes() -> Vec<PageText> {
         empty_page(612.0, 792.0),
         letter_page(&[&[line(300.0, 750.0, &["3"])]]),
         letter_page(&[
-            &[line(90.0, 60.0, &["4", "SHORT", "TITLE"])],
+            &[line(90.0, 60.0, &["SHORT", "TITLE"])],
             &[
                 line(90.0, 100.0, &["until", "the", "next"]),
                 line(90.0, 114.0, &["page."]),
@@ -2603,6 +2602,104 @@ fn caret_at_a_point_that_is_not_finite_is_none() {
         assert_eq!(caret_at(&page, x, y), None);
     }
     assert!(caret_at(&page, -50.0, 5000.0).is_some());
+}
+
+#[test]
+fn yank_keeps_a_heading_of_the_size_of_the_text_above_a_page_number() {
+    let first = letter_page(&[&[line(90.0, 700.0, &["It", "ends."])]]);
+    let second = letter_page(&[
+        &[line(90.0, 73.0, &["5", "Outlook"])],
+        &[
+            line(90.0, 100.0, &["We", "go", "on"]),
+            line(90.0, 114.0, &["later."]),
+        ],
+        &[line(300.0, 750.0, &["2"])],
+    ]);
+    let ticks = letter_page(&[
+        &[line(90.0, 73.0, &["150"])],
+        &[line(90.0, 105.0, &["of", "400."])],
+        &[line(300.0, 750.0, &["3"])],
+    ]);
+    let last = letter_page(&[&[line(90.0, 100.0, &["Done."])]]);
+    assert_eq!(
+        all_text(&[first, second, ticks, last]),
+        "It ends.\n\n5 Outlook\n\nWe go on later.\n\n150\n\nof 400.\n\nDone."
+    );
+}
+
+#[test]
+fn yank_leaves_out_a_running_head_close_to_the_text() {
+    let head = |words: &'static [&'static str]| LineSpec {
+        height: 8.0,
+        size: 8.0,
+        ..line(156.0, 40.0, words)
+    };
+    let number = |x: f32, words: &'static [&'static str]| LineSpec {
+        height: 10.0,
+        ..line(x, 38.5, words)
+    };
+    let body = |words: &'static [&'static str]| line(41.0, 60.4, words);
+    let doc = vec![
+        letter_page(&[
+            &[body(&["All", "of", "it", "is"])],
+            &[line(300.0, 750.0, &["SM1"])],
+        ]),
+        letter_page(&[
+            &[number(53.0, &["SM2"])],
+            &[head(&["TWO", "AUTHORS"])],
+            &[body(&["one", "sentence", "that"])],
+        ]),
+        letter_page(&[
+            &[head(&["A", "TITLE"])],
+            &[number(428.0, &["SM3"])],
+            &[body(&["goes", "on."])],
+        ]),
+    ];
+    assert_eq!(all_text(&doc), "All of it is one sentence that goes on.");
+}
+
+#[test]
+fn yank_does_not_join_cells_of_one_row() {
+    let doc = vec![letter_page(&[
+        &[line(54.0, 114.0, &["(3)"])],
+        &[line(200.0, 108.0, &["x", "y"])],
+        &[line(300.0, 102.0, &["z"])],
+    ])];
+    assert_eq!(all_text(&doc), "(3)\n\nx y\n\nz");
+}
+
+#[test]
+fn small_text_without_a_mark_at_the_end_of_a_page_is_body() {
+    let small = |y0: f32, words: &'static [&'static str]| LineSpec {
+        size: 8.0,
+        ..line(90.0, y0, words)
+    };
+    let doc = vec![letter_page(&[
+        &body_lines(100.0, 6),
+        &[small(300.0, &["import", "sys"])],
+        &[small(700.0, &["1", "A", "note."])],
+    ])];
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.set_caret(Caret { page: 0, glyph: 0 }, &doc);
+    view.run(Command::ParagraphForward, &doc);
+    let start = doc[0].paragraphs[1].start;
+    assert_eq!(
+        view.caret(),
+        Some(Caret {
+            page: 0,
+            glyph: start
+        })
+    );
+    view.run(Command::ParagraphForward, &doc);
+    let end = doc[0].paragraphs[1].end - 1;
+    assert_eq!(
+        view.caret(),
+        Some(Caret {
+            page: 0,
+            glyph: end
+        })
+    );
 }
 
 struct Counted<'a> {

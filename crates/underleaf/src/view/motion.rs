@@ -7,6 +7,7 @@ use super::{Caret, CaretRects, PageSource};
 
 pub(crate) const ASIDE_WEIGHT: f32 = 0.1;
 const NOTE_SCALE: f32 = 0.88;
+const COLUMN_RISE: f32 = 3.0;
 
 pub(crate) struct MotionResult {
     pub caret: Caret,
@@ -834,37 +835,24 @@ pub(crate) fn half_page_delta(viewport: &Viewport, down: bool, count: usize) -> 
     if down { delta } else { -delta }
 }
 
+fn paragraph_words(pt: &PageText, para: &Range<usize>) -> Vec<String> {
+    page_space_words(pt)
+        .into_iter()
+        .filter(|w| w.start >= para.start && w.end <= para.end)
+        .map(|w| pt.glyphs[w].iter().map(|g| g.text.trim()).collect())
+        .collect()
+}
+
+fn is_folio(word: &str) -> bool {
+    let digits = word.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    word.len() - digits.len() <= 2
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 pub(crate) fn is_page_number_paragraph(pt: &PageText, para: &Range<usize>) -> bool {
-    let start = para.start.min(pt.glyphs.len());
-    let end = para.end.min(pt.glyphs.len());
-    if start >= end {
-        return false;
-    }
-    let lines = page_lines(pt);
-    let line_count = lines
-        .iter()
-        .filter(|l| l.start < end && l.end > start)
-        .count();
-    if line_count != 1 {
-        return false;
-    }
-    let mut has_digit = false;
-    for g in &pt.glyphs[start..end] {
-        if g.text.is_empty() {
-            return false;
-        }
-        for ch in g.text.chars() {
-            if ch.is_whitespace() {
-                continue;
-            }
-            if ch.is_ascii_digit() {
-                has_digit = true;
-            } else {
-                return false;
-            }
-        }
-    }
-    has_digit
+    let words = paragraph_words(pt, para);
+    words.len() == 1 && is_folio(&words[0])
 }
 
 fn is_single_line(pt: &PageText, para: &Range<usize>) -> bool {
@@ -875,29 +863,6 @@ fn is_single_line(pt: &PageText, para: &Range<usize>) -> bool {
         == 1
 }
 
-fn largest_size(pt: &PageText, para: &Range<usize>) -> f32 {
-    pt.glyphs[para.clone()]
-        .iter()
-        .map(|g| g.size)
-        .fold(0.0, f32::max)
-}
-
-fn has_number_at_an_end(pt: &PageText, para: &Range<usize>) -> bool {
-    let text: String = page_space_words(pt)
-        .iter()
-        .filter(|w| w.start >= para.start && w.end <= para.end)
-        .flat_map(|w| {
-            pt.glyphs[w.clone()]
-                .iter()
-                .map(|g| g.text.as_str())
-                .chain([" "])
-        })
-        .collect();
-    let mut words = text.split_whitespace();
-    let number = |word: Option<&str>| word.is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()));
-    number(words.next()) || number(words.next_back())
-}
-
 fn ends_a_sentence(pt: &PageText, para: &Range<usize>) -> bool {
     pt.glyphs[para.clone()]
         .iter()
@@ -906,13 +871,15 @@ fn ends_a_sentence(pt: &PageText, para: &Range<usize>) -> bool {
         .is_some_and(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?'))
 }
 
-fn running_head_len(pt: &PageText, paras: &[Range<usize>]) -> usize {
+fn running_head_len(pt: &PageText, paras: &[Range<usize>], has_foot: bool) -> usize {
     let Some(mut row) = paras.first().and_then(|p| range_rect(pt, p)) else {
         return 0;
     };
     let mut size = 0.0f32;
     let mut numbered = false;
+    let mut lone_number = false;
     let mut sentence = false;
+    let mut letters = false;
     let mut len = 0;
     for para in paras {
         let Some(r) = range_rect(pt, para) else {
@@ -922,21 +889,35 @@ fn running_head_len(pt: &PageText, paras: &[Range<usize>]) -> usize {
             break;
         }
         row.y1 = row.y1.max(r.y1);
-        size = size.max(largest_size(pt, para));
-        numbered |= has_number_at_an_end(pt, para);
+        size = size.max(middle_size(&pt.glyphs[para.clone()]));
+        let words = paragraph_words(pt, para);
+        numbered |= [words.first(), words.last()]
+            .into_iter()
+            .flatten()
+            .any(|w| is_folio(w));
+        lone_number |= is_page_number_paragraph(pt, para);
         sentence |= ends_a_sentence(pt, para);
+        letters |= words.iter().any(|w| w.chars().any(char::is_alphabetic));
         len += 1;
     }
-    let Some(next) = paras.get(len) else {
+    let Some(below) = paras.get(len).and_then(|p| range_rect(pt, p)) else {
         return 0;
     };
-    let Some(below) = range_rect(pt, next) else {
+    let room = if numbered {
+        match (has_foot, lone_number) {
+            (true, _) => return 0,
+            (false, true) => 1.0,
+            (false, false) => 1.4,
+        }
+    } else if letters && !sentence {
+        2.0
+    } else {
         return 0;
     };
-    let gap = below.y0 - row.y1;
-    let apart = (numbered && gap >= 1.4 * size) || (!sentence && gap >= 2.0 * size);
-    let is_head =
-        size > 0.0 && size <= 1.1 * largest_size(pt, next) && row.y1 <= 0.2 * pt.height && apart;
+    let is_head = size > 0.0
+        && size <= 1.05 * middle_size(&pt.glyphs)
+        && row.y1 <= 0.2 * pt.height
+        && below.y0 - row.y1 >= room * size;
     if is_head { len } else { 0 }
 }
 
@@ -945,7 +926,7 @@ pub(crate) fn text_paragraphs(pt: &PageText, paras: &[Range<usize>]) -> Range<us
         Some(last) if is_page_number_paragraph(pt, last) => paras.len() - 1,
         _ => paras.len(),
     };
-    running_head_len(pt, &paras[..end])..end
+    running_head_len(pt, &paras[..end], end < paras.len())..end
 }
 
 fn middle_size(glyphs: &[Glyph]) -> f32 {
@@ -957,16 +938,26 @@ fn middle_size(glyphs: &[Glyph]) -> f32 {
 pub(crate) fn body_paragraphs(pt: &PageText, paras: &[Range<usize>]) -> Range<usize> {
     let text = text_paragraphs(pt, paras);
     let note_size = NOTE_SCALE * middle_size(&pt.glyphs);
-    let notes = paras[text.clone()]
+    let small = paras[text.clone()]
         .iter()
         .rev()
         .take_while(|p| middle_size(&pt.glyphs[(*p).clone()]) < note_size)
         .count();
-    if notes < text.len() {
-        text.start..text.end - notes
+    let end = (text.end - small..text.end)
+        .find(|&i| starts_with_a_mark(pt, &paras[i]))
+        .unwrap_or(text.end);
+    if end > text.start {
+        text.start..end
     } else {
         text
     }
+}
+
+fn starts_with_a_mark(pt: &PageText, para: &Range<usize>) -> bool {
+    pt.glyphs[para.clone()]
+        .iter()
+        .find_map(|g| g.text.trim_start().chars().next())
+        .is_some_and(|c| c.is_ascii_digit() || "*\u{2217}\u{2020}\u{2021}\u{a7}\u{b6}".contains(c))
 }
 
 pub(crate) fn continues_onto_next_page(prev_pt: &PageText, next_pt: &PageText) -> bool {
@@ -997,8 +988,9 @@ pub(crate) fn continues_in_next_column(
         .into_iter()
         .rfind(|l| l.start < last_para.end)
         .and_then(|l| range_rect(pt, &l));
-    last_line.is_some_and(|l| first.y0 < l.y0)
-        && first.x0 > last.x0
+    let rise = COLUMN_RISE * middle_size(&pt.glyphs[last_para.clone()]);
+    last_line.is_some_and(|l| l.y0 - first.y0 > rise)
+        && first.x0 >= last.x1
         && continues(pt, last_para, pt, first_para)
 }
 
