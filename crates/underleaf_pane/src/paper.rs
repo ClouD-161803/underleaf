@@ -444,6 +444,7 @@ impl Paper {
                 revision: self.revision,
                 ..pdf
             });
+            self.bars.clear();
             cx.emit(PaperEvent::Loaded);
             self.find_bars(cx);
         }
