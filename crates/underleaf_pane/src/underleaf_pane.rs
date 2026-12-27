@@ -189,6 +189,9 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                     if edited {
                         view.update(cx, |view, cx| view.edited(cx));
                     } else if path.starts_with(folder) {
+                        let paper = view.read(cx).paper().clone();
+                        let saved = [path.clone()];
+                        paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
                         count_fixes(path.clone(), view.downgrade(), cx);
                     }
                 }

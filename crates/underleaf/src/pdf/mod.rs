@@ -130,7 +130,7 @@ pub enum FigureKind {
 }
 
 #[derive(Clone)]
-pub struct Document(Arc<engine::Handle>);
+pub struct Document(Arc<engine::Handle>, Option<(usize, Arc<Document>)>);
 
 impl Document {
     #[cfg(test)]
@@ -143,35 +143,62 @@ impl Document {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        Ok(Self(Arc::new(engine::Handle::new(bytes)?)))
+        Ok(Self(Arc::new(engine::Handle::new(bytes)?), None))
+    }
+
+    pub fn join(&self, after: &Document, pages: usize) -> Document {
+        let pages = pages.min(self.0.sizes().len());
+        Self(self.0.clone(), Some((pages, Arc::new(after.clone()))))
+    }
+
+    fn part(&self, page: usize) -> &engine::Handle {
+        match &self.1 {
+            Some((pages, after)) if page >= *pages => after.part(page),
+            _ => &self.0,
+        }
     }
 
     pub fn page_count(&self) -> usize {
-        self.0.sizes().len()
+        match &self.1 {
+            Some((pages, after)) => after.page_count().max(*pages),
+            None => self.0.sizes().len(),
+        }
     }
 
     pub fn page_size(&self, page: usize) -> Size {
-        self.0.sizes().get(page).copied().unwrap_or_default()
+        let sizes = self.part(page).sizes();
+        sizes.get(page).copied().unwrap_or_default()
     }
 
     pub fn render(&self, request: RenderRequest) -> Pending<Bitmap> {
-        self.0.render(request)
+        self.part(request.page).render(request)
     }
 
     pub fn text(&self, page: usize) -> Pending<Arc<PageText>> {
-        self.0.text(page)
+        self.part(page).text(page)
     }
 
     pub fn links(&self, page: usize) -> Pending<Arc<Vec<Link>>> {
-        self.0.links(page)
+        self.part(page).links(page)
     }
 
     pub fn figures(&self, page: usize) -> Pending<Arc<Vec<Figure>>> {
-        self.0.figures(page)
+        self.part(page).figures(page)
     }
 
     pub fn search(&self, query: &str) -> Pending<Vec<Match>> {
-        self.0.search(query)
+        let Some((pages, after)) = &self.1 else {
+            return self.0.search(query);
+        };
+        let (first, rest, pages) = (self.0.search(query), after.search(query), *pages);
+        let (reply, found) = pending::pending();
+        let joined = move || -> Result<Vec<Match>, Error> {
+            let first = first.wait()?.into_iter().filter(|found| found.page < pages);
+            let rest = rest.wait()?.into_iter().filter(|found| found.page >= pages);
+            Ok(first.chain(rest).collect())
+        };
+        std::thread::spawn(move || reply.send(joined()));
+        found
     }
 }
 

@@ -172,7 +172,7 @@ fn printed(content: &str) -> &str {
 }
 
 pub fn bars(folder: &Path, pdf: &Pdf, stop: &Cancel) -> Option<Bars> {
-    let sync = pdf.sync.as_ref()?;
+    let sync = pdf.sync.get()?;
     let page_text = |page| pdf.document.text(page).wait().ok();
     let mut lines: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     let mut bars = Bars::new();
