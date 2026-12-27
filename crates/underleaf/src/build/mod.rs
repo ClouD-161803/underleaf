@@ -1,8 +1,10 @@
+mod kept;
 mod log;
 mod root;
 mod run;
 mod source;
 
+pub(crate) use kept::Kept;
 pub use root::{figure, find_root};
 pub(crate) use source::{end_of_false, end_of_line, utf16};
 

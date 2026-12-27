@@ -789,6 +789,43 @@ fn an_edited_buffer_keeps_its_place() {
 }
 
 #[test]
+fn a_paragraph_written_after_the_build_keeps_the_built_place() {
+    let folder = std::env::temp_dir().join(format!("underleaf-synctex-{}-kept", std::process::id()));
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper"),
+        &folder.join("paper"),
+    );
+    let target = crate::build::paper(&folder.join("paper/main.tex")).within(&folder.join("cache"));
+    let outcome = target
+        .build(&Default::default(), &Default::default())
+        .unwrap();
+    assert!(outcome.ok, "{outcome:?}");
+    let file = "paper/sections/introduction.tex";
+    let built = std::fs::read_to_string(folder.join(file)).unwrap();
+    let line = built.lines().nth(6).unwrap();
+    let twin = line.replace("using efficient", "using careful");
+    assert_ne!(twin, line);
+    let edited = built.replacen(line, &format!("{twin}\n\n{line}"), 1);
+    std::fs::write(folder.join(file), &edited).unwrap();
+    let paper = Paper {
+        pages: pages(outcome.pdf.as_ref().unwrap()),
+        sync: SyncTex::open(outcome.synctex.as_ref().unwrap()).unwrap(),
+        folder,
+    };
+    let position = place(&edited, "using e|fficient digital");
+    let printed = paper.printed("usinge|fficientdigital");
+    let spot = paper.forward(file, position, Some(&edited));
+    assert_eq!((spot.page, spot.glyph), (printed.0, Some(printed.1)));
+    assert_eq!(spot.precision, Precision::Character);
+    let (at, origin, _) = paper.inverse(printed);
+    assert_eq!(at, file);
+    let path = paper.folder.join(file);
+    assert_eq!(paper.sync.track(&path, origin, &edited), position);
+    let index = paper.sync.find(&path).unwrap();
+    assert_eq!(paper.sync.sources[index].text, built);
+}
+
+#[test]
 #[cfg(unix)]
 fn a_path_is_spelled_as_its_root() {
     let paper = paper();

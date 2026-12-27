@@ -557,6 +557,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         if now != published || !pdf.is_file() {
             if map.is_file() {
                 publish(&map, &synctex)?;
+                super::kept::keep(&synctex, &result.sources, &job.out.join(format!("{stem}.fls")));
             }
             publish(&made, &pdf)?;
             published = now;
