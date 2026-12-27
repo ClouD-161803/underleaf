@@ -981,6 +981,7 @@ impl PdfView {
                     page: page.page,
                     detail,
                 }));
+                self.rendering.retain(|slot, _| slot.page != page.page);
                 continue;
             };
             let (base, detail) = self.want(page, scale_factor, revision, &theme);
@@ -1015,8 +1016,14 @@ impl PdfView {
                     ..VisiblePage::default()
                 };
                 wanted.insert(slot);
-                if let Some(theme) = self.page_theme(page.page, &theme, cx) {
-                    self.request(slot, self.want(&page, scale_factor, revision, &theme).0, cx);
+                match self.page_theme(page.page, &theme, cx) {
+                    Some(theme) => {
+                        let want = self.want(&page, scale_factor, revision, &theme).0;
+                        self.request(slot, want, cx);
+                    }
+                    None => {
+                        self.rendering.remove(&slot);
+                    }
                 }
             }
         }
@@ -1174,6 +1181,13 @@ impl PdfView {
             || self.failed.get(&slot).is_some_and(satisfied)
         {
             return;
+        }
+        if self
+            .rendering
+            .get(&slot)
+            .is_some_and(|rendering| rendering.want.theme != want.theme)
+        {
+            self.rendering.remove(&slot);
         }
         if self.settle.is_some()
             && (self.shown.contains_key(&slot) || self.rendering.contains_key(&slot) || slot.detail)
