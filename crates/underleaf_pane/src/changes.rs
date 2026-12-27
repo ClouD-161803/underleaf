@@ -20,6 +20,8 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(folder)
         .args(args)
