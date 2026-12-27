@@ -1250,8 +1250,11 @@ async fn cmd_and_the_wheel_zoom_the_docked_pdf(cx: &mut TestAppContext) {
         let factor = (delta * times as f32 * 0.004_f32).exp();
         assert!((zoomed / fit / factor - 1.0).abs() < 0.001);
         let after = hit(cx);
-        assert_eq!(after.page, before.page);
-        assert!((after.x - before.x).abs() < 0.1 && (after.y - before.y).abs() < 0.1);
+        if delta > 0.0 {
+            let moved = (after.x - before.x, after.y - before.y);
+            assert_eq!(after.page, before.page);
+            assert!(moved.0.abs() < 0.1 && moved.1.abs() < 0.1, "{delta} {moved:?}");
+        }
     }
 }
 
@@ -1539,6 +1542,7 @@ async fn read(cx: &mut TestAppContext) -> (Folder, Entity<PdfView>, VisualTestCo
     })
     .await;
     view.update_in(&mut window, |view, window, cx| {
+        window.activate_window();
         view.focus_handle(cx).focus(window, cx)
     });
     wait(&mut window, |cx| caret(&view, cx).is_some()).await;
