@@ -1485,7 +1485,8 @@ fn a_standby_is_stale_after_an_exact_build_changes_what_tex_reads_back() {
 fn measure_the_fast_path() {
     let (Some(roots), Some(out)) = (std::env::var_os("UNDERLEAF_FAST_ROOTS"), std::env::var_os("UNDERLEAF_FAST_OUT")) else { return };
     let mut report = String::new();
-    for root in std::env::split_paths(&roots) {
+    let fixed: Vec<usize> = std::env::var("UNDERLEAF_FAST_LINES").unwrap_or_default().split(':').filter_map(|line| line.parse().ok()).collect();
+    for (index, root) in std::env::split_paths(&roots).enumerate() {
         let folder = Folder::new();
         copy(root.parent().unwrap(), &folder.path("paper"));
         let name = root.file_name().unwrap().to_string_lossy().into_owned();
@@ -1501,14 +1502,15 @@ fn measure_the_fast_path() {
         let prose: Vec<usize> = (begin + 1..end)
             .filter(|at| lines[*at].len() > 60 && lines[*at].starts_with(|c: char| c.is_ascii_uppercase()) && lines[*at].contains(' '))
             .collect();
-        for (place, fraction) in [("start", 0.1), ("middle", 0.5), ("end", 0.9)] {
-            let Some(&line) = prose.get((prose.len() as f64 * fraction) as usize) else { continue };
-            for (round, word) in ["Zq", "Zr"].iter().enumerate() {
+        let places: Vec<(&str, usize)> = match fixed.get(index) {
+            Some(line) => vec![("fixed", line - 1)],
+            None => [("start", 0.1), ("middle", 0.5), ("end", 0.9)].iter().filter_map(|(place, fraction)| Some((*place, *prose.get((prose.len() as f64 * fraction) as usize)?))).collect(),
+        };
+        for (place, line) in places {
+            for (round, word) in ["Zq", "Zr", "Zs"].iter().enumerate() {
                 let mut standby = target.standby(&Options::default());
                 let standby_made = standby.is_some();
-                if let Some(standby) = standby.as_mut() {
-                    standby.ready();
-                }
+                let parked = standby.as_mut().map_or(0.0, |standby| standby.ready());
                 std::thread::sleep(Duration::from_millis(300));
                 let text = std::fs::read_to_string(&path).unwrap();
                 let mut all: Vec<String> = text.lines().map(str::to_string).collect();
@@ -1537,10 +1539,20 @@ fn measure_the_fast_path() {
                     report.push_str(&format!("    standby {} log {:?}\n", if standby_made { "made" } else { "none" }, tail));
                 }
                 let phases = super::fast::PHASES.with(|phases| phases.borrow().clone());
+                if let (Some(logs), Some(glimpse)) = (std::env::var_os("UNDERLEAF_FAST_LOGS"), &glimpse) {
+                    let to = PathBuf::from(logs).join(format!("{}-{place}-{}", name.replace(".tex", ""), round + 1));
+                    std::fs::create_dir_all(&to).unwrap();
+                    for entry in std::fs::read_dir(glimpse.pdf.parent().unwrap()).unwrap().flatten() {
+                        if entry.path().is_file() {
+                            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                        }
+                    }
+                    std::fs::write(to.join("edited.tex"), std::fs::read(&path).unwrap()).unwrap();
+                }
                 let pages = glimpse.as_ref().map_or(0, |glimpse| glimpse.pages);
                 let total = exact.pdf.as_ref().map_or(0, |pdf| texts(pdf).len());
                 report.push_str(&format!(
-                    "  {place:6} line {:4} round {} {case:4} glimpse {fast:.3}s pages {pages}/{total} exact {slow:.2}s ratio {:.1}% {phases:?}\n",
+                    "  {place:6} line {:4} round {} {case:4} glimpse {fast:.3}s pages {pages}/{total} exact {slow:.2}s ratio {:.1}% parked {parked:.2}s {phases:?}\n",
                     line + 1,
                     round + 1,
                     100.0 * fast / slow

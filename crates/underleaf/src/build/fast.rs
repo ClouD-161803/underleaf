@@ -28,7 +28,10 @@ const DROPPED: &[&str] = &[
 const ENGINES: &[&str] = &["pdflatex"];
 const SETTINGS: &str = r"\pdfcompresslevel=0\pdfobjcompresslevel=0\AddToHook{begindocument/before}{\nofiles}";
 const FROZEN: &str = r"\PassOptionsToPackage{frozencache}{minted}";
+#[cfg(not(test))]
 const END: &str = "\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\end{document}\n";
+#[cfg(test)]
+const END: &str = "\\immediate\\write-1{underleaf-cut=\\the\\pdfelapsedtime}\\AddToHook{enddocument/end}{\\immediate\\write-1{underleaf-hooks=\\the\\pdfelapsedtime}}\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\end{document}\n";
 const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "global", "csname", "expandafter", "newcommand", "renewcommand", "providecommand"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +139,8 @@ struct Running {
     feeder: Option<JoinHandle<Option<Fed>>>,
     stop: Arc<AtomicBool>,
     fifos: Vec<(PathBuf, PathBuf)>,
+    #[cfg(test)]
+    launched: Instant,
 }
 
 impl Drop for Running {
@@ -642,6 +647,8 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<(PathBuf, Stamp)>) -> Opti
             Ok(())
         });
     }
+    #[cfg(test)]
+    let launched = Instant::now();
     let child = command.spawn().ok()?;
     let process = Process { child, reaped: false };
     let stop = Arc::new(AtomicBool::new(false));
@@ -658,7 +665,15 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<(PathBuf, Stamp)>) -> Opti
             })
             .ok()?
     };
-    Some(Running { folder, process, feeder: Some(feeder), stop, fifos })
+    Some(Running {
+        folder,
+        process,
+        feeder: Some(feeder),
+        stop,
+        fifos,
+        #[cfg(test)]
+        launched,
+    })
 }
 
 fn prefix(plan: &Plan, fifos: &[(PathBuf, PathBuf)], stop: &AtomicBool) -> Option<Pipes> {
@@ -873,7 +888,17 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
     }
     let synctex = running.folder.join(format!("{}.synctex", setup.stem));
     #[cfg(test)]
-    PHASES.with(|phases| phases.borrow_mut().push(("ended", begun.elapsed().as_secs_f32())));
+    PHASES.with(|phases| {
+        let mut phases = phases.borrow_mut();
+        for name in ["cut", "hooks"] {
+            let mark = format!("underleaf-{name}=");
+            let Some(at) = log.rfind(&mark).map(|at| at + mark.len()) else { continue };
+            let Ok(tex) = log[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<f32>() else { continue };
+            let since = running.launched + Duration::from_secs_f32(tex / 65536.0);
+            phases.push((name, since.saturating_duration_since(begun).as_secs_f32()));
+        }
+        phases.push(("ended", begun.elapsed().as_secs_f32()));
+    });
     let synctex = relink(&synctex, &running.fifos).map(|()| synctex);
     if let Some(synctex) = &synctex {
         let mut texts = vec![(setup.root.clone(), now.root.concat())];
@@ -1039,11 +1064,28 @@ impl Standby {
     }
 
     #[cfg(test)]
-    pub(super) fn ready(&mut self) {
+    pub(super) fn ready(&mut self) -> f32 {
         let begun = Instant::now();
         while self.running.feeder.as_ref().is_some_and(|feeder| !feeder.is_finished()) && begun.elapsed() < LIMIT {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let pid = self.running.process.child.id().to_string();
+        let time = || std::process::Command::new("ps").args(["-o", "time=", "-p", &pid]).output().map(|out| out.stdout).unwrap_or_default();
+        let mut last = time();
+        let mut still = 0;
+        let mut parked = self.running.launched.elapsed();
+        while still < 3 && begun.elapsed() < LIMIT {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = time();
+            if now != last {
+                still = 0;
+                parked = self.running.launched.elapsed();
+            } else {
+                still += 1;
+            }
+            last = now;
+        }
+        parked.as_secs_f32()
     }
 }
 
