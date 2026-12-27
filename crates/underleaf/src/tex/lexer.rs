@@ -23,6 +23,46 @@ pub struct ScanState {
     awaiting: Option<Group>,
     awaiting_in: bool,
     math: Option<(Math, usize)>,
+    verbatim_names: Vec<String>,
+}
+
+impl ScanState {
+    pub fn for_text(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut verbatim_names = Vec::new();
+        for (at, _) in text.match_indices('\\') {
+            let (name, after) = read_command_name(bytes, at);
+            let window = &bytes[..bytes.len().min(after + ARGUMENT)];
+            let defined = match name {
+                "newminted" => argument(text, window, after, b'[', b']').map(str::to_string).or_else(|| {
+                    argument(text, window, skip_options(window, after), b'{', b'}').map(|language| format!("{language}code"))
+                }),
+                "lstnewenvironment" | "DefineVerbatimEnvironment" | "newtcblisting" | "renewtcblisting" | "NewTCBListing"
+                | "RenewTCBListing" | "DeclareTCBListing" | "ProvideTCBListing" => {
+                    argument(text, window, skip_options(window, after), b'{', b'}').map(str::to_string)
+                }
+                _ => None,
+            };
+            verbatim_names.extend(defined);
+        }
+        Self { verbatim_names, ..Self::default() }
+    }
+
+    fn is_verbatim(&self, env: &str) -> bool {
+        let lower = env.to_ascii_lowercase();
+        is_verbatim_env(env)
+            || ["verbatim", "listing", "code"].into_iter().any(|part| lower.contains(part))
+            || self.verbatim_names.iter().any(|name| name == env)
+    }
+}
+
+fn argument<'a>(text: &'a str, window: &[u8], at: usize, open: u8, close: u8) -> Option<&'a str> {
+    let start = skip_ws(window, at);
+    let end = skip_group(window, at, open, close)?;
+    if window[end - 1] != close {
+        return None;
+    }
+    Some(text[start + 1..end - 1].trim()).filter(|name| !name.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +134,8 @@ pub fn is_verbatim_env(name: &str) -> bool {
             | "BVerbatim"
             | "LVerbatim"
             | "SaveVerbatim"
+            | "spverbatim"
+            | "verbatimtab"
             | "lstlisting"
             | "minted"
             | "tcblisting"
@@ -397,7 +439,7 @@ fn scan_command(line: &str, start: usize, state: &mut ScanState, scan: &mut Line
         "foreach" | "pgfplotsforeachungrouped" => state.awaiting_in = true,
         "begin" | "end" => {
             let Some((env, end)) = environment(line, after) else { return after };
-            if name == "begin" && is_verbatim_env(env) {
+            if name == "begin" && state.is_verbatim(env) {
                 let close = format!("\\end{{{env}}}");
                 let close_end = line[end..].find(&close).map(|at| end + at + close.len());
                 if close_end.is_none() {

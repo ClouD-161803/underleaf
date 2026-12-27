@@ -909,6 +909,24 @@ fn messages_of_packages_are_left_alone() {
 }
 
 #[test]
+fn environments_that_a_paper_makes_verbatim_are_left_alone() {
+    let body = "a ... e.g. b \\ref{c}\n";
+    let mut text = String::from(concat!(
+        "\\lstnewenvironment{python}{}{}\n",
+        "\\DefineVerbatimEnvironment{tide}{Verbatim}{}\n",
+        "\\newminted{julia}{}\n",
+        "\\newminted[surge]{c}{}\n",
+        "\\newtcblisting[auto counter]{moon}{}\n",
+    ));
+    for env in ["python", "tide", "juliacode", "surge", "moon", "spverbatim", "verbatimtab", "MyListing"] {
+        text.push_str(&format!("\\begin{{{env}}}\n{body}\\end{{{env}}}\n"));
+    }
+    assert_eq!(fix_all(&text).text, text);
+    let plain = format!("\\begin{{python}}\n{body}\\end{{python}}\n");
+    assert_eq!(fix_all(&plain).text, "\\begin{python}\na \\dots{} e.g.\\ b~\\ref{c}\n\\end{python}\n");
+}
+
+#[test]
 fn dots_between_numbers_stay() {
     let text = "\\includepdf[pages=1...5]{a.pdf} or 1...5\n";
     assert_eq!(fix_all(text).text, text);

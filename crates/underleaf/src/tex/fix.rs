@@ -175,7 +175,7 @@ pub fn fix_lines(text: &str, allowed_lines: &BTreeSet<usize>) -> FixResult {
         return result;
     }
     let lines = split_lines_with_endings(text);
-    let mut state = ScanState::default();
+    let mut state = ScanState::for_text(text);
     for (index, (body, ending)) in lines.iter().enumerate() {
         let scan = scan_line(body, &mut state);
         if allowed_lines.contains(&(index + 1)) {
