@@ -72,10 +72,10 @@ fn run_git(dir: &Path, args: &[&str]) {
 fn fix_testdocs_pairs_and_idempotency() {
     let root = testdocs_root().join("fix");
     let cases = [
-        ("spacing", 6usize),
+        ("spacing", 4usize),
         ("punctuation", 4usize),
         ("unchanged", 0usize),
-        ("combined", 6usize),
+        ("combined", 5usize),
     ];
     for (name, expected_fixes) in cases {
         let before = std::fs::read_to_string(root.join(name).join("before.tex")).unwrap();
@@ -128,16 +128,16 @@ fn fix_ref_and_cite_variants_and_exclusions() {
         "Attached word\\eqref{eq:1} and text\\citep{k2020} and starred Section \\ref*{s1}.\n",
     );
     let expected = concat!(
-        "See Section~\\ref{a}, Eq.~\\eqref{b}, page~\\pageref{c}, and~\\cite{d},~\\citep{e},~\\parencite{f},~\\autocite{g}.\n",
+        "See Section~\\ref{a}, Eq.~\\eqref{b}, page~\\pageref{c}, and~\\cite{d},~\\citep{e},~\\parencite{f}, \\autocite{g}.\n",
         "No tie for \\cref{a}, \\Cref{b}, \\citet{c}, \\autoref{d}, \\href{https://x}{y}, \\label{z}.\n",
         "No tie after (\\ref{a}), Equations~\\eqref{a}--\\eqref{b}, \\,\\eqref{c}, or \\item \\cite{d}.\n",
         "\\cite{start} at start of line.\n",
         "    \\ref{indented} indented.\n",
-        "Attached word~\\eqref{eq:1} and text~\\citep{k2020} and starred Section~\\ref*{s1}.\n",
+        "Attached word\\eqref{eq:1} and text\\citep{k2020} and starred Section~\\ref*{s1}.\n",
     );
     let res = fix_all(src);
     assert_eq!(res.text, expected);
-    assert_eq!(res.fixes, 10);
+    assert_eq!(res.fixes, 7);
     assert_eq!(fix_all(&res.text).fixes, 0);
 }
 
@@ -740,10 +740,11 @@ fn dots_in_a_list_after_an_equals_sign_stay() {
 }
 
 #[test]
-fn a_tie_without_a_space_needs_a_word_before_it() {
+fn a_tie_is_put_only_in_place_of_a_space() {
     let text = "Assumption A\\ref{as:1}, Fig.~S\\ref{fig:s1}, 3\\ref{sub:a}, and claim\\footcite{k} or claim \\footcite{k}.\n";
     assert_eq!(fix_all(text).text, text);
-    assert_eq!(fix_all("Section\\ref{a}\n").text, "Section~\\ref{a}\n");
+    let text = "Section\\ref{a}, a claim\\cite{k}, a claim \\autocite{k}.\n";
+    assert_eq!(fix_all(text).text, text);
 }
 
 #[test]

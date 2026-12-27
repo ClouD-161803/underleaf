@@ -13,7 +13,7 @@ const BLANK: [char; 2] = [' ', '\t'];
 fn is_tied(name: &str) -> bool {
     matches!(
         name,
-        "ref" | "eqref" | "pageref" | "vref" | "fref" | "cite" | "citep" | "parencite" | "autocite" | "citeyearpar"
+        "ref" | "eqref" | "pageref" | "vref" | "fref" | "cite" | "citep" | "parencite" | "citeyearpar"
     )
 }
 
@@ -99,10 +99,6 @@ fn takes_tie(before: &str) -> bool {
     }
 }
 
-fn ends_in_word(before: &str) -> bool {
-    last_command(before).is_none() && before.chars().rev().take(2).filter(|c| c.is_alphabetic()).count() == 2
-}
-
 fn is_abbreviation(line: &str, i: usize) -> bool {
     let bytes = &line.as_bytes()[i..];
     let known = matches!(bytes, [b'e' | b'E', b'.', b'g', b'.', b' ', ..] | [b'i' | b'I', b'.', b'e', b'.', b' ', ..]);
@@ -151,8 +147,7 @@ fn fix_line(line: &str, scan: &LineScan, text_follows: bool) -> (String, usize) 
             let star = after + usize::from(bytes.get(after) == Some(&b'*'));
             if is_tied(name) && matches!(bytes.get(star), Some(b'{' | b'[')) && !scan.is_protected(i, star) {
                 let before = out.trim_end_matches(BLANK).len();
-                let tie = if before < out.len() { takes_tie(&out[..before]) } else { ends_in_word(&out) };
-                if tie {
+                if before < out.len() && takes_tie(&out[..before]) {
                     out.truncate(before);
                     out.push('~');
                     fixes += 1;
