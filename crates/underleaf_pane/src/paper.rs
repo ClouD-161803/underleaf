@@ -666,15 +666,32 @@ pub fn is_source(path: &Path) -> bool {
         && !GENERATED.iter().any(|ending| name.ends_with(ending))
 }
 
+struct Follows(bool);
+
+impl Global for Follows {}
+
 pub fn follows(cx: &App) -> bool {
-    KeyValueStore::global(cx)
-        .read_kvp(FOLLOW)
-        .log_err()
-        .flatten()
-        .is_none()
+    cx.try_global::<Follows>().map_or_else(
+        || {
+            KeyValueStore::global(cx)
+                .read_kvp(FOLLOW)
+                .log_err()
+                .flatten()
+                .is_none()
+        },
+        |follows| follows.0,
+    )
 }
 
-pub fn set_follows(follows: bool, cx: &App) {
+pub fn load_follows(cx: &mut App) {
+    if !cx.has_global::<Follows>() {
+        let follows = follows(cx);
+        cx.set_global(Follows(follows));
+    }
+}
+
+pub fn set_follows(follows: bool, cx: &mut App) {
+    cx.set_global(Follows(follows));
     let store = KeyValueStore::global(cx);
     cx.background_spawn(async move {
         if follows {

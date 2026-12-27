@@ -46,7 +46,7 @@ use crate::{
     ToggleWindow,
     motion::follow,
     open_origin,
-    paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
+    paper::{BuildState, Key, Paper, PaperEvent, follows, load_follows, set_follows},
     persistence::{keep_place, last_place},
     recent_fixes, save_and_build,
     switches::{self, Switch},
@@ -194,7 +194,6 @@ pub struct PdfView {
     scrolled: bool,
     followed: Option<(PathBuf, u32)>,
     pressed: Option<Point<Pixels>>,
-    follows: bool,
     sent: Option<(PathBuf, Position)>,
     flip: Option<Flip>,
     figures: HashMap<usize, (usize, Vec<Switch>)>,
@@ -215,6 +214,7 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&paper, Self::paper_changed);
+        load_follows(cx);
         let mut this = Self {
             paper,
             project,
@@ -242,7 +242,6 @@ impl PdfView {
             scrolled: false,
             followed: None,
             pressed: None,
-            follows: follows(cx),
             sent: None,
             flip: None,
             figures: HashMap::new(),
@@ -415,7 +414,7 @@ impl PdfView {
         let looked = self
             .gesture
             .is_some_and(|(_, last)| last.elapsed() < LOOKED);
-        if !self.follows
+        if !follows(cx)
             || self.view.is_selecting()
             || self.view.viewport().window_size().width <= 0.0
             || sent.is_some_and(|sent| sent == (path.clone(), position))
@@ -454,8 +453,7 @@ impl PdfView {
     }
 
     pub fn toggle_follow(&mut self, _: &ToggleFollow, _: &mut Window, cx: &mut Context<Self>) {
-        self.follows = !self.follows;
-        set_follows(self.follows, cx);
+        set_follows(!follows(cx), cx);
         cx.notify();
     }
 
@@ -1557,7 +1555,7 @@ impl PdfView {
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let options = self.paper.read(cx).options().clone();
         let focus = self.focus_handle.clone();
-        let follows = self.follows;
+        let follows = follows(cx);
         let workspace = self.workspace.clone();
         let view = cx.weak_entity();
         PopoverMenu::new("build-menu")
