@@ -825,7 +825,7 @@ impl PdfView {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                if this.paper == paper {
+                if this.paper == paper && this.theme(cx) != Theme::Light {
                     this.open_figure_menu(figure, position, window, cx);
                 }
             })
