@@ -215,6 +215,46 @@ fn paper_is_built_outside_its_folder() {
     assert_eq!(std::fs::metadata(&pdf).unwrap().modified().unwrap(), made);
 }
 
+type Snapshot = Vec<(PathBuf, Option<(Vec<u8>, std::time::SystemTime)>)>;
+
+fn snapshot(folder: &Folder, name: &str) -> Snapshot {
+    let file = |path: &Path| {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        path.is_file().then(|| (std::fs::read(path).unwrap(), modified))
+    };
+    folder
+        .listing(name)
+        .into_iter()
+        .map(|path| {
+            let file = file(&path);
+            (path, file)
+        })
+        .collect()
+}
+
+fn changed(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
+    let gone = before.iter().filter(|entry| !after.contains(entry));
+    let new = after.iter().filter(|entry| !before.contains(entry));
+    gone.chain(new).map(|(path, _)| path.clone()).collect()
+}
+
+#[test]
+fn a_build_out_of_place_leaves_the_paper_as_it_was() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    let before = snapshot(&folder, "paper");
+    let outcome = run(&target);
+    assert!(outcome.ok && !outcome.in_place, "{outcome:?}");
+    assert_eq!(changed(&before, &snapshot(&folder, "paper")), Vec::<PathBuf>::new());
+    let name = "paper/sections/introduction.tex";
+    let text = std::fs::read_to_string(folder.path(name)).unwrap();
+    folder.write(name, &format!("{text}\n\\nope\n"));
+    let before = snapshot(&folder, "paper");
+    let outcome = run(&target);
+    assert!(!outcome.ok && !outcome.in_place, "{outcome:?}");
+    assert_eq!(changed(&before, &snapshot(&folder, "paper")), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn good_pdf_stays_after_a_failure() {
     let folder = Folder::with(&[("p/main.tex", PLAIN)]);
