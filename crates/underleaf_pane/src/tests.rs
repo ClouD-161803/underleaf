@@ -1541,6 +1541,7 @@ async fn read(cx: &mut TestAppContext) -> (Folder, Entity<PdfView>, VisualTestCo
     view.update_in(&mut window, |view, window, cx| {
         view.focus_handle(cx).focus(window, cx)
     });
+    wait(&mut window, |cx| caret(&view, cx).is_some()).await;
     (folder, view, window)
 }
 
