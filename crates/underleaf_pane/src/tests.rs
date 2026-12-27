@@ -1446,10 +1446,11 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
 #[gpui::test]
 async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
     let (_, workspace, cx) = open_folder(serde_json::json!({"a.txt": "one"}), cx).await;
-    let actions: [Box<dyn gpui::Action>; 3] = [
+    let actions: [Box<dyn gpui::Action>; 4] = [
         Box::new(crate::OpenPdf),
         Box::new(crate::SaveCopy),
         Box::new(crate::OpenLog),
+        Box::new(crate::CountWords),
     ];
     workspace.update_in(cx, |workspace, window, cx| {
         window.focus(&workspace.active_pane().focus_handle(cx), cx)

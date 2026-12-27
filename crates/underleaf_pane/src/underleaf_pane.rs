@@ -545,14 +545,7 @@ fn open_pdf(
         reveal(workspace, &view, window, cx);
         return;
     }
-    let path = active_tex(workspace, cx).or_else(|| {
-        if !workspace.project().read(cx).is_local() {
-            return None;
-        }
-        let worktree = workspace.visible_worktrees(cx).next()?;
-        Some(worktree.read(cx).abs_path().to_path_buf())
-    });
-    let Some(path) = path else {
+    let Some(path) = source_or_folder(workspace, cx) else {
         tell(workspace, text::NO_ROOT.into(), cx);
         return;
     };
@@ -569,6 +562,16 @@ fn open_pdf(
         })
     })
     .detach_and_log_err(cx);
+}
+
+fn source_or_folder(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    active_tex(workspace, cx).or_else(|| {
+        if !workspace.project().read(cx).is_local() {
+            return None;
+        }
+        let worktree = workspace.visible_worktrees(cx).next()?;
+        Some(worktree.read(cx).abs_path().to_path_buf())
+    })
 }
 
 fn recompile(
@@ -786,15 +789,24 @@ fn count_words(
     _: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(shown) = shown_target(workspace, cx) else {
+    let shown = shown_target(workspace, cx).map(|shown| shown.root);
+    let Some(path) = shown.clone().or_else(|| source_or_folder(workspace, cx)) else {
+        tell(workspace, text::NO_ROOT.into(), cx);
         return;
     };
-    let count = guarded(cx, move || tex::count_words(&shown.root).log_err());
-    cx.spawn(async move |workspace, cx| {
-        let Some(count) = count.await else {
-            return Ok(());
+    let count = guarded(cx, move || {
+        let root = match shown {
+            Some(root) => root,
+            None => build::find_root(&path, None)?,
         };
-        workspace.update(cx, |workspace, cx| tell(workspace, text::words(&count), cx))
+        tex::count_words(&root).log_err()
+    });
+    cx.spawn(async move |workspace, cx| {
+        let message = match count.await {
+            Some(count) => text::words(&count),
+            None => text::NO_ROOT.into(),
+        };
+        workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
     })
     .detach_and_log_err(cx);
 }
