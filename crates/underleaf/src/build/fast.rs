@@ -26,7 +26,7 @@ const DROPPED: &[&str] = &[
     "file-line-error", "output-format", "draftmode",
 ];
 const ENGINES: &[&str] = &["pdflatex"];
-const SETTINGS: &str = r"\pdfcompresslevel=0\pdfobjcompresslevel=0\nofiles";
+const SETTINGS: &str = r"\pdfcompresslevel=0\pdfobjcompresslevel=0\AddToHook{begindocument/before}{\nofiles}";
 const FROZEN: &str = r"\PassOptionsToPackage{frozencache}{minted}";
 const END: &str = "\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\end{document}\n";
 const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "global", "csname", "expandafter", "newcommand", "renewcommand", "providecommand"];
@@ -151,6 +151,12 @@ impl Drop for Running {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PHASES: std::cell::RefCell<Vec<(&'static str, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Standby {
     setup: Setup,
     plan: Plan,
@@ -246,6 +252,24 @@ fn engine_of(transcript: &str, source: &str, work: &Path, path: &OsString) -> Op
     found
 }
 
+fn engine_of_log(log: &str, path: &OsString) -> Option<Engine> {
+    let mut lines = log.lines();
+    if !lines.next()?.starts_with("This is pdfTeX,") {
+        return None;
+    }
+    let mut args = Vec::new();
+    for line in lines.take(8) {
+        let line = line.trim();
+        if line == "\\write18 enabled." {
+            args.push("-shell-escape".to_string());
+        } else if line == "\\write18 disabled." {
+            args.push("-no-shell-escape".to_string());
+        }
+    }
+    let program = std::env::split_paths(path).map(|folder| folder.join("pdflatex")).find(|path| path.is_file())?;
+    Some(Engine { program, args })
+}
+
 fn setup(target: &Target, options: &Options) -> Option<Setup> {
     if target.figure.is_some() || options.draft || run::building(target) {
         return None;
@@ -255,7 +279,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
         return None;
     }
     let stem = run::stem(target);
-    let home = real(&target.folder());
+    let home = clean(&target.folder());
     let synctex = home.join(format!("{stem}.synctex.gz"));
     let work = home.join("work");
     let fast = home.join("fast");
@@ -275,7 +299,9 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
             engine
         }
         None if transcript.contains("All targets") && transcript.contains("up-to-date") => {
-            serde_json::from_slice(&std::fs::read(&saved).ok()?).ok()?
+            let kept = std::fs::read(&saved).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            let log = || engine_of_log(&read(&work.join(format!("{stem}.log")))?, &path);
+            kept.or_else(log)?
         }
         None => {
             let _ = std::fs::remove_file(&saved);
@@ -831,6 +857,8 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
         _ => None,
     };
     fed?;
+    #[cfg(test)]
+    PHASES.with(|phases| phases.borrow_mut().push(("fed", begun.elapsed().as_secs_f32())));
     if !wait(&mut running.process, cancel, begun + LIMIT)? {
         return None;
     }
@@ -844,7 +872,16 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
         return None;
     }
     let synctex = running.folder.join(format!("{}.synctex", setup.stem));
+    #[cfg(test)]
+    PHASES.with(|phases| phases.borrow_mut().push(("ended", begun.elapsed().as_secs_f32())));
     let synctex = relink(&synctex, &running.fifos).map(|()| synctex);
+    if let Some(synctex) = &synctex {
+        let mut texts = vec![(setup.root.clone(), now.root.concat())];
+        if let (Some(inner), Some(lines)) = (&plan.child, &now.child) {
+            texts.push((inner.path.clone(), lines.concat()));
+        }
+        super::kept::keep_texts(synctex, &texts);
+    }
     for (fifo, _) in &running.fifos {
         let _ = std::fs::remove_file(fifo);
     }
@@ -933,6 +970,8 @@ impl Standby {
         drop(pipes);
         self.running.stop.store(true, Ordering::Relaxed);
         self.running.process.finish();
+        #[cfg(test)]
+        COLD.with(|cold| cold.set(true));
         let plan = Plan { point: 0, ..plan_for(&self.setup, now.root.clone(), Some(&edit))? };
         let now = Now { root: plan.root.clone(), child: plan.child.as_ref().map(|inner| inner.lines.clone()) };
         let from = match (&plan.child, &edit) {

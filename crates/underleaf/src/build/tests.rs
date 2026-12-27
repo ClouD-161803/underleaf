@@ -1303,7 +1303,7 @@ fn paragraphs(count: usize) -> String {
 }
 
 fn long_paper(count: usize) -> String {
-    format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\end{{document}}\n", paragraphs(count))
+    format!("\\documentclass{{article}}\n\\usepackage{{natbib}}\n\\begin{{document}}\n{}\\end{{document}}\n", paragraphs(count))
 }
 
 fn texts(pdf: &Path) -> Vec<String> {
@@ -1338,6 +1338,9 @@ fn same_as_exact(target: &Target, glimpse: &Glimpse, word: &str) {
     let inputs: Vec<&str> = synctex.lines().filter(|line| line.starts_with("Input:")).collect();
     assert!(inputs.iter().all(|line| !line.contains("/feed/")), "{inputs:?}");
     assert!(inputs.iter().any(|line| line.ends_with(&*target.root.to_string_lossy())), "{inputs:?}");
+    let kept = super::Kept::of(glimpse.synctex.as_ref().unwrap()).unwrap();
+    let root = std::fs::canonicalize(&target.root).unwrap();
+    assert_eq!(kept.read(&root).unwrap(), std::fs::read(&root).unwrap());
 }
 
 #[test]
@@ -1383,6 +1386,10 @@ fn glimpse_after_an_edit_in_a_child() {
     swap(&folder, child, "Zebu", "Yakko");
     let glimpse = standby.glimpse(&[folder.path(child)], &Cancel::default()).expect("warm glimpse");
     same_as_exact(&target, &glimpse, "Yakko");
+
+    let standby = ready(&target);
+    swap(&folder, "paper/main.tex", "We present", "\\nosuchtide We present");
+    assert_eq!(standby.glimpse(&[folder.path("paper/main.tex")], &Cancel::default()), None);
 }
 
 #[test]
@@ -1443,6 +1450,8 @@ fn a_standby_leaves_no_engine_behind() {
     assert!(!standby.stale());
     let group = standby.group();
     assert!(unsafe { libc::kill(-group, 0) } == 0);
+    let listed = std::process::Command::new("/usr/bin/pgrep").arg("-f").arg(folder.path("cache")).output().unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains(&group.to_string()));
     drop(standby);
     assert!(is_gone(group));
 
@@ -1470,4 +1479,91 @@ fn a_standby_is_stale_after_an_exact_build_changes_what_tex_reads_back() {
     swap(&folder, "p/main.tex", "\\section{Part 6}", "\\section{Part 6}\\label{six}See page \\pageref{six}.");
     assert!(run(&target).ok);
     assert!(standby.stale());
+}
+
+#[test]
+fn measure_the_fast_path() {
+    let (Some(roots), Some(out)) = (std::env::var_os("UNDERLEAF_FAST_ROOTS"), std::env::var_os("UNDERLEAF_FAST_OUT")) else { return };
+    let mut report = String::new();
+    for root in std::env::split_paths(&roots) {
+        let folder = Folder::new();
+        copy(root.parent().unwrap(), &folder.path("paper"));
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        let path = folder.path("paper").join(&name);
+        let target = paper(&path).within(&folder.path("cache"));
+        let first = run(&target);
+        let exact = run(&target);
+        report.push_str(&format!("{} ok={} exact warm {:.2}s\n", root.display(), first.ok && exact.ok, exact.seconds));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let begin = lines.iter().position(|line| line.contains("\\begin{document}")).unwrap();
+        let end = lines.iter().rposition(|line| line.contains("\\end{document}")).unwrap();
+        let prose: Vec<usize> = (begin + 1..end)
+            .filter(|at| lines[*at].len() > 60 && lines[*at].starts_with(|c: char| c.is_ascii_uppercase()) && lines[*at].contains(' '))
+            .collect();
+        for (place, fraction) in [("start", 0.1), ("middle", 0.5), ("end", 0.9)] {
+            let Some(&line) = prose.get((prose.len() as f64 * fraction) as usize) else { continue };
+            for (round, word) in ["Zq", "Zr"].iter().enumerate() {
+                let mut standby = target.standby(&Options::default());
+                let standby_made = standby.is_some();
+                if let Some(standby) = standby.as_mut() {
+                    standby.ready();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut all: Vec<String> = text.lines().map(str::to_string).collect();
+                let at = all[line].find(' ').unwrap();
+                all[line].insert_str(at + 1, &format!("{word} "));
+                std::fs::write(&path, all.join("\n") + "\n").unwrap();
+                super::fast::COLD.with(|cold| cold.set(false));
+                super::fast::PHASES.with(|phases| phases.borrow_mut().clear());
+                let begun = Instant::now();
+                let glimpse = standby.and_then(|standby| standby.glimpse(std::slice::from_ref(&path), &Cancel::default()));
+                let fast = begun.elapsed().as_secs_f32();
+                let cold = super::fast::COLD.with(|cold| cold.get());
+                let begun = Instant::now();
+                let exact = run(&target);
+                let slow = begun.elapsed().as_secs_f32();
+                let case = match (&glimpse, cold) {
+                    (None, _) => "none",
+                    (Some(_), true) => "cold",
+                    (Some(_), false) => "warm",
+                };
+                if glimpse.is_none() {
+                    let fast = target.folder().join("fast");
+                    let newest = std::fs::read_dir(&fast).unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).max();
+                    let log = newest.and_then(|newest| std::fs::read_to_string(fast.join(newest.to_string()).join(name.replace(".tex", ".log"))).ok());
+                    let tail: Vec<String> = log.unwrap_or_default().lines().rev().take(6).map(str::to_string).collect();
+                    report.push_str(&format!("    standby {} log {:?}\n", if standby_made { "made" } else { "none" }, tail));
+                }
+                let phases = super::fast::PHASES.with(|phases| phases.borrow().clone());
+                let pages = glimpse.as_ref().map_or(0, |glimpse| glimpse.pages);
+                let total = exact.pdf.as_ref().map_or(0, |pdf| texts(pdf).len());
+                report.push_str(&format!(
+                    "  {place:6} line {:4} round {} {case:4} glimpse {fast:.3}s pages {pages}/{total} exact {slow:.2}s ratio {:.1}% {phases:?}\n",
+                    line + 1,
+                    round + 1,
+                    100.0 * fast / slow
+                ));
+            }
+        }
+    }
+    std::fs::write(out, report).unwrap();
+}
+
+#[test]
+fn a_standby_runs_tex_as_the_exact_build_did() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(6)), ("p/latexmkrc", "$pdflatex = 'pdflatex -shell-escape %O %S';\n")]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    assert!(run(&target).ok);
+    for word in ["Zebra", "Yak"] {
+        let standby = ready(&target);
+        swap(&folder, "p/main.tex", "Mark3x1", word);
+        let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+        let log = std::fs::read_to_string(glimpse.pdf.with_extension("log")).unwrap();
+        assert!(log.lines().take(5).any(|line| line.trim() == "\\write18 enabled."), "{log}");
+        swap(&folder, "p/main.tex", word, "Mark3x1");
+        assert!(run(&target).ok);
+    }
 }
