@@ -214,6 +214,19 @@ fn body_text_and_math_are_exact() {
 }
 
 #[test]
+fn a_line_of_a_figure_file_leads_to_its_figure() {
+    let paper = paper();
+    let (page, caption) = paper.printed("|Equilibriumtidalgeometry");
+    assert_eq!(paper.printed("Horizontaltrac|tiveforceMoon").0, page);
+    let top = paper.pages[page].glyphs[caption].rect.y0;
+    for line in [0, 2, 34] {
+        let spot = paper.forward("figures/diagram.tex", Position { line, column: 0 }, None);
+        assert_eq!(spot.page, page, "{line}");
+        assert!(spot.rect.y1 <= top + 1.0, "{line} {spot:?}");
+    }
+}
+
+#[test]
 fn a_heading_wins_over_its_entry_in_the_contents() {
     let paper = paper();
     paper.check(
