@@ -247,7 +247,7 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
             continue;
         }
         let context: Vec<&str> = lines[index + 1..].iter().take(12).copied().collect();
-        let mut text = message.to_string();
+        let mut text = message.strip_suffix(" .").map_or(message.to_string(), |rest| format!("{rest}."));
         if message.starts_with("Emergency stop") {
             let reason = context.iter().find_map(|line| line.strip_prefix("*** ("));
             let lost = reason.is_some_and(|reason| reason.contains("no legal \\end found"));

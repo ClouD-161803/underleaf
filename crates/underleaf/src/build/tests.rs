@@ -1175,3 +1175,10 @@ fn draft_keeps_the_commands_of_the_paper() {
     assert!(outcome.ok, "{outcome:?}");
     assert!(std::fs::read_to_string(marker).unwrap().contains("\\PassOptionsToPackage{draft}{graphicx}"));
 }
+
+#[test]
+fn no_space_before_the_full_stop_of_a_message() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let report = read_log(&folder, "! File ended while scanning use of \\textbf .\n");
+    assert_eq!(report.findings[0].message, "File ended while scanning use of \\textbf.");
+}
