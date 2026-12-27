@@ -1204,6 +1204,58 @@ async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn cmd_and_the_wheel_zoom_the_docked_pdf(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let state = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (view.viewport().scale(), view.viewport().mode())
+        })
+    };
+    let at = view.read_with(cx, |view, _| {
+        let (x, y) = view.local(point(px(0.0), px(0.0)));
+        let window = view.viewport().window_size();
+        point(px(window.width * 0.5 - x), px(window.height * 0.5 - y))
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    for (delta, times) in [(14.0, 10), (-14.0, 10), (80.0, 5)] {
+        cx.dispatch_action(FitText);
+        let (fit, mode) = state(cx);
+        assert_eq!(mode, underleaf::view::Mode::FitText);
+        let hit = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let (x, y) = view.local(at);
+                view.viewport().hit(x, y).unwrap()
+            })
+        };
+        let before = hit(cx);
+        for _ in 0..times {
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                modifiers: Modifiers::command(),
+                ..Default::default()
+            });
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        rest(cx);
+        let (zoomed, mode) = state(cx);
+        assert_eq!(mode, underleaf::view::Mode::Free);
+        let factor = (delta * times as f32 * 0.004_f32).exp();
+        assert!((zoomed / fit / factor - 1.0).abs() < 0.001);
+        let after = hit(cx);
+        assert_eq!(after.page, before.page);
+        assert!((after.x - before.x).abs() < 0.1 && (after.y - before.y).abs() < 0.1);
+    }
+}
+
+#[gpui::test]
 async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
