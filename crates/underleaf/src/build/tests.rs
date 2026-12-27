@@ -1766,15 +1766,19 @@ fn no_glimpse_of_a_text_read_at_more_than_one_place() {
     assert!(target.standby_of(&Options::default(), &[(folder.path("p/part.tex"), "New part.\n".into())]).is_none());
 }
 
-#[test]
-fn an_input_tex_skips_is_neither_waited_for_nor_counted() {
+fn skipping() -> Folder {
     let main = format!(
         "\\documentclass{{article}}\n\\let\\myend\\endgroup\n\\def\\eat#1\\done{{}}\n\\begin{{document}}\n{}\\iftrue\nKeep\n\\else\n\\input{{extra}}\n\\fi\n\n{}\\eat\n\\input{{other}}\n\\done\n\n{}\\end{{document}}\n",
         paragraphs(3),
         paragraphs(2),
         paragraphs(3)
     );
-    let folder = Folder::with(&[("p/main.tex", &main), ("p/extra.tex", "Extra.\n"), ("p/other.tex", "Other.\n")]);
+    Folder::with(&[("p/main.tex", &main), ("p/extra.tex", "Extra.\n"), ("p/other.tex", "Other.\n")])
+}
+
+#[test]
+fn an_input_tex_skips_is_neither_waited_for_nor_counted() {
+    let folder = skipping();
     let target = folder.target("p/main.tex");
     assert!(run(&target).ok);
     let depth = super::fast::root_depths(&std::fs::read_to_string(folder.path("p/main.tex")).unwrap().split_inclusive('\n').map(|line| line.as_bytes().to_vec()).collect::<Vec<_>>());
@@ -1785,6 +1789,92 @@ fn an_input_tex_skips_is_neither_waited_for_nor_counted() {
         assert_eq!(standby.glimpse_of(&[(folder.path(name), "Changed.\n".into())], &Cancel::default()), None);
         assert!(begun.elapsed() < Duration::from_secs(10), "{name}");
     }
+}
+
+#[test]
+fn a_glimpse_of_a_skipped_text_leaves_the_next_standby_working() {
+    let folder = skipping();
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    assert_eq!(ready(&target).glimpse_of(&[(folder.path("p/other.tex"), "Changed.\n".into())], &Cancel::default()), None);
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark1x2", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+    same_as_exact(&target, &glimpse, "Zebra");
+}
+
+#[test]
+fn a_standby_that_cannot_be_fed_is_stale_and_ended() {
+    let main = format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\input{{gate}}\n\\input{{other}}\n\n{}\\end{{document}}\n", paragraphs(2), paragraphs(2));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/gate.tex", "Gate.\n"), ("p/other.tex", "Other.\n")]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    std::fs::remove_file(folder.path("p/gate.tex")).unwrap();
+    let gate = std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(folder.path("p/gate.tex").into_os_string())).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o644) }, 0);
+    let edit = target.folder().join("fast").join("main").join("edit.json");
+    std::fs::create_dir_all(edit.parent().unwrap()).unwrap();
+    let other = std::fs::canonicalize(folder.path("p/other.tex")).unwrap();
+    std::fs::write(&edit, serde_json::json!({ "file": other, "line": 0 }).to_string()).unwrap();
+    let standby = target.standby(&Options::default()).expect("standby");
+    assert!(standby.child());
+    let begun = Instant::now();
+    while !standby.stale() {
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(standby.group()));
+}
+
+#[test]
+fn a_standby_waits_for_an_engine_that_stalls() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(20))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let mut standby = target.standby(&Options::default()).expect("standby");
+    let group = standby.group();
+    unsafe { libc::kill(-group, libc::SIGSTOP) };
+    std::thread::sleep(Duration::from_secs(1));
+    unsafe { libc::kill(-group, libc::SIGCONT) };
+    standby.ready();
+    assert!(!standby.stale());
+    swap(&folder, "p/main.tex", "Mark12x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+    same_as_exact(&target, &glimpse, "Zebra");
+}
+
+#[test]
+fn a_glimpse_reads_no_pipe() {
+    if !super::fast::confined() {
+        return;
+    }
+    let main = format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\input{{|\"echo Piped\"}}\n\n{}\\end{{document}}\n", paragraphs(3), paragraphs(6));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/latexmkrc", "$pdflatex = 'pdflatex -shell-escape %O %S';\n")]);
+    let target = folder.target("p/main.tex");
+    let exact = run(&target);
+    assert!(exact.ok);
+    let log = std::fs::read_to_string(target.folder().join("work").join("main.log")).unwrap();
+    assert!(log.contains("(|echo Piped") && !log.contains("runsystem("), "{log}");
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark1x2", "Zebra");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+}
+
+#[test]
+fn an_exact_build_with_nothing_to_do_keeps_the_patience() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(20))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let state = target.folder().join("main.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    json["outcome"]["seconds"] = serde_json::json!(10.0);
+    std::fs::write(&state, json.to_string()).unwrap();
+    assert_eq!(target.standby(&Options::default()).expect("before").patience(), Duration::from_secs(20));
+    let again = run(&target);
+    assert!(again.ok && again.seconds < 1.5, "{}", again.seconds);
+    let transcript = std::fs::read_to_string(target.folder().join("main.txt")).unwrap();
+    assert!(transcript.contains("up-to-date"), "{transcript}");
+    assert_eq!(target.standby(&Options::default()).expect("after").patience(), Duration::from_secs(20));
 }
 
 #[test]
@@ -1945,6 +2035,9 @@ fn halted_engines() {
     for target in &targets {
         assert!(run(target).ok);
     }
+    let later = ready(&targets[2]);
+    swap(&folder, names[2], "Mark12x3", "Zebra");
+    later.glimpse(&[folder.path(names[2])], &Cancel::default()).expect("later");
     let standbys: Vec<Standby> = std::thread::scope(|scope| {
         let threads: Vec<_> = targets.iter().map(|target| scope.spawn(|| ready(target))).collect();
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
@@ -1968,6 +2061,13 @@ fn halted_engines() {
     assert!(targets[1].standby(&Options::default()).is_none());
     super::resume();
     assert!(targets[1].standby(&Options::default()).is_some());
+    let mut standbys = standbys;
+    swap(&folder, names[2], "Mark2x1", "Yak");
+    super::fast::COLD.with(|cold| cold.set(false));
+    let parked = standbys.remove(2);
+    assert!(parked.point() > 3);
+    assert_eq!(parked.glimpse(&[folder.path(names[2])], &Cancel::default()), None);
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
     drop(standbys);
 }
 
