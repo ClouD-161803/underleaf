@@ -374,8 +374,8 @@ struct Attempt {
 
 fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Error> {
     let passed = run(job, cancel)?;
+    let unsettled = !passed && read(&job.transcript).is_some_and(|text| text.contains("needed too many passes"));
     let pdf = job.out.join(format!("{}.pdf", job.stem));
-    let ok = passed && pdf.is_file();
     let mut sources = place.sources.clone();
     for path in listed(place, &job.stem) {
         if !sources.contains(&path) {
@@ -383,9 +383,11 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
         }
     }
     place.sources = sources.clone();
-    place.passed = ok;
+    place.passed = (passed || unsettled) && pdf.is_file();
     let log = job.out.join(format!("{}.log", job.stem));
     let mut report = read(&log).map(|text| read_log(&text, place)).unwrap_or_default();
+    let ok = place.passed && (passed || report.errors == 0);
+    place.passed = ok;
     let blg = job.out.join(format!("{}.blg", job.stem));
     let mut bibliography = false;
     let mut shown = log;

@@ -989,3 +989,18 @@ fn a_fatal_error_of_pdftex_is_read() {
     assert_eq!(report.findings.len(), 1);
     assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (6, "figs/plot"));
 }
+
+#[test]
+fn a_paper_that_never_settles_is_shown() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let target = folder.target("p/main.tex");
+    let good = run(&target);
+    let bytes = std::fs::read(good.pdf.as_ref().unwrap()).unwrap();
+    folder.write(
+        "p/main.tex",
+        "\\documentclass{article}\\makeatletter\\providecommand\\n{0}\\AtEndDocument{\\immediate\\write\\@auxout{\\gdef\\string\\n{\\the\\numexpr\\n+1\\relax}}}\\begin{document}\\n\\end{document}\n",
+    );
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+    assert_ne!(std::fs::read(outcome.pdf.as_ref().unwrap()).unwrap(), bytes);
+}
