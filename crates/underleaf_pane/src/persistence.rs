@@ -7,7 +7,7 @@ use db::{
     sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
     sqlez_macros::sql,
 };
-use gpui::{App, AppContext as _, Context, Entity, Task, TaskExt as _, WeakEntity, Window};
+use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity, Window};
 use project::Project;
 use underleaf::{
     build,
