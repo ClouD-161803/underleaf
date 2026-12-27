@@ -1098,3 +1098,18 @@ fn a_key_read_again_from_a_list_is_not_put_on_the_first_line() {
     let found: Vec<_> = read_log(&folder, log).findings.iter().map(|finding| (finding.line, finding.kind)).collect();
     assert_eq!(found, [(5, Kind::Citation)]);
 }
+
+#[test]
+fn only_an_error_of_a_file_read_again_is_swept() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\AtBeginDocument{\\nope}\n\\begin{document}\na\n\\end{document}\n")]);
+    let main = folder.path("p/main.tex");
+    let main = main.display();
+    let hook = format!(
+        "(./main.aux)\n\\openout1 = `main.aux'.\n\nLaTeX Font Info: one\nLaTeX Font Info: two\nLaTeX Font Info: three\n\n{main}:3: Undefined control sequence.\n\\__hook_toplevel begindocument ->\\nope \n\nl.3 \\begin{{document}}\n"
+    );
+    let stale = format!(
+        ") (./main.aux)\nRunaway argument?\n{{{{1}}{{1}}{{ \n{main}:3: File ended while scanning use of \\@newl@bel.\n<inserted text> \n\\par \nl.3 \\begin{{document}}\n"
+    );
+    assert!(!read_log(&folder, &hook).generated);
+    assert!(read_log(&folder, &stale).generated);
+}

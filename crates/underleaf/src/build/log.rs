@@ -268,7 +268,9 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         if let Some(found) = context.iter().find(|line| line.starts_with("l.")) {
             let rest = found[2..].trim_start_matches(|c: char| c.is_ascii_digit());
             raw.before = rest.trim().to_string();
-            raw.start = raw.before == "\\begin{document}";
+            let above = &lines[index.saturating_sub(3)..index];
+            raw.start = raw.before == "\\begin{document}"
+                && above.iter().any(|line| REREAD.iter().any(|extension| line.contains(&format!(".{extension})"))));
             if raw.file.is_none() {
                 raw.line = number_after(found, "l.").unwrap_or(0);
             }
