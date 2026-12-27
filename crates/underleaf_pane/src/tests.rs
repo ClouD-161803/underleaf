@@ -9,7 +9,7 @@ use std::{
 use editor::Editor;
 use futures::FutureExt as _;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, NoopTextSystem, Pixels, PinchEvent, Render, RenderImage,
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, canvas, point, prelude::*,
     px, size,
@@ -1204,6 +1204,62 @@ async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn cmd_and_the_wheel_zoom_the_docked_pdf(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let state = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (view.viewport().scale(), view.viewport().mode())
+        })
+    };
+    let at = view.read_with(cx, |view, _| {
+        let (x, y) = view.local(point(px(0.0), px(0.0)));
+        let window = view.viewport().window_size();
+        point(px(window.width * 0.5 - x), px(window.height * 0.5 - y))
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    for (delta, times) in [(14.0, 10), (-14.0, 10), (80.0, 2)] {
+        cx.dispatch_action(FitText);
+        let (fit, mode) = state(cx);
+        assert_eq!(mode, underleaf::view::Mode::FitText);
+        let hit = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let (x, y) = view.local(at);
+                view.viewport().hit(x, y).unwrap()
+            })
+        };
+        let before = hit(cx);
+        for _ in 0..times {
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                modifiers: Modifiers::command(),
+                ..Default::default()
+            });
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        rest(cx);
+        let (zoomed, mode) = state(cx);
+        assert_eq!(mode, underleaf::view::Mode::Free);
+        let factor = (delta * times as f32 * 0.004_f32).exp();
+        let reached = zoomed / fit / factor;
+        assert!((reached - 1.0).abs() < 0.001, "{delta} {fit} {zoomed}");
+        let after = hit(cx);
+        if delta > 0.0 {
+            let moved = (after.x - before.x, after.y - before.y);
+            assert_eq!(after.page, before.page);
+            assert!(moved.0.abs() < 0.1 && moved.1.abs() < 0.1, "{delta} {moved:?}");
+        }
+    }
+}
+
+#[gpui::test]
 async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
@@ -1475,6 +1531,184 @@ async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |view, cx| view.query(cx)), Some("y".into()));
     cx.simulate_keystrokes("escape 2 shift-g");
     wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
+}
+
+async fn read(cx: &mut TestAppContext) -> (Folder, Entity<PdfView>, VisualTestContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+            && view.read_with(cx, |view, _| view.is_sharp() && view.find_word("Harmonic").is_some())
+    })
+    .await;
+    view.update_in(&mut window, |view, window, cx| {
+        window.activate_window();
+        view.focus_handle(cx).focus(window, cx)
+    });
+    wait(&mut window, |cx| caret(&view, cx).is_some()).await;
+    (folder, view, window)
+}
+
+fn press_at_once(keys: &'static str, window: &mut Window, cx: &mut gpui::App) {
+    for key in keys.split(' ') {
+        window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    }
+}
+
+fn caret(view: &Entity<PdfView>, cx: &VisualTestContext) -> Option<(usize, usize)> {
+    view.read_with(cx, |view, _| Some((view.caret_page()?, view.caret_text()?.1)))
+}
+
+#[gpui::test]
+async fn keys_after_enter_wait_for_the_end_of_the_search(cx: &mut TestAppContext) {
+    let (_folder, view, mut window) = read(cx).await;
+    let cx = &mut window;
+    let start = caret(&view, cx);
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("tidal");
+    cx.simulate_keystrokes("enter");
+    wait(cx, |cx| caret(&view, cx) != start).await;
+    let first = caret(&view, cx);
+    cx.simulate_keystrokes("n");
+    wait(cx, |cx| caret(&view, cx) != first).await;
+    let second = caret(&view, cx);
+    cx.simulate_keystrokes("j");
+    rest(cx);
+    let below = caret(&view, cx);
+    assert_ne!(below, second);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(caret(&view, cx), first);
+
+    cx.update(|window, cx| press_at_once("cmd-f enter j", window, cx));
+    assert!(view.read_with(cx, |view, _| view.has_queued()));
+    wait(cx, |cx| view.read_with(cx, |view, _| !view.is_searching())).await;
+    rest(cx);
+    assert_eq!(caret(&view, cx), below);
+
+    cx.update(|window, cx| press_at_once("cmd-f enter /", window, cx));
+    wait(cx, |cx| view.read_with(cx, |view, _| !view.is_searching())).await;
+    rest(cx);
+    assert_eq!(caret(&view, cx), below);
+    assert!(view.read_with(cx, |view, cx| view.query(cx)).is_some());
+}
+
+#[gpui::test]
+async fn a_click_drops_the_keys_that_wait_for_a_page(cx: &mut TestAppContext) {
+    let (_folder, view, mut window) = read(cx).await;
+    let cx = &mut window;
+    let (position, _) = view.read_with(cx, |view, _| view.find_word("Harmonic").unwrap());
+    let clicked = cx.update(|window, cx| {
+        press_at_once("shift-g j", window, cx);
+        assert!(view.read(cx).has_queued());
+        let event = MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(event), cx);
+        let view = view.read(cx);
+        (view.caret_page(), view.caret_text().map(|(_, glyph)| glyph))
+    });
+    assert_eq!(clicked.0, Some(0));
+    for _ in 0..5 {
+        rest(cx);
+    }
+    let caret = caret(&view, cx).unwrap();
+    assert_eq!((Some(caret.0), Some(caret.1)), clicked);
+}
+
+#[gpui::test]
+async fn a_closed_pdf_opens_again_from_the_source(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (_, paper) = jump_in_the_first_build(&workspace, &source, cx);
+    end_of_build(&paper, cx).await;
+    let shown = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| shown_view(workspace, cx))
+    };
+    let close = |cx: &mut VisualTestContext| {
+        let view = shown(cx).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.pane_for(&view).unwrap();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(view.entity_id(), false, true, window, cx)
+            });
+            workspace.activate_item(&source, true, true, window, cx);
+        });
+        rest(cx);
+        assert!(shown(cx).is_none());
+    };
+
+    close(cx);
+    cx.dispatch_action(ShowPaper);
+    wait(cx, |cx| shown(cx).is_some()).await;
+    let view = shown(cx).unwrap();
+    assert!(view.read_with(cx, |view, cx| view.paper().read(cx).target().figure.is_none()));
+
+    close(cx);
+    go_to(&source, 22, cx);
+    cx.dispatch_action(Jump);
+    wait(cx, |cx| {
+        shown(cx).is_some_and(|view| view.read_with(cx, |view, _| view.caret_text().is_some()))
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn the_log_opens_beside_the_source(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &source, cx);
+    end_of_build(&paper, cx).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.dispatch_action(crate::OpenLog);
+    let log = |workspace: &Workspace, cx: &gpui::App| {
+        let editor = workspace.active_item_as::<Editor>(cx)?;
+        let path = crate::file_path(editor.read(cx), cx)?;
+        (path.extension()? == "log").then_some(editor)
+    };
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| log(workspace, cx).is_some())
+    })
+    .await;
+    workspace.read_with(cx, |workspace, cx| {
+        let log = log(workspace, cx).unwrap();
+        assert_eq!(workspace.pane_for(&log), workspace.pane_for(&view));
+        let beside = workspace.pane_for(&source).unwrap();
+        assert_ne!(workspace.pane_for(&log), Some(beside.clone()));
+        let front = beside.read(cx).active_item().unwrap();
+        assert_eq!(front.item_id(), source.entity_id());
+        assert_eq!(workspace.panes().len(), 2);
+    });
+}
+
+#[gpui::test]
+async fn a_figure_is_shown_when_the_focus_is_already_in_the_pdf(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, _) = jump_in_the_first_build(&workspace, &source, cx);
+    let figure = folder.root().with_file_name("figures/diagram.tex");
+    let editor = open(&workspace, &figure, cx).await;
+    rest(cx);
+    let is_figure = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.paper().read(cx).target().figure.is_some())
+    };
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.insert(" ", window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&view, true, true, window, cx)
+        });
+    });
+    assert!(!is_figure(cx));
+    wait(cx, |cx| is_figure(cx)).await;
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
 }
 
 #[gpui::test]

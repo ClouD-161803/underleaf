@@ -11,7 +11,7 @@ use gpui::{
     ContentMask, Context, Corners, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point,
     Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase,
-    WeakEntity, Window, anchored, canvas, deferred, ease_out_quint, fill, outline, point, px, size,
+    WeakEntity, Window, anchored, canvas, deferred, ease_in_out, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use settings::Settings as _;
@@ -19,7 +19,7 @@ use theme::{Appearance, ThemeRegistry};
 use theme_settings::{ThemeSelection, ThemeSettings, default_theme};
 use ui::{
     ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, IconPosition,
-    PopoverMenu, TintColor, Tooltip, prelude::*,
+    PopoverMenu, Tooltip, prelude::*,
 };
 use underleaf::{
     page::{PageText, Rect},
@@ -305,6 +305,7 @@ impl PdfView {
         if result.is_none() {
             self.view = View::new(Vec::new());
             self.waiting = None;
+            self.queued.clear();
             self.unseen = None;
             if shield::run(|| self.fill(cx)).is_none() {
                 self.view = View::new(Vec::new());
@@ -497,14 +498,31 @@ impl PdfView {
     fn motion(&mut self, motion: &Motion, _: &mut Window, cx: &mut Context<Self>) {
         if *motion == Motion::Escape {
             self.end_search();
-            self.waiting = None;
-            self.queued.clear();
+            self.stop_waiting();
         }
-        if self.waiting.is_some() {
+        if self.waiting.is_some() || self.is_accepting() {
             self.queued.push_back(motion.command());
         } else {
             self.run(motion.command(), cx);
         }
+    }
+
+    fn stop_waiting(&mut self) {
+        self.waiting = None;
+        self.queued.clear();
+        self.view.clear_count();
+    }
+
+    fn give_up(&mut self, page: usize) {
+        if self.waiting.as_ref().is_some_and(|(waiting, _)| *waiting == page) {
+            self.stop_waiting();
+        }
+    }
+
+    fn is_accepting(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.accepted && search.task.is_some())
     }
 
     fn run(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -544,12 +562,16 @@ impl PdfView {
             Some((_, Waiting::Match)) => self.first_match(cx),
             None => {}
         }
+        self.run_queued(cx);
+        cx.notify();
+    }
+
+    fn run_queued(&mut self, cx: &mut Context<Self>) {
         while self.waiting.is_none()
             && let Some(command) = self.queued.pop_front()
         {
             self.run(command, cx);
         }
-        cx.notify();
     }
 
     fn request_links(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -592,6 +614,9 @@ impl PdfView {
         });
         search.open = true;
         search.active = true;
+        if std::mem::take(&mut search.accepted) {
+            self.queued.clear();
+        }
         let input = search.input.clone();
         input.update(cx, |input, cx| input.select_all(&SelectAll, window, cx));
         window.focus(&input.focus_handle(cx), cx);
@@ -606,6 +631,9 @@ impl PdfView {
         let query = search.input.read(cx).text(cx);
         let document = self.paper.read(cx).pdf().map(|pdf| &pdf.document);
         let Some(document) = document.filter(|_| !query.is_empty()) else {
+            if std::mem::take(&mut search.accepted) {
+                self.queued.clear();
+            }
             self.view.clear_search();
             cx.notify();
             return;
@@ -627,6 +655,7 @@ impl PdfView {
                 });
                 if accepted {
                     this.first_match(cx);
+                    this.run_queued(cx);
                 }
                 cx.notify();
             })
@@ -643,6 +672,7 @@ impl PdfView {
 
     fn accept_find(&mut self, _: &AcceptFind, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.stop_waiting();
         let Some(search) = &mut self.search else {
             return;
         };
@@ -700,6 +730,21 @@ impl PdfView {
     pub fn query(&self, cx: &App) -> Option<String> {
         let search = self.search.as_ref().filter(|search| search.open)?;
         Some(search.input.read(cx).text(cx))
+    }
+
+    #[cfg(test)]
+    pub fn is_searching(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| search.task.is_some())
+    }
+
+    #[cfg(test)]
+    pub fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn caret_page(&self) -> Option<usize> {
+        Some(self.view.caret()?.page)
     }
 
     #[cfg(test)]
@@ -966,7 +1011,7 @@ impl PdfView {
             bounds.top(),
             bounds.bottom(),
         ));
-        let eased = ease_out_quint()(share);
+        let eased = ease_in_out(share);
         Some(px(match flip.theme {
             Theme::Light => full * (1.0 - eased),
             Theme::Dark(_) => full * eased,
@@ -1314,8 +1359,11 @@ impl PdfView {
         let known = self.texts.pages.get(page).and_then(Option::as_ref);
         if known.is_some_and(|text| text.revision == pdf.revision)
             || self.text_tasks.contains_key(&page)
-            || self.no_text.contains(&(page, pdf.revision))
         {
+            return;
+        }
+        if self.no_text.contains(&(page, pdf.revision)) {
+            self.give_up(page);
             return;
         }
         let pending = pdf.document.text(page);
@@ -1325,10 +1373,7 @@ impl PdfView {
                 this.text_tasks.remove(&page);
                 let Some(text) = text else {
                     this.no_text.insert((page, pdf.revision));
-                    this.waiting.take_if(|(waiting, _)| *waiting == page);
-                    if this.waiting.is_none() {
-                        this.queued.clear();
-                    }
+                    this.give_up(page);
                     return;
                 };
                 if let Some(slot) = this.texts.pages.get_mut(page) {
@@ -1424,6 +1469,10 @@ impl PdfView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.stop_waiting();
+        if let Some(search) = &mut self.search {
+            search.accepted = false;
+        }
         let (x, y) = self.local(event.position);
         let clicked = self.guard(cx, |this, _| {
             let clicked = this.view.click(x, y, &this.texts);
@@ -1599,7 +1648,7 @@ impl PdfView {
                     .upgrade()
                     .is_some_and(|workspace| workspace.read(cx).pane_for(&view).is_none());
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    let checked = |label: &'static str, action: Box<dyn Action>, on| {
+                    let entry = |label: &'static str, action: Box<dyn Action>, on| {
                         let focus = focus.clone();
                         ContextMenuEntry::new(label)
                             .toggleable(IconPosition::Start, on)
@@ -1610,18 +1659,18 @@ impl PdfView {
                             })
                     };
                     menu.context(focus.clone())
-                        .item(checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft))
-                        .item(checked(
+                        .item(entry(text::DRAFT, Box::new(ToggleDraftMode), options.draft))
+                        .item(entry(
                             text::STOP,
                             Box::new(ToggleStopAtFirstError),
                             options.stop_at_first_error,
                         ))
-                        .item(checked(text::FOLLOW, Box::new(ToggleFollow), follows))
-                        .item(checked(text::WINDOW, Box::new(ToggleWindow), apart))
+                        .item(entry(text::FOLLOW, Box::new(ToggleFollow), follows))
+                        .item(entry(text::WINDOW, Box::new(ToggleWindow), apart))
                         .separator()
-                        .action(text::LOG, Box::new(OpenLog))
-                        .action(text::COPY, Box::new(SaveCopy))
-                        .action(text::WORDS, Box::new(CountWords))
+                        .item(entry(text::LOG, Box::new(OpenLog), false))
+                        .item(entry(text::COPY, Box::new(SaveCopy), false))
+                        .item(entry(text::WORDS, Box::new(CountWords), false))
                 }))
             })
     }
@@ -1631,8 +1680,9 @@ impl PdfView {
         let state = paper.state();
         let figure = paper.target().figure.is_some();
         let mode = self.view.viewport().mode();
-        let color = if state == BuildState::Failed {
-            Color::Error
+        let failed = state == BuildState::Failed;
+        let color = if failed {
+            Color::Custom(cx.theme().colors().editor_background)
         } else {
             Color::Default
         };
@@ -1653,9 +1703,11 @@ impl PdfView {
             )
             .tooltip(|_, cx| Tooltip::for_action(text::RECOMPILE, &Recompile, cx))
             .on_click(cx.listener(|this, _, window, cx| this.recompile(&Recompile, window, cx)))
-            .when(state == BuildState::Failed, |button| {
-                button.style(ButtonStyle::Tinted(TintColor::Error))
-            });
+            .when(failed, |button| button.style(ButtonStyle::Transparent));
+        let recompile = div()
+            .rounded_sm()
+            .when(failed, |around| around.bg(cx.theme().status().error))
+            .child(recompile);
         h_flex()
             .w_full()
             .px_2()
@@ -1735,12 +1787,7 @@ fn look(dark: bool, cx: &App) -> Arc<theme::Theme> {
 }
 
 fn surround(dark: bool, cx: &App) -> Hsla {
-    let look = look(dark, cx);
-    if dark {
-        look.colors().panel_background
-    } else {
-        look.colors().editor_background
-    }
+    look(dark, cx).colors().panel_background
 }
 
 fn contrast(cx: &App) -> impl IntoElement {

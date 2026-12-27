@@ -6,7 +6,7 @@ use underleaf::{shield, tex};
 
 const USAGE: &str = "usage: underleaf status [path] [--json]
        underleaf build [path] [--json] [--draft] [--stop-at-first-error]
-       underleaf fix --file <path>
+       underleaf fix --file <path>          (reads stdin, writes stdout)
        underleaf words [path] [--json]";
 const NO_ROOT: &str = "A LaTeX root document was not found at this path.";
 const RUNNING: &str = "A build is already running and has not finished yet.";

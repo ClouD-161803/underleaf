@@ -360,7 +360,7 @@ fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
                 }
                 return;
             };
-            if active_tex(workspace, cx).as_ref() == Some(&path) {
+            if active_tex(workspace, cx).is_none_or(|active| active == path) {
                 show_paper(workspace, target, window, cx);
             }
         })
@@ -374,8 +374,11 @@ fn whole_paper(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(shown) = shown_target(workspace, cx) {
-        show_paper(workspace, build::paper(&shown.root), window, cx);
+    match shown_target(workspace, cx) {
+        Some(shown) => {
+            show_paper(workspace, build::paper(&shown.root), window, cx);
+        }
+        None => open_pdf(workspace, &OpenPdf, window, cx),
     }
 }
 
@@ -852,7 +855,10 @@ fn open_log(
         return;
     };
     to_front(workspace, window, cx);
-    let editor = open_beside(workspace, &view, log, window, cx);
+    let editor = match workspace.pane_for(&view) {
+        Some(pane) => open_in(workspace, Some(pane), log, window, cx),
+        None => open_beside(workspace, &view, log, window, cx),
+    };
     cx.spawn_in(window, async move |_, cx| {
         let editor = editor.await?;
         editor.update_in(cx, |editor, window, cx| {
@@ -897,6 +903,16 @@ fn open_beside(
             let own = workspace.pane_for(view)?;
             Some(workspace.split_pane(own, SplitDirection::Left, window, cx))
         });
+    open_in(workspace, pane, path, window, cx)
+}
+
+fn open_in(
+    workspace: &mut Workspace,
+    pane: Option<Entity<Pane>>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Result<Entity<Editor>>> {
     let project_path =
         Workspace::project_path_for_path(workspace.project().clone(), &path, false, cx);
     cx.spawn_in(window, async move |workspace, cx| {
