@@ -506,7 +506,9 @@ async fn late_jump(
     act(&editor, &view, cx);
     end_of_build(&paper, cx).await;
     let focused = cx.update(|window, cx| editor.focus_handle(cx).is_focused(window));
-    let moved = view.read_with(cx, |view, _| view.caret_text().is_some());
+    let moved = view.read_with(cx, |view, _| {
+        view.caret_text().is_some_and(|(_, glyph)| glyph > 0)
+    });
     (focused, moved)
 }
 
