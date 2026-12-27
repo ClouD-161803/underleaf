@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use underleaf::{
     page::{PageText, Rect},
+    pdf::Figure,
     synctex::At,
 };
 
@@ -69,16 +70,18 @@ pub fn indices(figures: &[Switch], switches: &[Switch]) -> Vec<usize> {
     found
 }
 
-pub fn on_page(pdf: &Pdf, file: Option<&Path>, page: usize) -> Option<Vec<Switch>> {
-    let figures = pdf.document.figures(page).wait().ok()?;
-    let text = pdf.document.text(page).wait().ok();
+pub fn on_page(
+    pdf: &Pdf,
+    file: Option<&Path>,
+    page: usize,
+    figures: &[Figure],
+    text: Option<&PageText>,
+) -> Vec<Switch> {
     let mut found: Vec<Switch> = Vec::new();
-    for figure in figures.iter() {
+    for figure in figures {
         let name = match file {
             Some(file) => stem(&file.to_string_lossy()),
-            None => text
-                .as_ref()
-                .and_then(|text| origin(pdf, page, text, figure.rect)),
+            None => text.and_then(|text| origin(pdf, page, text, figure.rect)),
         };
         let same = |other: &&Switch| other.name == name;
         let part = found.iter().filter(same).count();
@@ -90,7 +93,7 @@ pub fn on_page(pdf: &Pdf, file: Option<&Path>, page: usize) -> Option<Vec<Switch
             rect: [x0, y0, x1, y1],
         });
     }
-    Some(found)
+    found
 }
 
 fn origin(pdf: &Pdf, page: usize, text: &PageText, figure: Rect) -> Option<String> {

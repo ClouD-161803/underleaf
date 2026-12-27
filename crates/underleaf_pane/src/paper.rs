@@ -371,7 +371,14 @@ impl Paper {
         let file = self.target.figure.as_ref().map(|file| {
             file.strip_prefix(folder).unwrap_or(file).to_path_buf()
         });
-        guarded(cx, move || switches::on_page(&pdf, file.as_deref(), page))
+        let figures = pdf.document.figures(page);
+        let text = pdf.document.text(page);
+        cx.background_spawn(async move {
+            let figures = figures.await.ok()?;
+            let text = text.await.ok();
+            let text = text.as_deref();
+            shield::run(|| switches::on_page(&pdf, file.as_deref(), page, &figures, text))
+        })
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
