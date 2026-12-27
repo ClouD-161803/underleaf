@@ -11,7 +11,7 @@ use gpui::{
     ContentMask, Context, Corners, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point,
     Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase,
-    WeakEntity, Window, anchored, canvas, deferred, ease_out_quint, fill, outline, point, px, size,
+    WeakEntity, Window, anchored, canvas, deferred, ease_in_out, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use settings::Settings as _;
@@ -19,7 +19,7 @@ use theme::{Appearance, ThemeRegistry};
 use theme_settings::{ThemeSelection, ThemeSettings, default_theme};
 use ui::{
     ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, IconPosition,
-    PopoverMenu, TintColor, Tooltip, prelude::*,
+    PopoverMenu, Tooltip, prelude::*,
 };
 use underleaf::{
     page::{PageText, Rect},
@@ -1011,7 +1011,7 @@ impl PdfView {
             bounds.top(),
             bounds.bottom(),
         ));
-        let eased = ease_out_quint()(share);
+        let eased = ease_in_out(share);
         Some(px(match flip.theme {
             Theme::Light => full * (1.0 - eased),
             Theme::Dark(_) => full * eased,
@@ -1648,7 +1648,7 @@ impl PdfView {
                     .upgrade()
                     .is_some_and(|workspace| workspace.read(cx).pane_for(&view).is_none());
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    let checked = |label: &'static str, action: Box<dyn Action>, on| {
+                    let entry = |label: &'static str, action: Box<dyn Action>, on| {
                         let focus = focus.clone();
                         ContextMenuEntry::new(label)
                             .toggleable(IconPosition::Start, on)
@@ -1659,18 +1659,18 @@ impl PdfView {
                             })
                     };
                     menu.context(focus.clone())
-                        .item(checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft))
-                        .item(checked(
+                        .item(entry(text::DRAFT, Box::new(ToggleDraftMode), options.draft))
+                        .item(entry(
                             text::STOP,
                             Box::new(ToggleStopAtFirstError),
                             options.stop_at_first_error,
                         ))
-                        .item(checked(text::FOLLOW, Box::new(ToggleFollow), follows))
-                        .item(checked(text::WINDOW, Box::new(ToggleWindow), apart))
+                        .item(entry(text::FOLLOW, Box::new(ToggleFollow), follows))
+                        .item(entry(text::WINDOW, Box::new(ToggleWindow), apart))
                         .separator()
-                        .action(text::LOG, Box::new(OpenLog))
-                        .action(text::COPY, Box::new(SaveCopy))
-                        .action(text::WORDS, Box::new(CountWords))
+                        .item(entry(text::LOG, Box::new(OpenLog), false))
+                        .item(entry(text::COPY, Box::new(SaveCopy), false))
+                        .item(entry(text::WORDS, Box::new(CountWords), false))
                 }))
             })
     }
@@ -1680,8 +1680,9 @@ impl PdfView {
         let state = paper.state();
         let figure = paper.target().figure.is_some();
         let mode = self.view.viewport().mode();
-        let color = if state == BuildState::Failed {
-            Color::Error
+        let failed = state == BuildState::Failed;
+        let color = if failed {
+            Color::Custom(cx.theme().colors().editor_background)
         } else {
             Color::Default
         };
@@ -1702,9 +1703,11 @@ impl PdfView {
             )
             .tooltip(|_, cx| Tooltip::for_action(text::RECOMPILE, &Recompile, cx))
             .on_click(cx.listener(|this, _, window, cx| this.recompile(&Recompile, window, cx)))
-            .when(state == BuildState::Failed, |button| {
-                button.style(ButtonStyle::Tinted(TintColor::Error))
-            });
+            .when(failed, |button| button.style(ButtonStyle::Transparent));
+        let recompile = div()
+            .rounded_sm()
+            .when(failed, |around| around.bg(cx.theme().status().error))
+            .child(recompile);
         h_flex()
             .w_full()
             .px_2()
@@ -1784,12 +1787,7 @@ fn look(dark: bool, cx: &App) -> Arc<theme::Theme> {
 }
 
 fn surround(dark: bool, cx: &App) -> Hsla {
-    let look = look(dark, cx);
-    if dark {
-        look.colors().panel_background
-    } else {
-        look.colors().editor_background
-    }
+    look(dark, cx).colors().panel_background
 }
 
 fn contrast(cx: &App) -> impl IntoElement {

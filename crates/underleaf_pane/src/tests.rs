@@ -1652,6 +1652,37 @@ async fn a_closed_pdf_opens_again_from_the_source(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn the_log_opens_beside_the_source(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &source, cx);
+    end_of_build(&paper, cx).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.dispatch_action(crate::OpenLog);
+    let log = |workspace: &Workspace, cx: &gpui::App| {
+        let editor = workspace.active_item_as::<Editor>(cx)?;
+        let path = crate::file_path(editor.read(cx), cx)?;
+        (path.extension()? == "log").then_some(editor)
+    };
+    wait(cx, |cx| {
+        workspace.read_with(cx, |workspace, cx| log(workspace, cx).is_some())
+    })
+    .await;
+    workspace.read_with(cx, |workspace, cx| {
+        let log = log(workspace, cx).unwrap();
+        assert_eq!(workspace.pane_for(&log), workspace.pane_for(&view));
+        let beside = workspace.pane_for(&source).unwrap();
+        assert_ne!(workspace.pane_for(&log), Some(beside.clone()));
+        let front = beside.read(cx).active_item().unwrap();
+        assert_eq!(front.item_id(), source.entity_id());
+        assert_eq!(workspace.panes().len(), 2);
+    });
+}
+
+#[gpui::test]
 async fn a_figure_is_shown_when_the_focus_is_already_in_the_pdf(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
