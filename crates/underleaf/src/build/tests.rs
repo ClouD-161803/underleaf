@@ -1368,6 +1368,90 @@ fn glimpse_after_an_edit_in_the_root() {
     same_as_exact(&target, &glimpse, "Quail");
 }
 
+fn listing(from: &Path, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            listing(&entry.path(), out);
+        } else {
+            out.push((entry.path(), entry.metadata().unwrap().modified().unwrap()));
+        }
+    }
+    out.sort();
+}
+
+#[test]
+fn glimpse_of_texts_not_yet_saved() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let mut before = Vec::new();
+    listing(&folder.path("paper"), &mut before);
+    let child = "paper/sections/harmonics.tex";
+    let word = |name: &str| {
+        let text = std::fs::read_to_string(folder.path(name)).unwrap();
+        text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string()
+    };
+    let (first, last) = (word(child), word("paper/sections/observations.tex"));
+    let edits = [
+        (child, first.as_str(), "Zebu"),
+        (child, "Zebu", "Yakko"),
+        ("paper/main.tex", "We present", "Quokka We present"),
+        ("paper/sections/observations.tex", last.as_str(), "Wombat"),
+    ];
+    for (name, from, to) in edits {
+        let standby = ready(&target);
+        let unsaved = std::fs::read_to_string(folder.path(name)).unwrap().replacen(from, to, 1);
+        let glimpse = standby.glimpse_of(&[(folder.path(name), unsaved.clone())], &Cancel::default()).expect(to);
+        assert!(glimpse.texts.iter().any(|(path, text)| *path == source::real(&folder.path(name)) && *text == unsaved));
+        let mut after = Vec::new();
+        listing(&folder.path("paper"), &mut after);
+        assert_eq!(after, before);
+        folder.write(name, &unsaved);
+        same_as_exact(&target, &glimpse, to.split(' ').next().unwrap());
+        before.clear();
+        listing(&folder.path("paper"), &mut before);
+    }
+    let standby = ready(&target);
+    let nested = folder.path("paper/figures/diagram.tex");
+    let text = std::fs::read_to_string(&nested).unwrap() + "%\n";
+    assert_eq!(standby.glimpse_of(&[(nested, text)], &Cancel::default()), None);
+}
+
+#[test]
+fn a_standby_parks_on_texts_not_yet_saved() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let mut before = Vec::new();
+    listing(&folder.path("paper"), &mut before);
+    let child = folder.path("paper/sections/harmonics.tex");
+    let other = folder.path("paper/sections/observations.tex");
+    let text = std::fs::read_to_string(&child).unwrap();
+    let word = text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string();
+    let first = vec![(child.clone(), text.replacen(&word, "Zebu", 1))];
+    ready(&target).glimpse_of(&first, &Cancel::default()).expect("first");
+    let mut standby = target.standby_of(&Options::default(), &first).expect("standby");
+    standby.ready();
+    let second = vec![(child.clone(), first[0].1.replacen("Separating", "Yakko Separating", 1))];
+    standby.glimpse_of(&second, &Cancel::default()).expect("second");
+    let mut standby = target.standby_of(&Options::default(), &second).expect("standby");
+    standby.ready();
+    assert!(standby.child() && standby.point() > 20, "{}", standby.point());
+    let third = vec![(child.clone(), second[0].1.replacen("Yakko", "Quail", 1)), (other.clone(), std::fs::read_to_string(&other).unwrap() + "\nWombat\n")];
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse_of(&third, &Cancel::default()).expect("third");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    let mut after = Vec::new();
+    listing(&folder.path("paper"), &mut after);
+    assert_eq!(after, before);
+    for (path, text) in &third {
+        std::fs::write(path, text).unwrap();
+    }
+    same_as_exact(&target, &glimpse, "Quail");
+    let nested = vec![(folder.path("paper/figures/diagram.tex"), "%\n".to_string())];
+    assert!(target.standby_of(&Options::default(), &nested).is_none());
+}
+
 #[test]
 fn glimpse_after_an_edit_in_a_child() {
     let folder = Folder::testdoc("paper");
@@ -1485,7 +1569,8 @@ fn a_standby_is_stale_after_an_exact_build_changes_what_tex_reads_back() {
 fn measure_the_fast_path() {
     let (Some(roots), Some(out)) = (std::env::var_os("UNDERLEAF_FAST_ROOTS"), std::env::var_os("UNDERLEAF_FAST_OUT")) else { return };
     let mut report = String::new();
-    for root in std::env::split_paths(&roots) {
+    let fixed: Vec<usize> = std::env::var("UNDERLEAF_FAST_LINES").unwrap_or_default().split(':').filter_map(|line| line.parse().ok()).collect();
+    for (index, root) in std::env::split_paths(&roots).enumerate() {
         let folder = Folder::new();
         copy(root.parent().unwrap(), &folder.path("paper"));
         let name = root.file_name().unwrap().to_string_lossy().into_owned();
@@ -1501,14 +1586,15 @@ fn measure_the_fast_path() {
         let prose: Vec<usize> = (begin + 1..end)
             .filter(|at| lines[*at].len() > 60 && lines[*at].starts_with(|c: char| c.is_ascii_uppercase()) && lines[*at].contains(' '))
             .collect();
-        for (place, fraction) in [("start", 0.1), ("middle", 0.5), ("end", 0.9)] {
-            let Some(&line) = prose.get((prose.len() as f64 * fraction) as usize) else { continue };
-            for (round, word) in ["Zq", "Zr"].iter().enumerate() {
+        let places: Vec<(&str, usize)> = match fixed.get(index) {
+            Some(line) => vec![("fixed", line - 1)],
+            None => [("start", 0.1), ("middle", 0.5), ("end", 0.9)].iter().filter_map(|(place, fraction)| Some((*place, *prose.get((prose.len() as f64 * fraction) as usize)?))).collect(),
+        };
+        for (place, line) in places {
+            for (round, word) in ["Zq", "Zr", "Zs"].iter().enumerate() {
                 let mut standby = target.standby(&Options::default());
                 let standby_made = standby.is_some();
-                if let Some(standby) = standby.as_mut() {
-                    standby.ready();
-                }
+                let parked = standby.as_mut().map_or(0.0, |standby| standby.ready());
                 std::thread::sleep(Duration::from_millis(300));
                 let text = std::fs::read_to_string(&path).unwrap();
                 let mut all: Vec<String> = text.lines().map(str::to_string).collect();
@@ -1537,10 +1623,20 @@ fn measure_the_fast_path() {
                     report.push_str(&format!("    standby {} log {:?}\n", if standby_made { "made" } else { "none" }, tail));
                 }
                 let phases = super::fast::PHASES.with(|phases| phases.borrow().clone());
+                if let (Some(logs), Some(glimpse)) = (std::env::var_os("UNDERLEAF_FAST_LOGS"), &glimpse) {
+                    let to = PathBuf::from(logs).join(format!("{}-{place}-{}", name.replace(".tex", ""), round + 1));
+                    std::fs::create_dir_all(&to).unwrap();
+                    for entry in std::fs::read_dir(glimpse.pdf.parent().unwrap()).unwrap().flatten() {
+                        if entry.path().is_file() {
+                            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                        }
+                    }
+                    std::fs::write(to.join("edited.tex"), std::fs::read(&path).unwrap()).unwrap();
+                }
                 let pages = glimpse.as_ref().map_or(0, |glimpse| glimpse.pages);
                 let total = exact.pdf.as_ref().map_or(0, |pdf| texts(pdf).len());
                 report.push_str(&format!(
-                    "  {place:6} line {:4} round {} {case:4} glimpse {fast:.3}s pages {pages}/{total} exact {slow:.2}s ratio {:.1}% {phases:?}\n",
+                    "  {place:6} line {:4} round {} {case:4} glimpse {fast:.3}s pages {pages}/{total} exact {slow:.2}s ratio {:.1}% parked {parked:.2}s {phases:?}\n",
                     line + 1,
                     round + 1,
                     100.0 * fast / slow
