@@ -1630,6 +1630,23 @@ async fn draft_mode_is_kept_for_the_paper(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+async fn enter_in_a_file_without_a_root_tells_why(cx: &mut TestAppContext) {
+    let (_, workspace, cx) = open_folder(serde_json::json!({"a.tex": "one"}), cx).await;
+    cx.executor().allow_parking();
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path("/dir/a.tex".into(), Default::default(), window, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    cx.dispatch_action(Jump);
+    cx.run_until_parked();
+    let told = workspace.read_with(cx, |workspace, _| workspace.notification_ids().len());
+    assert_eq!(told, 1);
+}
+
 #[test]
 fn the_source_is_checked_without_a_line_twice() {
     let home = tempfile::tempdir().unwrap();

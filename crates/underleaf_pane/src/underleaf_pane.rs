@@ -630,7 +630,9 @@ fn save_and_build(
 }
 
 fn jump(workspace: &mut Workspace, _: &Jump, window: &mut Window, cx: &mut Context<Workspace>) {
-    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+    let editor = workspace.active_item_as::<Editor>(cx);
+    let Some(editor) = editor.filter(|editor| tex_path(editor.read(cx), cx).is_some()) else {
+        cx.propagate();
         return;
     };
     let cursor = cursor(&editor, cx);
@@ -668,7 +670,9 @@ fn jump_to_pdf(
     let target = find_target(workspace, path.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(target) = target.await else {
-            return anyhow::Ok(());
+            return workspace.update(cx, |workspace, cx| {
+                tell(workspace, text::NO_ROOT.into(), cx)
+            });
         };
         let view = workspace.update_in(cx, |workspace, window, cx| {
             show_paper(workspace, target, window, cx)
