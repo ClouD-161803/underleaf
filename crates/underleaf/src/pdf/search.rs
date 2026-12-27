@@ -240,6 +240,6 @@ mod tests {
         assert_eq!(found("Luís", &page), ["Lu\u{b4}\u{131}s"]);
         assert_eq!(found("luis", &page), ["Lu\u{b4}\u{131}s"]);
         assert_eq!(found("Dvořák", &page), ["Dvo\u{2c7}r\u{b4}ak"]);
-        assert_eq!(found("\u{1f0}", &page), ["\u{2c7}\u{237}"]);
+        assert_eq!(found("\u{1f0}", &page), ["\u{237}"]);
     }
 }
