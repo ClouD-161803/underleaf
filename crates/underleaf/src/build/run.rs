@@ -30,7 +30,7 @@ const CPU_SECONDS: libc::rlim_t = 600;
 const LIMIT: Duration = Duration::from_secs(600);
 const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
 const SANDBOX: &str = "/usr/bin/sandbox-exec";
-const OFFLINE: &str = "(version 1)(allow default)(deny network*)";
+const OFFLINE: &str = r#"(version 1)(allow default)(deny network*)(deny mach-lookup (global-name "com.apple.nsurlsessiond"))"#;
 const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
 
 type Stamp = (u64, u64);
