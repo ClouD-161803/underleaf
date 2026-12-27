@@ -1324,6 +1324,9 @@ impl PdfView {
     }
 
     fn zoom(&mut self, factor: f32, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if (factor - 1.0).abs() < 1e-4 {
+            return;
+        }
         let (x, y) = self.local(position);
         self.guard(cx, |this, _| this.view.viewport_mut().zoom_at(factor, x, y));
         self.settle = Some(cx.spawn(async move |this, cx| {

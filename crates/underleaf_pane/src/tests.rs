@@ -1166,6 +1166,13 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     assert!((scale(cx) - last).abs() < 0.001);
     cx.simulate_event(PinchEvent {
         position: point(px(300.0), px(400.0)),
+        delta: 0.0,
+        ..Default::default()
+    });
+    let mode = view.read_with(cx, |view, _| view.viewport().mode());
+    assert_eq!(mode, underleaf::view::Mode::FitText);
+    cx.simulate_event(PinchEvent {
+        position: point(px(300.0), px(400.0)),
         delta: 0.2,
         ..Default::default()
     });
