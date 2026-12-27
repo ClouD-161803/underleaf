@@ -656,7 +656,7 @@ fn no_process_outlives_a_build() {
     assert!(is_gone(group(&folder)));
 
     let folder = Folder::with(&[("p/main.tex", PLAIN)]);
-    folder.write("p/latexmkrc", &group_rc(&folder, "$SIG{TERM} = 'IGNORE'; $pdflatex = 'sleep 300';"));
+    folder.write("p/latexmkrc", &group_rc(&folder, "$SIG{TERM} = 'IGNORE'; $pdflatex = 'sleep 300; true %O %S';"));
     let cancel = Cancel::default();
     std::thread::scope(|scope| {
         let running = scope.spawn(|| folder.target("p/main.tex").build(&Options::default(), &cancel));
@@ -673,7 +673,7 @@ fn no_process_outlives_a_build() {
 #[test]
 fn a_build_that_hangs_is_stopped() {
     let folder = Folder::with(&[("p/main.tex", PLAIN)]);
-    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300';"));
+    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300; true %O %S';"));
     let target = folder.target("p/main.tex");
     let begun = Instant::now();
     let limit = Duration::from_secs(3);
