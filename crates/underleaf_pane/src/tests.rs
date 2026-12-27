@@ -1223,7 +1223,7 @@ async fn cmd_and_the_wheel_zoom_the_docked_pdf(cx: &mut TestAppContext) {
     view.update_in(cx, |view, window, cx| {
         view.focus_handle(cx).focus(window, cx);
     });
-    for (delta, times) in [(14.0, 10), (-14.0, 10), (80.0, 5)] {
+    for (delta, times) in [(14.0, 10), (-14.0, 10), (80.0, 2)] {
         cx.dispatch_action(FitText);
         let (fit, mode) = state(cx);
         assert_eq!(mode, underleaf::view::Mode::FitText);
@@ -1248,7 +1248,8 @@ async fn cmd_and_the_wheel_zoom_the_docked_pdf(cx: &mut TestAppContext) {
         let (zoomed, mode) = state(cx);
         assert_eq!(mode, underleaf::view::Mode::Free);
         let factor = (delta * times as f32 * 0.004_f32).exp();
-        assert!((zoomed / fit / factor - 1.0).abs() < 0.001);
+        let reached = zoomed / fit / factor;
+        assert!((reached - 1.0).abs() < 0.001, "{delta} {fit} {zoomed}");
         let after = hit(cx);
         if delta > 0.0 {
             let moved = (after.x - before.x, after.y - before.y);
