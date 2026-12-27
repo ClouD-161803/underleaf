@@ -1,6 +1,6 @@
 use super::log::{Place, REREAD, Report, Wrapper, read_blg, read_log};
 use super::source::{clean, code, commands, home, read, real};
-use super::{Cancel, Error, Options, Outcome, Target, root};
+use super::{Cancel, Error, Finding, Kind, Options, Outcome, Target, root};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
@@ -439,6 +439,11 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
             let mut found = read_blg(&text, place);
             bibliography = found.errors > 0;
             report.findings.append(&mut found.findings);
+        }
+        let transcript = read(&job.transcript).unwrap_or_default();
+        if !bibliography && let Some(missing) = transcript.lines().find(|line| line.contains("command not found")) {
+            let message = missing.trim().to_string();
+            report.findings.push(Finding { file: place.root.clone(), line: 1, start: 0, end: 0, kind: Kind::Error, message });
         }
         if report.errors == 0 {
             shown = if bibliography { blg } else { job.transcript.clone() };

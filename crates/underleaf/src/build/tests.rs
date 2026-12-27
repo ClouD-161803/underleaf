@@ -1191,3 +1191,16 @@ fn a_label_twice_in_a_run_that_wrote_nothing_is_dropped() {
     let written = format!("{warning}Output written on main.pdf (1 page, 1000 bytes).\n");
     assert_eq!(read_log(&folder, &written).findings.len(), 1);
 }
+
+#[test]
+fn a_missing_program_is_put_on_the_first_line() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ("p/refs.bib", "@misc{a,\n title = {A}\n}\n"),
+        ("p/latexmkrc", "$bibtex = 'nobibtex %O %S';\n"),
+    ]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert!(!outcome.ok);
+    assert_eq!(brief(&outcome), [("main.tex".into(), 1, Kind::Error)]);
+    assert!(outcome.findings[0].message.contains("nobibtex"), "{outcome:?}");
+}
