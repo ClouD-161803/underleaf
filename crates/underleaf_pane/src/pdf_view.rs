@@ -185,6 +185,7 @@ pub struct PdfView {
     search: Option<Search>,
     waiting: Option<(usize, Waiting)>,
     queued: VecDeque<Command>,
+    wants_caret: bool,
     unseen: Option<Spot>,
     places: HashMap<Key, Place>,
     edited: Option<PathBuf>,
@@ -234,6 +235,7 @@ impl PdfView {
             search: None,
             waiting: None,
             queued: VecDeque::new(),
+            wants_caret: false,
             unseen: None,
             places: HashMap::new(),
             edited: None,
@@ -259,23 +261,27 @@ impl PdfView {
         })
         .detach();
         cx.on_app_quit(|this, cx| this.keep(cx)).detach();
-        cx.on_focus(&this.focus_handle, window, |this, _, cx| {
-            if this.view.caret().is_some() {
-                return;
-            }
-            let settled = this.guard(cx, |this, _| this.view.settle_caret(&this.texts));
-            if let Some(Err(page)) = settled {
-                this.request_text(page, cx);
-            }
-            cx.notify();
-        })
-        .detach();
+        cx.on_focus(&this.focus_handle, window, |this, _, cx| this.place_caret(cx))
+            .detach();
         this.load(cx);
         let place = last_place(&this.paper.read(cx).key(), cx).or(place);
         if let Some(place) = place {
             this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         this
+    }
+
+    fn place_caret(&mut self, cx: &mut Context<Self>) {
+        self.wants_caret = self.view.caret().is_none();
+        if !self.wants_caret {
+            return;
+        }
+        let settled = self.guard(cx, |this, _| this.view.settle_caret(&this.texts));
+        self.wants_caret = self.view.caret().is_none();
+        if let Some(Err(page)) = settled {
+            self.request_text(page, cx);
+        }
+        cx.notify();
     }
 
     fn attach(&self, cx: &mut App) {
@@ -1338,6 +1344,9 @@ impl PdfView {
                             this.view.set_caret(Caret { page, glyph }, &this.texts)
                         });
                     }
+                }
+                if this.wants_caret {
+                    this.place_caret(cx);
                 }
                 this.resume(page, cx);
             })

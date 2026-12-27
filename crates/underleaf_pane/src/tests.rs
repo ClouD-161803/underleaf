@@ -270,7 +270,8 @@ fn a_page_is_drawn_in_the_pane() {
         let start = Instant::now();
         loop {
             cx.run_until_parked();
-            cx.update(|cx| cx.refresh_windows());
+            cx.update_window(window.into(), |_, window, _| window.refresh())
+                .unwrap();
             cx.run_until_parked();
             let state = cx.update(|cx| paper.read(cx).state());
             let drawn = cx
@@ -999,6 +1000,7 @@ async fn the_pdf_gets_a_caret_with_the_focus(cx: &mut TestAppContext) {
     rest(cx);
     assert!(view.read_with(cx, |view, _| view.caret_text().is_none()));
     view.update_in(cx, |view, window, cx| {
+        window.activate_window();
         view.focus_handle(cx).focus(window, cx)
     });
     wait(cx, |cx| {
@@ -1297,7 +1299,7 @@ async fn a_place_is_kept_when_the_pane_is_closed_at_once(cx: &mut TestAppContext
     wait(&mut apart, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
     apart.simulate_event(ScrollEvent {
         position: point(px(200.0), px(200.0)),
-        delta: ScrollDelta::Pixels(point(px(0.0), px(-1300.0))),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
         ..Default::default()
     });
     let page = view.read_with(&apart, |view, _| view.place().page);
