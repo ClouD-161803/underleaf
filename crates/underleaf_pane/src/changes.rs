@@ -5,6 +5,7 @@ use std::{
 };
 
 use underleaf::{
+    build::Cancel,
     page::{PageText, Rect},
     synctex::{Position, Source, Spot},
 };
@@ -53,9 +54,9 @@ fn last_pull(folder: &Path) -> Option<(String, String)> {
     })
 }
 
-fn pulled(folder: &Path) -> Option<Vec<(PathBuf, Vec<u32>)>> {
+fn pulled(folder: &Path, stop: &Cancel) -> Option<Vec<(PathBuf, Vec<u32>)>> {
     let (old, new) = last_pull(folder)?;
-    let own = git(folder, &["config", "user.email"]).unwrap_or_default();
+    let own = git(folder, &["config", "user.email"])?;
     let commits = git(
         folder,
         &["log", "--format=%H %ae", &format!("{old}..{new}")],
@@ -63,9 +64,12 @@ fn pulled(folder: &Path) -> Option<Vec<(PathBuf, Vec<u32>)>> {
     let theirs: HashSet<&str> = commits
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .filter(|(_, email)| *email != own.trim())
+        .filter(|(_, email)| !email.eq_ignore_ascii_case(own.trim()))
         .map(|(commit, _)| commit)
         .collect();
+    if theirs.is_empty() {
+        return None;
+    }
     let files = git(
         folder,
         &[
@@ -83,6 +87,7 @@ fn pulled(folder: &Path) -> Option<Vec<(PathBuf, Vec<u32>)>> {
     let before = format!("^{old}");
     let lines = files
         .split_terminator('\0')
+        .take_while(|_| !stop.cancelled())
         .filter_map(|file| {
             let blame = git(folder, &["blame", "--porcelain", &before, "--", file])?;
             let lines = blame
@@ -147,24 +152,43 @@ fn union(a: Rect, b: Rect) -> Rect {
     }
 }
 
-pub fn bars(folder: &Path, pdf: &Pdf) -> Option<Bars> {
+fn printed(content: &str) -> &str {
+    let mut escaped = false;
+    let comment = content.char_indices().find(|(_, letter)| {
+        let found = *letter == '%' && !escaped;
+        escaped = *letter == '\\' && !escaped;
+        found
+    });
+    let mut printed = content[..comment.map_or(content.len(), |(at, _)| at)].trim_end();
+    while let Some(inner) = printed.strip_suffix('}')
+        && let Some(at) = inner.rfind("\\label{")
+        && !inner[at..].contains('}')
+    {
+        printed = printed[..at].trim_end();
+    }
+    printed
+}
+
+pub fn bars(folder: &Path, pdf: &Pdf, stop: &Cancel) -> Option<Bars> {
     let sync = pdf.sync.as_ref()?;
     let page_text = |page| pdf.document.text(page).wait().ok();
     let mut lines: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     let mut bars = Bars::new();
-    for (path, changed) in pulled(folder)? {
-        let source = std::fs::read_to_string(&path).ok()?;
+    for (path, changed) in pulled(folder, stop)? {
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         let source: Vec<&str> = source.lines().collect();
         for line in changed {
+            if stop.cancelled() {
+                return None;
+            }
             let Some(content) = source.get(line as usize) else {
                 continue;
             };
             let start = content.len() - content.trim_start().len();
-            let content = content.trim();
-            if content.is_empty()
-                || content.starts_with('%')
-                || sync.pages(&path, line).is_empty()
-            {
+            let content = printed(content.trim_start());
+            if content.is_empty() || sync.pages(&path, line).is_empty() {
                 continue;
             }
             let last = content
@@ -184,9 +208,12 @@ pub fn bars(folder: &Path, pdf: &Pdf) -> Option<Bars> {
                 };
                 sync.forward(at, None, page_text)
             };
-            let (Some(first), Some(last)) = (find(start), find(start + last)) else {
+            let Some(first) = find(start) else {
                 continue;
             };
+            let last = find(start + last)
+                .filter(|last| last.glyph.is_some())
+                .unwrap_or(first);
             if first.glyph.is_none() {
                 bars.entry(first.page).or_default().push(first.rect);
             }

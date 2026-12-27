@@ -70,6 +70,7 @@ pub enum PaperEvent {
 struct Attached {
     project: WeakEntity<Project>,
     panel: Panel,
+    views: usize,
     _changes: Subscription,
 }
 
@@ -79,6 +80,7 @@ pub struct Paper {
     pdf: Option<Pdf>,
     bars: Bars,
     find_bars: Option<Task<()>>,
+    stop_bars: Cancel,
     outcome: Option<Outcome>,
     fault: Option<String>,
     state: BuildState,
@@ -155,6 +157,7 @@ impl Paper {
         });
         cx.on_release(|this, cx| {
             this.cancel.cancel();
+            this.stop_bars.cancel();
             this.publish(&[], cx);
         })
         .detach();
@@ -169,6 +172,7 @@ impl Paper {
             pdf: None,
             bars: Bars::new(),
             find_bars: None,
+            stop_bars: Cancel::default(),
             outcome: None,
             fault: None,
             state: BuildState::Building,
@@ -188,16 +192,29 @@ impl Paper {
     pub fn attach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
         self.projects
             .retain(|_, attached| attached.project.upgrade().is_some());
-        if self.projects.contains_key(&project.entity_id()) {
+        if let Some(attached) = self.projects.get_mut(&project.entity_id()) {
+            attached.views += 1;
             return;
         }
         let attached = Attached {
             project: project.downgrade(),
             panel: Panel::new(project, cx),
+            views: 1,
             _changes: cx.subscribe(project, Self::project_changed),
         };
         self.projects.insert(project.entity_id(), attached);
         self.publish_findings(cx);
+    }
+
+    pub fn detach(&mut self, project: &Entity<Project>, cx: &mut Context<Self>) {
+        let Some(attached) = self.projects.get_mut(&project.entity_id()) else {
+            return;
+        };
+        attached.views -= 1;
+        if attached.views == 0 {
+            attached.panel.publish(project, &[], cx);
+            self.projects.remove(&project.entity_id());
+        }
     }
 
     fn publish_findings(&mut self, cx: &mut Context<Self>) {
@@ -359,7 +376,10 @@ impl Paper {
             return;
         };
         let folder = folder.to_path_buf();
-        let bars = guarded(cx, move || changes::bars(&folder, &pdf));
+        self.stop_bars.cancel();
+        self.stop_bars = Cancel::default();
+        let stop = self.stop_bars.clone();
+        let bars = guarded(cx, move || changes::bars(&folder, &pdf, &stop));
         self.find_bars = Some(cx.spawn(async move |this, cx| {
             let bars = bars.await.unwrap_or_default();
             this.update(cx, |this, cx| {

@@ -1,10 +1,11 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use editor::{Editor, EditorEvent, actions::SelectAll};
 use gpui::{
     AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context,
     Corners, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
@@ -19,13 +20,15 @@ use ui::{
 };
 use underleaf::{
     page::{PageText, Rect},
-    pdf::{Bitmap, Palette, RenderRequest, Theme},
+    pdf::{self, Bitmap, Palette, RenderRequest, Theme},
     shield,
     synctex::{At, Position, Spot},
     view::{
-        Caret, Command, CommandOutcome, Mode, PageSource, Place, View, VisiblePage, selection_rects,
+        Caret, Command, CommandOutcome, Link, LinkTarget, Mode, PageSource, Place, SearchMatch,
+        View, VisiblePage, selection_rects,
     },
 };
+use project::Project;
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -33,8 +36,8 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy, ShowPaper, ToggleDarkMode,
-    ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
+    AcceptFind, CancelFind, Find, FitPage, FitText, Jump, Motion, OpenLog, Recompile, SaveCopy,
+    ShowPaper, ToggleDarkMode, ToggleDraftMode, ToggleFollow, ToggleStopAtFirstError, ToggleWindow,
     motion::follow,
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
@@ -50,6 +53,7 @@ const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
 const GESTURE: Duration = Duration::from_millis(150);
 const RECOLOR: bool = false;
+const SCHEMES: &[&str] = &["http://", "https://", "mailto:"];
 
 #[derive(Clone, PartialEq)]
 struct Want {
@@ -107,6 +111,16 @@ impl PageSource for Texts {
 enum Waiting {
     Command(Command),
     Arrive(Spot),
+    Match,
+}
+
+struct Search {
+    input: Entity<Editor>,
+    open: bool,
+    active: bool,
+    accepted: bool,
+    task: Option<Task<()>>,
+    _changes: Subscription,
 }
 
 struct Flip {
@@ -142,6 +156,7 @@ pub enum PdfViewEvent {
 
 pub struct PdfView {
     paper: Entity<Paper>,
+    project: WeakEntity<Project>,
     workspace: WeakEntity<Workspace>,
     main: AnyWindowHandle,
     focus_handle: FocusHandle,
@@ -152,10 +167,14 @@ pub struct PdfView {
     failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
+    links: Option<Task<()>>,
+    search: Option<Search>,
     waiting: Option<(usize, Waiting)>,
+    queued: VecDeque<Command>,
     unseen: Option<Spot>,
     places: HashMap<Key, Place>,
     edited: Option<PathBuf>,
+    no_figure: bool,
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
     follows: bool,
@@ -170,6 +189,7 @@ impl PdfView {
     pub fn new(
         paper: Entity<Paper>,
         place: Option<Place>,
+        project: WeakEntity<Project>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -177,6 +197,7 @@ impl PdfView {
         let subscription = cx.subscribe(&paper, Self::paper_changed);
         let mut this = Self {
             paper,
+            project,
             workspace,
             main: window.window_handle(),
             focus_handle: cx.focus_handle(),
@@ -187,10 +208,14 @@ impl PdfView {
             failed: HashMap::new(),
             texts: Texts::default(),
             text_tasks: HashMap::new(),
+            links: None,
+            search: None,
             waiting: None,
+            queued: VecDeque::new(),
             unseen: None,
             places: HashMap::new(),
             edited: None,
+            no_figure: false,
             gesture: None,
             pressed: false,
             follows: follows(cx),
@@ -200,11 +225,25 @@ impl PdfView {
             save_place: None,
             _paper: subscription,
         };
+        this.attach(cx);
+        cx.on_release(|this, cx| this.detach(cx)).detach();
         this.load(cx);
         if let Some(place) = place {
             this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
         this
+    }
+
+    fn attach(&self, cx: &mut App) {
+        if let Some(project) = self.project.upgrade() {
+            self.paper.update(cx, |paper, cx| paper.attach(&project, cx));
+        }
+    }
+
+    fn detach(&self, cx: &mut App) {
+        if let Some(project) = self.project.upgrade() {
+            self.paper.update(cx, |paper, cx| paper.detach(&project, cx));
+        }
     }
 
     fn guard<T>(
@@ -241,10 +280,16 @@ impl PdfView {
             self.places.insert(key, self.place());
         }
         self._paper = cx.subscribe(&paper, Self::paper_changed);
+        self.detach(cx);
         self.paper = paper;
+        self.attach(cx);
         self.view = View::new(Vec::new());
         self.texts = Texts::default();
+        self.search = None;
         self.waiting = None;
+        self.queued.clear();
+        self.pressed = false;
+        self.settle = None;
         self.unseen = None;
         self.rendering.clear();
         self.failed.clear();
@@ -273,14 +318,29 @@ impl PdfView {
         if let Some(slot) = self.texts.pages.get_mut(spot.page) {
             *slot = Some(Text { revision, text });
         }
+        self.queued.clear();
         self.arrive(spot, cx);
         true
     }
 
     pub fn first_edit(&mut self, path: &Path) -> bool {
         let first = self.edited.as_deref() != Some(path);
-        self.edited = Some(path.to_path_buf());
+        if first {
+            self.edited = Some(path.to_path_buf());
+            self.no_figure = false;
+        }
         first
+    }
+
+    pub fn has_no_figure(&mut self, path: &Path) {
+        self.no_figure = self.edited.as_deref() == Some(path);
+    }
+
+    pub fn saved(&mut self, path: &Path) -> bool {
+        self.no_figure && self.edited.as_deref() == Some(path) && {
+            self.edited = None;
+            self.first_edit(path)
+        }
     }
 
     pub fn activated(&mut self, path: &Path) {
@@ -317,7 +377,7 @@ impl PdfView {
         revision: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.paper.read(cx).revision() != Some(revision) {
+        if self.paper.read(cx).revision() != Some(revision) || self.view.is_selecting() {
             return;
         }
         if let Some(slot) = self.texts.pages.get_mut(spot.page) {
@@ -328,6 +388,7 @@ impl PdfView {
                 .arrive_from_source(spot.page, spot.glyph, spot.rect, false, &this.texts)
         });
         self.waiting = None;
+        self.queued.clear();
         self.place_changed(cx);
         cx.notify();
     }
@@ -339,25 +400,29 @@ impl PdfView {
     }
 
     fn arrive(&mut self, spot: Spot, cx: &mut Context<Self>) {
-        self.guard(cx, |this, _| {
-            if this.view.viewport().window_size().width > 0.0 {
-                this.view.viewport_mut().reveal(spot.page, spot.rect);
-            } else {
+        let outcome = self.guard(cx, |this, _| {
+            if this.view.viewport().window_size().width <= 0.0 {
                 this.unseen = Some(spot);
             }
-            if let Some(glyph) = spot.glyph {
-                let caret = Caret {
-                    page: spot.page,
-                    glyph,
-                };
-                this.view.set_caret(caret, &this.texts);
-            }
+            this.view
+                .arrive_from_source(spot.page, spot.glyph, spot.rect, true, &this.texts)
         });
-        self.finish(CommandOutcome::Done, Waiting::Arrive(spot), cx);
+        if let Some(outcome) = outcome {
+            self.finish(outcome, Waiting::Arrive(spot), cx);
+        }
     }
 
     fn motion(&mut self, motion: &Motion, _: &mut Window, cx: &mut Context<Self>) {
-        self.run(motion.command(), cx);
+        if *motion == Motion::Escape {
+            self.end_search();
+            self.waiting = None;
+            self.queued.clear();
+        }
+        if self.waiting.is_some() {
+            self.queued.push_back(motion.command());
+        } else {
+            self.run(motion.command(), cx);
+        }
     }
 
     fn run(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -376,7 +441,15 @@ impl PdfView {
                 self.waiting = Some((page, waiting));
                 self.request_text(page, cx);
             }
-            CommandOutcome::OpenUri(_) | CommandOutcome::NeedLinks(_) => {}
+            CommandOutcome::OpenUri(uri) => {
+                if SCHEMES.iter().any(|scheme| uri.starts_with(scheme)) {
+                    cx.open_url(&uri);
+                }
+            }
+            CommandOutcome::NeedLinks(page) => {
+                self.waiting = Some((page, waiting));
+                self.request_links(page, cx);
+            }
         }
         self.place_changed(cx);
         cx.notify();
@@ -386,9 +459,154 @@ impl PdfView {
         match self.waiting.take_if(|(waiting, _)| *waiting == page) {
             Some((_, Waiting::Command(command))) => self.run(command, cx),
             Some((_, Waiting::Arrive(spot))) => self.arrive(spot, cx),
+            Some((_, Waiting::Match)) => self.first_match(cx),
             None => {}
         }
+        while self.waiting.is_none()
+            && let Some(command) = self.queued.pop_front()
+        {
+            self.run(command, cx);
+        }
         cx.notify();
+    }
+
+    fn request_links(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(pdf) = self.paper.read(cx).pdf() else {
+            return;
+        };
+        let pending = pdf.document.links(page);
+        self.links = Some(cx.spawn(async move |this, cx| {
+            let links = pending.await.log_err();
+            let links = links.iter().flat_map(|links| links.iter()).map(to_link);
+            let links = links.collect();
+            this.update(cx, |this, cx| {
+                this.view.set_page_links(page, links);
+                this.resume(page, cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        let search = self.search.get_or_insert_with(|| {
+            let input = cx.new(|cx| {
+                let mut input = Editor::single_line(window, cx);
+                input.set_placeholder_text(text::FIND, window, cx);
+                input
+            });
+            let changes = cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
+                if let EditorEvent::BufferEdited = event {
+                    this.run_search(cx);
+                }
+            });
+            Search {
+                input,
+                open: true,
+                active: true,
+                accepted: false,
+                task: None,
+                _changes: changes,
+            }
+        });
+        search.open = true;
+        search.active = true;
+        let input = search.input.clone();
+        input.update(cx, |input, cx| input.select_all(&SelectAll, window, cx));
+        window.focus(&input.focus_handle(cx), cx);
+        self.run_search(cx);
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut().filter(|search| search.active) else {
+            return;
+        };
+        search.task = None;
+        let query = search.input.read(cx).text(cx);
+        let document = self.paper.read(cx).pdf().map(|pdf| &pdf.document);
+        let Some(document) = document.filter(|_| !query.is_empty()) else {
+            self.view.clear_search();
+            cx.notify();
+            return;
+        };
+        let pending = document.search(&query);
+        search.task = Some(cx.spawn(async move |this, cx| {
+            let matches = pending.await.log_err().unwrap_or_default();
+            let matches = matches.into_iter().map(|found| SearchMatch {
+                page: found.page,
+                glyphs: found.glyphs,
+                rects: found.rects,
+            });
+            let matches = matches.collect();
+            this.update(cx, |this, cx| {
+                this.guard(cx, |this, _| this.view.set_search_matches(matches));
+                let accepted = this.search.as_mut().is_some_and(|search| {
+                    search.task = None;
+                    std::mem::take(&mut search.accepted)
+                });
+                if accepted {
+                    this.first_match(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn first_match(&mut self, cx: &mut Context<Self>) {
+        let outcome = self.guard(cx, |this, _| this.view.jump_to_current_match(&this.texts));
+        if let Some(outcome) = outcome {
+            self.finish(outcome, Waiting::Match, cx);
+        }
+    }
+
+    fn accept_find(&mut self, _: &AcceptFind, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.open = false;
+        search.accepted = search.task.is_some();
+        if !search.accepted {
+            self.first_match(cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_find(&mut self, _: &CancelFind, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.end_search();
+        cx.notify();
+    }
+
+    fn end_search(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.open = false;
+            search.active = false;
+            search.accepted = false;
+            search.task = None;
+        }
+        self.view.clear_search();
+    }
+
+    fn search_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let search = self.search.as_ref().filter(|search| search.open)?;
+        let count = self.view.search_matches().len();
+        let current = self.view.current_match().map_or(0, |current| current + 1);
+        Some(
+            h_flex()
+                .key_context("UnderleafFind")
+                .on_action(cx.listener(Self::accept_find))
+                .on_action(cx.listener(Self::cancel_find))
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .border_t_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().toolbar_background)
+                .child(div().flex_1().child(search.input.clone()))
+                .child(Label::new(format!("{current}/{count}")).color(Color::Muted)),
+        )
     }
 
     #[cfg(test)]
@@ -464,10 +682,15 @@ impl PdfView {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.guard(cx, Self::fill);
+        if let Some((page, _)) = self.waiting {
+            self.request_text(page, cx);
+        }
+        self.run_search(cx);
     }
 
     fn fill(&mut self, cx: &mut Context<Self>) {
         self.text_tasks.clear();
+        self.links = None;
         let Some(pdf) = self.paper.read(cx).pdf() else {
             return;
         };
@@ -725,6 +948,10 @@ impl PdfView {
         let player = cx.theme().players().local();
         let selection = self.view.selection();
         let changed = cx.theme().colors().version_control_modified;
+        let matches = self.view.search_matches();
+        let current = self.view.current_match();
+        let found = cx.theme().colors().search_match_background;
+        let active = cx.theme().colors().search_active_match_background;
         for page in &visible {
             let origin = (page.rect.x0, page.rect.y0);
             for bar in self.paper.read(cx).bars(page.page) {
@@ -735,6 +962,14 @@ impl PdfView {
                     ..*bar
                 };
                 frames.marks.push(fill(place(origin, bar), changed));
+            }
+            let first = matches.partition_point(|found| found.page < page.page);
+            let here = matches.iter().enumerate().skip(first);
+            for (index, matched) in here.take_while(|(_, found)| found.page == page.page) {
+                let color = if current == Some(index) { active } else { found };
+                for rect in &matched.rects {
+                    frames.marks.push(fill(place(origin, *rect), color));
+                }
             }
             if let Some((from, to)) = selection
                 && (from.page..=to.page).contains(&page.page)
@@ -860,11 +1095,14 @@ impl PdfView {
         let task = cx.spawn(async move |this, cx| {
             let text = pending.await.log_err();
             this.update(cx, |this, cx| {
+                this.text_tasks.remove(&page);
                 let Some(text) = text else {
                     this.waiting.take_if(|(waiting, _)| *waiting == page);
+                    if this.waiting.is_none() {
+                        this.queued.clear();
+                    }
                     return;
                 };
-                this.text_tasks.remove(&page);
                 if let Some(slot) = this.texts.pages.get_mut(page) {
                     let old = slot.replace(Text {
                         revision: pdf.revision,
@@ -1210,6 +1448,20 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && outer.y1 >= inner.y1 - SLACK
 }
 
+fn to_link(link: &pdf::Link) -> Link {
+    Link {
+        rect: link.rect,
+        target: match &link.target {
+            pdf::Target::Page { page, x, y } => LinkTarget::Page {
+                page: *page,
+                x: *x,
+                y: *y,
+            },
+            pdf::Target::Uri(uri) => LinkTarget::Uri(uri.clone()),
+        },
+    }
+}
+
 fn to_image(bitmap: Bitmap) -> Option<(Arc<RenderImage>, Rect)> {
     let pixels = RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
     let image = RenderImage::new(vec![Frame::new(pixels)]);
@@ -1288,7 +1540,8 @@ impl Render for PdfView {
                 Some(paper.fault().unwrap_or(known).to_string())
             }
         };
-        v_flex()
+        let search_bar = self.search_bar(cx);
+        let pages = v_flex()
             .key_context("UnderleafPdf")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::jump))
@@ -1300,7 +1553,10 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
-            .size_full()
+            .on_action(cx.listener(Self::open_find))
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .bg(cx.theme().colors().editor_background)
             .child(self.toolbar(cx))
             .child(
@@ -1341,7 +1597,8 @@ impl Render for PdfView {
                             .size_full(),
                         ),
                     }),
-            )
+            );
+        v_flex().size_full().child(pages).children(search_bar)
     }
 }
 

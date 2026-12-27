@@ -26,6 +26,10 @@ pub enum Motion {
     ParagraphForward,
     ToggleVisual,
     Yank,
+    NextMatch,
+    PrevMatch,
+    FollowLink,
+    JumpBack,
 }
 
 pub const KEYS: &[(&str, Motion)] = &[
@@ -61,6 +65,10 @@ pub const KEYS: &[(&str, Motion)] = &[
     ("v", Motion::ToggleVisual),
     ("y", Motion::Yank),
     ("cmd-c", Motion::Yank),
+    ("n", Motion::NextMatch),
+    ("shift-n", Motion::PrevMatch),
+    ("g d", Motion::FollowLink),
+    ("ctrl-o", Motion::JumpBack),
 ];
 
 pub fn follow(old: &PageText, new: &PageText, glyph: usize) -> usize {
@@ -107,6 +115,10 @@ impl Motion {
             Self::ParagraphForward => Command::ParagraphForward,
             Self::ToggleVisual => Command::ToggleVisual,
             Self::Yank => Command::Yank,
+            Self::NextMatch => Command::NextMatch,
+            Self::PrevMatch => Command::PrevMatch,
+            Self::FollowLink => Command::FollowLink,
+            Self::JumpBack => Command::JumpBack,
         }
     }
 }
