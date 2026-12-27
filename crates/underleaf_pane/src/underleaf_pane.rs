@@ -760,7 +760,20 @@ fn tell(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>)
     );
 }
 
-fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut Context<Workspace>) {
+fn to_front(workspace: &Workspace, window: &mut Window, cx: &App) {
+    let apart = shown_view(workspace, cx).is_some_and(|view| workspace.pane_for(&view).is_none());
+    if apart {
+        window.activate_window();
+    }
+}
+
+fn save_copy(
+    workspace: &mut Workspace,
+    _: &SaveCopy,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    to_front(workspace, window, cx);
     let shown = shown_paper(workspace, cx).and_then(|paper| {
         let paper = paper.read(cx);
         let pdf = paper.outcome()?.pdf.clone()?;
@@ -787,9 +800,10 @@ fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut C
 fn count_words(
     workspace: &mut Workspace,
     _: &CountWords,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    to_front(workspace, window, cx);
     let shown = shown_target(workspace, cx).map(|shown| shown.root);
     let Some(path) = shown.clone().or_else(|| source_or_folder(workspace, cx)) else {
         tell(workspace, text::NO_ROOT.into(), cx);
@@ -832,9 +846,7 @@ fn open_log(
         tell(workspace, text::NO_LOG.into(), cx);
         return;
     };
-    if workspace.pane_for(&view).is_none() {
-        window.activate_window();
-    }
+    to_front(workspace, window, cx);
     open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);
 }
 
