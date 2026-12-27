@@ -1509,12 +1509,14 @@ fn papers_the_fast_path_does_not_serve() {
         ("c/main.tex", "\\documentclass{article}\n\\begin{document}\n\\include{part}\n\\end{document}\n"),
         ("c/part.tex", "x\n"),
         ("d/main.tex", PLAIN),
+        ("e/main.tex", &long_paper(3)),
+        ("e/latexmkrc", "$ENV{'TEXINPUTS'} = './sty//:';\n"),
     ]);
     let a = folder.target("a/main.tex");
     assert!(a.standby(&Options::default()).is_none());
     assert!(run(&a).ok);
     assert!(a.standby(&Options { draft: true, ..Options::default() }).is_none());
-    for root in ["b/main.tex", "c/main.tex"] {
+    for root in ["b/main.tex", "c/main.tex", "e/main.tex"] {
         let target = folder.target(root);
         assert!(run(&target).ok, "{root}");
         assert!(target.standby(&Options::default()).is_none(), "{root}");
@@ -1563,6 +1565,167 @@ fn a_standby_is_stale_after_an_exact_build_changes_what_tex_reads_back() {
     swap(&folder, "p/main.tex", "\\section{Part 6}", "\\section{Part 6}\\label{six}See page \\pageref{six}.");
     assert!(run(&target).ok);
     assert!(standby.stale());
+}
+
+#[test]
+fn a_standby_stays_after_an_exact_build_that_writes_back_the_same_files() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(8))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let mut standby = target.standby(&Options::default()).expect("standby");
+    swap(&folder, "p/main.tex", "Mark3x1", "Zebra");
+    assert!(run(&target).ok);
+    standby.ready();
+    assert!(!standby.stale());
+    swap(&folder, "p/main.tex", "Mark5x1", "Quail");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+    same_as_exact(&target, &glimpse, "Quail");
+}
+
+#[test]
+fn a_cut_never_falls_inside_a_group_or_a_conditional() {
+    let depths = |text: &str| super::fast::depths(text, 0);
+    let got = depths("\\iffalse\nA\n\n\\else\nB\n\n\\fi\nC\n");
+    assert!(got[2] > 0 && got[5] > 0 && got[7] == 0, "{got:?}");
+    for (open, close) in [("begingroup", "endgroup"), ("bgroup", "egroup")] {
+        let got = depths(&format!("\\{open}\nA\n\nB\n\\{close}\nC\n"));
+        assert!(got[2] > 0 && got[5] == 0, "{open} {got:?}");
+    }
+    let got = depths("\\begin{center}\n\\expandafter\\ifx\\a\\b\nA\n\\fi\n\nB\n\\end{center}\nC\n");
+    assert!(got[4] > 0 && got[7] == 0, "{got:?}");
+    let got = depths("\\verb{x{ A\n\nB\n");
+    assert!(got[1] == 0 && got[2] == 0, "{got:?}");
+    let got = depths("\\verb%x%{\nA\n\n}\nB\n");
+    assert!(got[2] > 0 && got[4] == 0, "{got:?}");
+}
+
+#[test]
+fn an_input_in_a_dead_branch_is_not_fed() {
+    let main = format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\iffalse\n\\input{{part}}\n\\fi\n{}\\input{{part}}\n\n{}\\end{{document}}\n", paragraphs(3), paragraphs(2), paragraphs(3));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/part.tex", &paragraphs(8).replace("Mark", "Part"))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    swap(&folder, "p/part.tex", "Part4x2", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/part.tex")], &Cancel::default()).expect("glimpse");
+    same_as_exact(&target, &glimpse, "Zebra");
+    let standby = ready(&target);
+    assert!(standby.child());
+    swap(&folder, "p/part.tex", "Zebra", "Yak");
+    let glimpse = standby.glimpse(&[folder.path("p/part.tex")], &Cancel::default()).expect("warm glimpse");
+    same_as_exact(&target, &glimpse, "Yak");
+}
+
+#[test]
+fn a_child_that_ends_early_is_fed_in_full() {
+    let part = format!("{}\\endinput\n{}", paragraphs(10).replace("Mark", "Part"), "% filler\n".repeat(12000));
+    let main = format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\input{{part}}\n\n{}\\end{{document}}\n", paragraphs(3), paragraphs(6));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/part.tex", &part)]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    for (from, to) in [("Part9x3", "Zebra"), ("Zebra", "Yak")] {
+        let standby = ready(&target);
+        swap(&folder, "p/part.tex", from, to);
+        let glimpse = standby.glimpse(&[folder.path("p/part.tex")], &Cancel::default()).expect(to);
+        same_as_exact(&target, &glimpse, to);
+    }
+}
+
+#[test]
+fn no_glimpse_after_a_save_of_a_file_only_bibtex_reads() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let bib = folder.path("paper/refs.bib");
+    let text = std::fs::read_to_string(&bib).unwrap() + "\n";
+    let standby = ready(&target);
+    assert_eq!(standby.glimpse_of(&[(bib.clone(), text.clone())], &Cancel::default()), None);
+    let standby = ready(&target);
+    std::fs::write(&bib, text).unwrap();
+    assert_eq!(standby.glimpse(&[bib], &Cancel::default()), None);
+}
+
+#[test]
+fn a_child_read_with_currfile_is_read_from_its_own_file() {
+    let part = format!("File \\currfilename.\n\n{}", paragraphs(10).replace("Mark", "Part"));
+    let main = format!("\\documentclass{{article}}\n\\usepackage{{currfile}}\n\\begin{{document}}\n{}\\input{{part}}\n\n{}\\end{{document}}\n", paragraphs(4), paragraphs(4));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/part.tex", &part)]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    for (from, to) in [("Part2x3", "Zebra"), ("Zebra", "Yak")] {
+        let standby = ready(&target);
+        assert!(!standby.child());
+        swap(&folder, "p/part.tex", from, to);
+        let glimpse = standby.glimpse(&[folder.path("p/part.tex")], &Cancel::default()).expect(to);
+        same_as_exact(&target, &glimpse, to);
+    }
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark1x2", "Quail");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("root");
+    same_as_exact(&target, &glimpse, "Quail");
+}
+
+#[test]
+fn a_glimpse_writes_nothing_in_the_folder_of_a_paper() {
+    if !super::fast::confined() {
+        return;
+    }
+    let main = format!("\\documentclass{{article}}\n\\begin{{document}}\n\\immediate\\write18{{touch escaped}}\n{}\\end{{document}}\n", paragraphs(12));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/latexmkrc", "$pdflatex = 'pdflatex -shell-escape %O %S';\n")]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let escaped = folder.path("p/escaped");
+    std::fs::remove_file(&escaped).expect("the exact build escapes");
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark6x2", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+    assert!(!escaped.exists());
+    let log = std::fs::read_to_string(glimpse.pdf.with_extension("log")).unwrap();
+    assert!(log.contains("runsystem(touch escaped)...executed"), "{log}");
+}
+
+#[test]
+fn glimpse_after_an_edit_in_a_child_before_the_one_the_standby_waits_in() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let word = |name: &str| {
+        let text = std::fs::read_to_string(folder.path(name)).unwrap();
+        text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string()
+    };
+    let (late, early) = ("paper/sections/harmonics.tex", "paper/sections/introduction.tex");
+    let standby = ready(&target);
+    swap(&folder, late, &word(late), "Zebu");
+    standby.glimpse(&[folder.path(late)], &Cancel::default()).expect("late");
+    let standby = ready(&target);
+    assert!(standby.child());
+    swap(&folder, early, &word(early), "Quokka");
+    let glimpse = standby.glimpse(&[folder.path(early)], &Cancel::default()).expect("early");
+    same_as_exact(&target, &glimpse, "Quokka");
+    let standby = ready(&target);
+    swap(&folder, early, "Quokka", "Wombat");
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse(&[folder.path(early)], &Cancel::default()).expect("warm");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    same_as_exact(&target, &glimpse, "Wombat");
+}
+
+#[test]
+fn two_roots_in_one_folder_keep_their_own_fast_files() {
+    let folder = Folder::with(&[("p/a.tex", &long_paper(30)), ("p/b.tex", &long_paper(30).replace("Mark", "Bark"))]);
+    let (a, b) = (folder.target("p/a.tex"), folder.target("p/b.tex"));
+    assert!(run(&a).ok && run(&b).ok);
+    let standby = ready(&a);
+    swap(&folder, "p/a.tex", "Mark12x3", "Zebra");
+    let first = standby.glimpse(&[folder.path("p/a.tex")], &Cancel::default()).expect("a");
+    for (from, to) in [("Bark12x3", "Yak"), ("Yak", "Quail")] {
+        let standby = ready(&b);
+        swap(&folder, "p/b.tex", from, to);
+        standby.glimpse(&[folder.path("p/b.tex")], &Cancel::default()).expect(to);
+    }
+    let names: Vec<String> = std::fs::read_dir(first.pdf.parent().unwrap()).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().all(|name| !name.starts_with("b.") || name == "b.aux"), "{names:?}");
+    same_as_exact(&a, &first, "Zebra");
 }
 
 #[test]
@@ -1649,6 +1812,9 @@ fn measure_the_fast_path() {
 
 #[test]
 fn a_standby_runs_tex_as_the_exact_build_did() {
+    if !super::fast::confined() {
+        return;
+    }
     let folder = Folder::with(&[("p/main.tex", &long_paper(6)), ("p/latexmkrc", "$pdflatex = 'pdflatex -shell-escape %O %S';\n")]);
     let target = folder.target("p/main.tex");
     assert!(run(&target).ok);
