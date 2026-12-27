@@ -399,6 +399,44 @@ fn a_place_past_the_end_goes_to_the_last_line() {
 }
 
 #[test]
+fn a_line_that_prints_nothing_looks_at_the_lines_after_it() {
+    let tex = "Mud and reeds.\n\\begin{align}\nx = y\n\\end{align}\n";
+    let mut made = made("after", tex, &[(1, "Mud and reeds.")]);
+    let place = |value: f32| (value * 65781.76) as i64;
+    let mut page = PageText::default();
+    let mut x = 72.0;
+    let mut records = format!("{{2\ng1,3:{},{}\n", place(x), place(100.0));
+    for ch in "x=y".chars() {
+        page.glyphs.push(Glyph {
+            text: ch.to_string(),
+            rect: Rect {
+                x0: x,
+                y0: 92.0,
+                x1: x + 5.0,
+                y1: 102.0,
+            },
+            baseline: 100.0,
+            size: 10.0,
+            order: page.glyphs.len() as u32,
+        });
+        x += 5.0;
+    }
+    records += &format!("g1,3:{},{}\n}}2\n", place(x), place(100.0));
+    let file = made.folder.join("main.synctex");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("Postamble:", &(records + "Postamble:"))).unwrap();
+    made.sync = SyncTex::open(&file).unwrap();
+    let pages = [made.page.clone(), Arc::new(page)];
+    let source = Source {
+        path: &made.path,
+        position: Position { line: 1, column: 0 },
+        text: None,
+    };
+    let spot = made.sync.forward(source, None, |page| pages.get(page).cloned());
+    assert_eq!(spot.map(|spot| (spot.page, spot.glyph)), Some((1, Some(0))));
+}
+
+#[test]
 fn a_page_without_text_has_no_origin() {
     let made = made("empty", TEX, &PRINTED);
     let empty = PageText::default();

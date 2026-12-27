@@ -457,7 +457,7 @@ impl SyncTex {
 
     fn pages_after(&self, index: usize, line: u32, seen: &[usize]) -> Vec<usize> {
         let near = |record: &Record| {
-            (line..line.saturating_add(10)).contains(&record.line)
+            (line.saturating_add(1)..line.saturating_add(11)).contains(&record.line)
                 && matches!(self.files.get(&record.input), Some(File::Source(other)) if *other == index)
         };
         (0..self.records.pages.len())
