@@ -914,6 +914,40 @@ fn figure_of_a_paper_on_one_line() {
 }
 
 #[test]
+fn the_text_of_a_build_is_kept_with_its_synctex() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    let main = folder.path("paper/main.tex");
+    let built = std::fs::read(&main).unwrap();
+    let synctex = run(&target).synctex.unwrap();
+    let kept = Kept::of(&synctex).unwrap();
+    folder.write("paper/main.tex", &format!("%\n{}", String::from_utf8_lossy(&built)));
+    assert_eq!(kept.read(&main), Some(built));
+    assert!(kept.read(&folder.path("paper/refs.bib")).is_some());
+    assert!(kept.read(&target.folder().join("work/main.aux")).is_some());
+    let edited = std::fs::read(&main).unwrap();
+    assert_eq!(run(&target).synctex, Some(synctex.clone()));
+    assert_eq!(Kept::of(&synctex).unwrap().read(&main), Some(edited));
+    assert_eq!(std::fs::read_dir(synctex.with_file_name("main.sources")).unwrap().count(), 1);
+    let file = std::fs::File::options().write(true).open(&synctex).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+    assert!(Kept::of(&synctex).is_none());
+}
+
+#[test]
+fn the_text_of_a_build_in_place_is_kept() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let target = folder.target("p/main.tex");
+    std::fs::create_dir_all(target.folder()).unwrap();
+    std::fs::write(target.folder().join("main.in-place"), "").unwrap();
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
+    let kept = Kept::of(&outcome.synctex.unwrap()).unwrap();
+    assert_eq!(kept.read(&folder.path("p/main.tex")), Some(PLAIN.as_bytes().to_vec()));
+    assert!(kept.read(&folder.path("p/main.aux")).is_some());
+}
+
+#[test]
 fn private_papers() {
     let Some(papers) = std::env::var_os("UNDERLEAF_PAPERS").map(PathBuf::from) else { return };
     let folder = Folder::new();

@@ -399,6 +399,66 @@ fn a_place_past_the_end_goes_to_the_last_line() {
 }
 
 #[test]
+fn a_line_that_prints_nothing_looks_at_the_lines_after_it() {
+    let tex = "Mud and reeds.\n\\begin{align}\nx = y\n\\end{align}\n";
+    let mut made = made("after", tex, &[(1, "Mud and reeds.")]);
+    let place = |value: f32| (value * 65781.76) as i64;
+    let mut page = PageText::default();
+    let mut x = 72.0;
+    let mut records = format!("{{2\ng1,3:{},{}\n", place(x), place(100.0));
+    for ch in "x=y".chars() {
+        page.glyphs.push(Glyph {
+            text: ch.to_string(),
+            rect: Rect {
+                x0: x,
+                y0: 92.0,
+                x1: x + 5.0,
+                y1: 102.0,
+            },
+            baseline: 100.0,
+            size: 10.0,
+            order: page.glyphs.len() as u32,
+        });
+        x += 5.0;
+    }
+    records += &format!("g1,3:{},{}\n}}2\n", place(x), place(100.0));
+    let file = made.folder.join("main.synctex");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("Postamble:", &(records + "Postamble:"))).unwrap();
+    made.sync = SyncTex::open(&file).unwrap();
+    let pages = [made.page.clone(), Arc::new(page)];
+    let source = Source {
+        path: &made.path,
+        position: Position { line: 1, column: 0 },
+        text: None,
+    };
+    let spot = made.sync.forward(source, None, |page| pages.get(page).cloned());
+    assert_eq!(spot.map(|spot| (spot.page, spot.glyph)), Some((1, Some(0))));
+}
+
+#[test]
+fn a_file_made_in_the_cache_is_no_source() {
+    let base = std::env::temp_dir().join(format!("underleaf-synctex-{}-made", std::process::id()));
+    let (folder, home) = (base.join("paper"), base.join("cache/paper"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(home.join("work")).unwrap();
+    let (main, nls) = (folder.join("main.tex"), home.join("work/main.nls"));
+    std::fs::write(&main, "Mud.\n\\printnomenclature\n").unwrap();
+    std::fs::write(&nls, "\\item Reed.\n").unwrap();
+    let sync = format!(
+        "SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n{{1\ng1,1:0,0\ng2,1:0,0\n}}1\nPostamble:\n",
+        main.display(),
+        nls.display()
+    );
+    let file = home.join("main.synctex");
+    std::fs::write(&file, sync).unwrap();
+    let inputs = SyncTex::open(&file).unwrap().inputs();
+    let main = canonical(&main);
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(inputs, [main]);
+}
+
+#[test]
 fn a_page_without_text_has_no_origin() {
     let made = made("empty", TEX, &PRINTED);
     let empty = PageText::default();
@@ -786,6 +846,43 @@ fn an_edited_buffer_keeps_its_place() {
     let (_, built, _) = paper.inverse(printed);
     let path = paper.folder.join(file);
     assert_eq!(paper.sync.track(&path, built, &edited), position);
+}
+
+#[test]
+fn a_paragraph_written_after_the_build_keeps_the_built_place() {
+    let folder = std::env::temp_dir().join(format!("underleaf-synctex-{}-kept", std::process::id()));
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper"),
+        &folder.join("paper"),
+    );
+    let target = crate::build::paper(&folder.join("paper/main.tex")).within(&folder.join("cache"));
+    let outcome = target
+        .build(&Default::default(), &Default::default())
+        .unwrap();
+    assert!(outcome.ok, "{outcome:?}");
+    let file = "paper/sections/introduction.tex";
+    let built = std::fs::read_to_string(folder.join(file)).unwrap();
+    let line = built.lines().nth(6).unwrap();
+    let twin = line.replace("using efficient", "using careful");
+    assert_ne!(twin, line);
+    let edited = built.replacen(line, &format!("{twin}\n\n{line}"), 1);
+    std::fs::write(folder.join(file), &edited).unwrap();
+    let paper = Paper {
+        pages: pages(outcome.pdf.as_ref().unwrap()),
+        sync: SyncTex::open(outcome.synctex.as_ref().unwrap()).unwrap(),
+        folder,
+    };
+    let position = place(&edited, "using e|fficient digital");
+    let printed = paper.printed("usinge|fficientdigital");
+    let spot = paper.forward(file, position, Some(&edited));
+    assert_eq!((spot.page, spot.glyph), (printed.0, Some(printed.1)));
+    assert_eq!(spot.precision, Precision::Character);
+    let (at, origin, _) = paper.inverse(printed);
+    assert_eq!(at, file);
+    let path = paper.folder.join(file);
+    assert_eq!(paper.sync.track(&path, origin, &edited), position);
+    let index = paper.sync.find(&path).unwrap();
+    assert_eq!(paper.sync.sources[index].text, built);
 }
 
 #[test]

@@ -791,6 +791,7 @@ impl<'a> Scanner<'a> {
                     let double = text[next..].starts_with('$');
                     self.math = !self.math;
                     self.display = self.math && double;
+                    self.operator = None;
                     i = next + double as usize;
                 }
                 '#' => {
@@ -829,6 +830,7 @@ impl<'a> Scanner<'a> {
                 }
                 _ => {
                     self.push(ch, span.range(i, next));
+                    self.operator = None;
                     i = next;
                 }
             }
@@ -889,10 +891,12 @@ impl<'a> Scanner<'a> {
             "(" | "[" => {
                 self.math = true;
                 self.display = name == "[";
+                self.operator = None;
                 return end;
             }
             ")" | "]" => {
                 self.math = false;
+                self.operator = None;
                 return end;
             }
             "begin" => return self.begin(span, at, end),
@@ -903,6 +907,7 @@ impl<'a> Scanner<'a> {
                 if is_math(name.text) {
                     self.math = false;
                     self.display = false;
+                    self.operator = None;
                 }
                 if name.text == "tikzpicture" {
                     self.picture = None;
@@ -1058,7 +1063,7 @@ impl<'a> Scanner<'a> {
                 return next;
             }
             "iffalse" => {
-                return text[end..].find("\\fi").map_or(end, |stop| end + stop + 3);
+                return crate::build::end_of_false(text, end, &mut HashMap::new()).unwrap_or(end);
             }
             "verb" => {
                 let Some(mark) = text[rest..].chars().next() else {
@@ -1727,6 +1732,24 @@ mod tests {
         assert_eq!(scan("\\[\\sum_{i}^n x_a^b \\min_x\\]").1, "nσixbaminx");
         assert_eq!(scan("$$\\frac{\\sum_i^n}{2}$$").1, "σni2");
         assert_eq!(scan("$L_\\text{ab}^\\text{cd}x$").1, "lcdabx");
+    }
+
+    #[test]
+    fn a_false_branch_ends_at_its_own_fi() {
+        let text = "a \\iffalse b \\figref{x} \\fixme{c} \\ifx\\y\\z d \\fi e \\fi f";
+        assert_eq!(scan(text).1, "af");
+        assert_eq!(scan("a \\iffalse b % \\fi\n c \\fi d").1, "ad");
+        assert_eq!(scan("a \\iffalse b \\else c \\fi d").1, "acd");
+    }
+
+    #[test]
+    fn an_operator_takes_only_the_scripts_right_after_it() {
+        assert_eq!(scan("\\[\\max(a,b)^2\\]").1, "max(a,b)2");
+        assert_eq!(scan("\\[\\min f(x)=x^2\\]").1, "minf(x)=x2");
+        let text = "\\begin{equation}\\det(A)=0\\end{equation}\nSome prose.\n\\begin{equation}y^2\\end{equation}";
+        assert_eq!(scan(text).1, "det(a)=0someprose.y2");
+        assert_eq!(scan("\\[\\sum\\]\\[{}^2\\]").1, "σ2");
+        assert_eq!(scan("$$\\sum$$ $${}^2$$").1, "σ2");
     }
 
     #[test]
