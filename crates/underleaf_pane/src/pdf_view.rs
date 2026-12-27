@@ -61,6 +61,7 @@ const MAX_SIDE: f32 = 3600.0;
 const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
 const GESTURE: Duration = Duration::from_millis(150);
+const LOOKED: Duration = Duration::from_secs(2);
 const SCHEMES: &[&str] = &["http://", "https://", "mailto:"];
 
 #[derive(Clone, PartialEq)]
@@ -188,6 +189,8 @@ pub struct PdfView {
     no_figure: bool,
     fixes: (usize, u64),
     gesture: Option<(Gesture, Instant)>,
+    scrolled: bool,
+    followed: Option<(PathBuf, u32)>,
     pressed: bool,
     follows: bool,
     sent: Option<(PathBuf, Position)>,
@@ -233,6 +236,8 @@ impl PdfView {
             no_figure: false,
             fixes: (0, 0),
             gesture: None,
+            scrolled: false,
+            followed: None,
             pressed: false,
             follows: follows(cx),
             sent: None,
@@ -403,13 +408,21 @@ impl PdfView {
         cx: &App,
     ) -> Option<Task<Option<(Spot, Arc<PageText>, usize)>>> {
         let sent = self.sent.take();
+        let line = (path.clone(), position.line);
+        let looked = self
+            .gesture
+            .is_some_and(|(_, last)| last.elapsed() < LOOKED);
         if !self.follows
             || self.view.is_selecting()
             || self.view.viewport().window_size().width <= 0.0
             || sent.is_some_and(|sent| sent == (path.clone(), position))
+            || looked
+            || (self.scrolled && self.followed.as_ref() == Some(&line))
         {
             return None;
         }
+        self.followed = Some(line);
+        self.scrolled = false;
         let paper = self.paper.read(cx);
         Some(paper.forward(path, position, Some(text()), self.current_page(), cx))
     }
@@ -1355,6 +1368,7 @@ impl PdfView {
                     let sideways = viewport.mode() == Mode::Free && x.abs() > y.abs() * 0.5;
                     viewport.scroll_by(if sideways { -x } else { 0.0 }, -y);
                 });
+                self.scrolled = true;
                 self.place_changed(cx);
                 cx.notify();
             }

@@ -972,6 +972,31 @@ async fn a_slow_scroll_passes_the_end_of_a_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_scroll_by_hand_is_not_undone_by_the_cursor(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    let find = |line: u32, cx: &mut VisualTestContext| {
+        view.update(cx, |view, cx| {
+            let position = Position { line, column: 0 };
+            view.find(root.clone(), position, || text.clone(), cx)
+                .is_some()
+        })
+    };
+    assert!(find(22, cx));
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+        ..Default::default()
+    });
+    assert!(!find(30, cx));
+}
+
+#[gpui::test]
 async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
