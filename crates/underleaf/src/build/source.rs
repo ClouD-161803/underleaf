@@ -235,7 +235,7 @@ fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
             let from = at + 5 + rest[5..].starts_with('*') as usize;
             let mark = text[from..].chars().next()?;
             let line = &text[from + mark.len_utf8()..end_of_line(text, from).max(from + mark.len_utf8())];
-            Some((from, from + mark.len_utf8() + line.find(mark)?))
+            Some((from, from + 2 * mark.len_utf8() + line.find(mark)?))
         }
         "begin" => {
             let (name, len) = group(&rest[6..], b'{', b'}')?;
@@ -253,12 +253,29 @@ fn dead(text: &str, at: usize) -> Option<(usize, usize)> {
 }
 
 pub fn live(text: &str) -> String {
+    strip(text, false)
+}
+
+pub fn live_kept(text: &str) -> String {
+    strip(text, true)
+}
+
+fn strip(text: &str, keep: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
         if let Some((from, to)) = dead(text, at) {
             out.push_str(&text[at..from]);
-            out.extend(text[from..to].bytes().map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
+            let (inner, end) = match keep && text[from..].starts_with("\\iffalse") {
+                true => {
+                    let end = ["\\fi", "\\else"].iter().find(|word| text[..to].ends_with(**word)).map_or(to, |word| to - word.len());
+                    (from + 8, end)
+                }
+                false => (from, to),
+            };
+            out.push_str(&text[from..inner]);
+            out.extend(text[inner..end].bytes().map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
+            out.push_str(&text[end..to]);
             at = to.max(at + 1);
             continue;
         }
