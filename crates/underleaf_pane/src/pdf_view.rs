@@ -1673,7 +1673,7 @@ impl PdfView {
                     })),
             )
             .child(
-                IconButton::new("fit-text", IconName::ArrowRightLeft)
+                IconButton::new("fit-text", IconName::Reader)
                     .icon_size(IconSize::Small)
                     .toggle_state(mode == Mode::FitText)
                     .tooltip(|_, cx| Tooltip::for_action(text::FIT_TEXT, &FitText, cx))
