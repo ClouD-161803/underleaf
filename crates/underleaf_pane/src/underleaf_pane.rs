@@ -22,7 +22,7 @@ use editor::{
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
-    Task, TaskExt as _, WeakEntity, Window, actions,
+    KeystrokeEvent, Task, TaskExt as _, WeakEntity, Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
@@ -34,7 +34,7 @@ use underleaf::{
 };
 use util::ResultExt as _;
 use workspace::{
-    Pane, SplitDirection, Toast, Workspace,
+    MultiWorkspace, Pane, SplitDirection, Toast, Workspace,
     item::{Item as _, SaveOptions},
     notifications::NotificationId,
     register_serializable_item,
@@ -84,6 +84,26 @@ pub fn init(cx: &mut App) {
     register_serializable_item::<PdfView>(cx);
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_cursor).detach();
+    cx.observe_keystrokes(watch_saves).detach();
+}
+
+fn watch_saves(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    let Some(action) = event.action.as_ref().map(|action| action.as_any()) else {
+        return;
+    };
+    let saves = action.is::<workspace::Save>()
+        || action.is::<workspace::SaveAll>()
+        || action.is::<workspace::FormatAndSave>()
+        || action.is::<workspace::SaveWithoutFormat>()
+        || action.is::<Recompile>();
+    let Some(Some(root)) = saves.then(|| window.root::<MultiWorkspace>()).flatten() else {
+        return;
+    };
+    let workspace = root.read(cx).workspace().read(cx);
+    if let Some(view) = shown_view(workspace, cx) {
+        let paper = view.read(cx).paper().clone();
+        paper.update(cx, |paper, cx| paper.save_key(cx));
+    }
 }
 
 pub fn bind_default_keys(cx: &mut App) {
@@ -188,6 +208,11 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                     let folder = root.parent().unwrap_or(&root);
                     if edited {
                         view.update(cx, |view, cx| view.edited(cx));
+                        if path.starts_with(folder) {
+                            let paper = view.read(cx).paper().clone();
+                            let editor = this.downgrade();
+                            paper.update(cx, |paper, cx| paper.typed(editor, path.clone(), cx));
+                        }
                     } else if path.starts_with(folder) {
                         let paper = view.read(cx).paper().clone();
                         let saved = [path.clone()];
