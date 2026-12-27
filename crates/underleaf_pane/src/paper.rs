@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -36,7 +39,8 @@ use crate::{
 const TEXT_PAGES: usize = 8;
 const FOLLOW: &str = "underleaf-follow";
 const GENERATED: &[&str] = &["-blx.bib", "Notes.bib"];
-const STOP: Duration = Duration::from_millis(100);
+const LAST: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_millis(10);
 const SOURCES: &[&str] = &["bib", "bst", "cls", "sty", "tex"];
 const POLL: Duration = Duration::from_secs(2);
 
@@ -46,6 +50,64 @@ pub type Key = (PathBuf, Option<PathBuf>);
 struct Papers(HashMap<Key, WeakEntity<Paper>>);
 
 impl Global for Papers {}
+
+#[derive(Clone, Default)]
+struct Engines(Arc<AtomicUsize>);
+
+impl Global for Engines {}
+
+impl Engines {
+    fn live(&self) -> Live {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Live(self.0.clone())
+    }
+}
+
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct Engine {
+    standby: Standby,
+    options: Options,
+    _live: Live,
+}
+
+fn engine(target: &Target, options: Options, live: Live) -> Option<Engine> {
+    let standby = shield::run(|| target.standby(&options)).flatten()?;
+    Some(Engine { standby, options, _live: live })
+}
+
+struct Waking {
+    cancel: Cancel,
+    _task: Task<()>,
+}
+
+impl Drop for Waking {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub fn stop_all(cx: &mut App) -> std::future::Ready<()> {
+    let papers = cx.default_global::<Papers>().0.values().filter_map(WeakEntity::upgrade);
+    for paper in papers.collect::<Vec<_>>() {
+        paper.update(cx, |paper, cx| paper.stop(cx));
+    }
+    let engines = cx.default_global::<Engines>().clone();
+    let executor = cx.background_executor().clone();
+    let gone = async move {
+        while engines.0.load(Ordering::SeqCst) > 0 {
+            executor.timer(TICK).await;
+        }
+    };
+    cx.foreground_executor().block_with_timeout(LAST, gone).ok();
+    std::future::ready(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildState {
@@ -98,11 +160,20 @@ impl Pdf {
 
     pub fn forward(&self, source: Source<'_>, near: Option<usize>) -> Option<Spot> {
         let pages = self.early.as_ref().map_or(0, |(pages, _)| *pages);
-        let early = self.sync_at(0).filter(|sync| pages > 0 && sync.reaches(source, pages));
-        let (sync, mine): (_, &dyn Fn(usize) -> bool) = match early {
-            Some(early) => (early, &|page| page < pages),
-            None => (self.sync.get()?, &|page| page >= pages),
-        };
+        let early = self.sync_at(0).filter(|_| pages > 0);
+        let reached = early.is_some_and(|sync| sync.reaches(source, pages));
+        let early = || self.on(early?, source, near, |page| page < pages);
+        let old = || self.on(self.sync.get()?, source, near, |page| page >= pages);
+        if reached { early().or_else(old) } else { old().or_else(early) }
+    }
+
+    fn on(
+        &self,
+        sync: &SyncTex,
+        source: Source<'_>,
+        near: Option<usize>,
+        mine: impl Fn(usize) -> bool,
+    ) -> Option<Spot> {
         let text = |page: usize| mine(page).then(|| self.document.text(page).wait().ok())?;
         sync.forward(source, near, text).filter(|spot| mine(spot.page))
     }
@@ -151,8 +222,9 @@ pub struct Paper {
     projects: HashMap<EntityId, Attached>,
     pdf: Option<Pdf>,
     early: Option<Pdf>,
-    standby: Option<Standby>,
-    waking: Option<Task<()>>,
+    standby: Option<Engine>,
+    waking: Option<Waking>,
+    engines: Engines,
     settling: Option<Task<()>>,
     edited: Vec<PathBuf>,
     bars: Bars,
@@ -254,14 +326,6 @@ impl Paper {
             this.publish(&[], cx);
         })
         .detach();
-        cx.on_app_quit(|this, cx| {
-            this.cancel.cancel();
-            this.standby = None;
-            this.waking = None;
-            this.work = None;
-            cx.background_executor().timer(STOP)
-        })
-        .detach();
         Self {
             target,
             projects: HashMap::new(),
@@ -269,6 +333,7 @@ impl Paper {
             early: None,
             standby: None,
             waking: None,
+            engines: cx.default_global::<Engines>().clone(),
             settling: None,
             edited: Vec::new(),
             bars: Bars::new(),
@@ -363,6 +428,11 @@ impl Paper {
     #[cfg(test)]
     pub fn has_standby(&self) -> bool {
         self.standby.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn standby_options(&self) -> Option<Options> {
+        self.standby.as_ref().map(|engine| engine.options)
     }
 
     pub fn state(&self) -> BuildState {
@@ -505,17 +575,19 @@ impl Paper {
             (None, fast)
         };
         discard(idle, cx);
-        let glimpse = fast.map(|standby| {
+        let glimpse = fast.map(|Engine { standby, _live: live, .. }| {
             let (target, cancel) = (target.clone(), cancel.clone());
             guarded(cx, move || {
                 let glimpse = shield::run(|| standby.glimpse(&saved, &cancel)).flatten();
                 let early = glimpse.filter(|_| !cancel.cancelled());
                 let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
-                let next = (!cancel.cancelled()).then(|| shield::run(|| target.standby(&options)));
-                Some((early, next.flatten().flatten()))
+                let next = (!cancel.cancelled()).then(|| engine(&target, options, live));
+                Some((early, next.flatten()))
             })
         });
+        let live = self.engines.live();
         let build = move || {
+            let _live = live;
             let root = target.root.clone();
             let found = std::thread::spawn(move || found(&root));
             let outcome = target.build(&options, &cancel);
@@ -554,12 +626,12 @@ impl Paper {
         }));
     }
 
-    fn glimpsed(&mut self, early: Option<Early>, next: Option<Standby>, cx: &mut Context<Self>) {
+    fn glimpsed(&mut self, early: Option<Early>, next: Option<Engine>, cx: &mut Context<Self>) {
         if self.cancel.cancelled() {
             discard(next, cx);
             return;
         }
-        discard(std::mem::replace(&mut self.standby, next), cx);
+        self.keep(next, cx);
         self.waking = None;
         let (Some((document, sync, pages)), Some(pdf)) = (early, &self.pdf) else {
             return;
@@ -589,16 +661,33 @@ impl Paper {
 
     fn wake(&mut self, cx: &mut Context<Self>) {
         let held = self.standby.take();
-        let (target, options) = (self.target.clone(), self.options);
-        let standby = guarded(cx, move || match held.filter(|held| !held.stale()) {
-            Some(held) => Some(held),
-            None => target.standby(&options),
+        let (target, options, cancel) = (self.target.clone(), self.options, Cancel::default());
+        let (stop, live) = (cancel.clone(), self.engines.live());
+        let standby = guarded(cx, move || {
+            let held = held.filter(|held| held.options == options && !held.standby.stale());
+            held.or_else(|| (!stop.cancelled()).then(|| engine(&target, options, live)).flatten())
         });
-        self.waking = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let standby = standby.await;
-            this.update(cx, |this, cx| discard(std::mem::replace(&mut this.standby, standby), cx))
-                .ok();
-        }));
+            this.update(cx, |this, cx| this.keep(standby, cx)).ok();
+        });
+        self.waking = Some(Waking { cancel, _task: task });
+    }
+
+    fn keep(&mut self, next: Option<Engine>, cx: &mut Context<Self>) {
+        let (next, old) = match next {
+            Some(next) if next.options == self.options => (Some(next), None),
+            other => (None, other),
+        };
+        discard(old, cx);
+        discard(std::mem::replace(&mut self.standby, next), cx);
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.cancel.cancel();
+        discard(self.standby.take(), cx);
+        self.waking = None;
+        self.work = None;
     }
 
     fn settle(&mut self, cx: &mut Context<Self>) {
@@ -800,9 +889,9 @@ impl Paper {
     }
 }
 
-fn discard(standby: Option<Standby>, cx: &App) {
-    if let Some(standby) = standby {
-        cx.background_spawn(async move { drop(standby) }).detach();
+fn discard<T: Send + 'static>(held: Option<T>, cx: &App) {
+    if let Some(held) = held {
+        cx.background_spawn(async move { drop(held) }).detach();
     }
 }
 
