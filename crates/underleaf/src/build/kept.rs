@@ -21,6 +21,20 @@ pub fn keep(synctex: &Path, sources: &[PathBuf], fls: &Path) {
     let _ = write(synctex, sources, fls);
 }
 
+pub fn keep_texts(synctex: &Path, texts: &[(PathBuf, Vec<u8>)]) {
+    let _ = write_texts(synctex, texts);
+}
+
+fn write_texts(synctex: &Path, texts: &[(PathBuf, Vec<u8>)]) -> Option<()> {
+    let folder = folder(synctex)?.join(stamp(synctex)?);
+    for (path, text) in texts {
+        let to = folder.join(std::fs::canonicalize(path).ok()?.strip_prefix("/").ok()?);
+        std::fs::create_dir_all(to.parent()?).ok()?;
+        std::fs::write(to, text).ok()?;
+    }
+    Some(())
+}
+
 fn folder(synctex: &Path) -> Option<PathBuf> {
     let name = synctex.file_name()?.to_str()?;
     let stem = name.strip_suffix(".synctex.gz").or_else(|| name.strip_suffix(".synctex"))?;
