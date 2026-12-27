@@ -109,7 +109,8 @@ PLIST
     print '</dict>\n</plist>'
   } > $app/Contents/Info.plist
   plutil -lint -s $app/Contents/Info.plist
-  codesign --force --deep --sign - $app 2>$work/codesign.log || fail "Code signing failed for $app:"$'\n'"$(<$work/codesign.log)"
+  xattr -cr $app
+  { codesign --force --sign - $app/Contents/MacOS/{cli,underleaf} && codesign --force --sign - $app } 2>$work/codesign.log || fail "Code signing failed for $app:"$'\n'"$(<$work/codesign.log)"
   codesign --verify --deep --strict $app
 }
 

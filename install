@@ -25,6 +25,8 @@ done
 app=$applications/Zed.app
 backup=$applications/Zed.app.stock
 
+zmodload zsh/system
+: >> /tmp/underleaf-install.lock && zsystem flock -t 0 /tmp/underleaf-install.lock 2>/dev/null || fail "Another ./install is already running. Wait for it to end and run the command again."
 mkdir -p $root/build
 work=$(mktemp -d $root/build/install.XXXXXX)
 home=
@@ -104,6 +106,7 @@ check_backup
 
 if (( restore )); then
   [[ -e $backup ]] || fail "A backup was not found at $backup. Nothing was restored."
+  codesign --verify --deep --strict $backup 2>/dev/null || fail "The backup at $backup is not a complete app. Nothing was restored."
   stage_folder
   swap $backup $stage/old
   print "The stock Zed has been restored at $app."
@@ -117,6 +120,7 @@ check_closed
 check_backup
 stage_folder
 mv $work/Zed.app $stage/Zed.app || fail "The new app could not be copied to $applications. $app was not changed."
+codesign --verify --deep --strict $stage/Zed.app || fail "The signature of the new app is not valid. $app was not changed."
 if [[ -e $app ]] && ! is_ours; then swap $stage/Zed.app $backup; else swap $stage/Zed.app $stage/old; fi
 print "underleaf is installed at $app."
 [[ ! -e $backup ]] || print "The stock Zed is backed up at $backup. Run ./install --restore to restore it."
