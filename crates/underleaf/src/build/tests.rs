@@ -1061,3 +1061,17 @@ fn unclosed_groups_are_read_in_linear_time() {
     let root = receive.recv_timeout(Duration::from_secs(20)).expect("the root was not found within 20 s");
     assert_eq!(root, Some(folder.path("p/main.tex")));
 }
+
+#[test]
+fn a_missing_file_above_the_folder_is_marked() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nA sentence.\n\\includegraphics{../figs/plot}\n\\end{document}\n",
+    )]);
+    let log = format!(
+        "{}:5: LaTeX Error: File `../figs/plot' not found.\nl.5 \\includegraphics{{../figs/plot}}\n",
+        folder.path("p/main.tex").display()
+    );
+    let report = read_log(&folder, &log);
+    assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (5, "../figs/plot"));
+}

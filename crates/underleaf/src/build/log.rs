@@ -288,7 +288,7 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
             let name = raw.message[at + 12..].split(' ').next().unwrap_or("");
             raw.token = Some(format!("\\begin{{{name}}}"));
         } else if let Some(name) = raw.message.contains("' not found").then(|| quoted(&raw.message)).flatten() {
-            raw.token = Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string());
+            raw.token = Some(bare(name)).filter(|name| !name.is_empty());
         } else if let Some((_, rest)) = raw.message.split_once("(file ") {
             raw.token = rest.split_once(')').map(|(name, _)| bare(name)).filter(|name| !name.is_empty());
         }
