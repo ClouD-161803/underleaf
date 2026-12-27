@@ -376,7 +376,7 @@ fn append_duplicate_labels<'a>(labels: impl Iterator<Item = &'a LabelOccurrence>
                     start: occ.at.start,
                     end: occ.at.end,
                     kind: FindingKind::DuplicateLabel,
-                    message: format!("Label '{key}' multiply defined"),
+                    message: format!("Label '{key}' is defined more than once"),
                 });
             }
         }
