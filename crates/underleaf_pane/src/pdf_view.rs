@@ -245,9 +245,14 @@ impl PdfView {
             _paper: subscription,
         };
         this.attach(cx);
-        cx.on_release(|this, cx| this.detach(cx)).detach();
+        cx.on_release(|this, cx| {
+            this.keep(cx).detach();
+            this.detach(cx);
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| this.keep(cx)).detach();
         this.load(cx);
-        let place = place.or_else(|| last_place(&this.paper.read(cx).key(), cx));
+        let place = last_place(&this.paper.read(cx).key(), cx).or(place);
         if let Some(place) = place {
             this.guard(cx, |this, _| this.view.viewport_mut().restore(place));
         }
@@ -297,7 +302,7 @@ impl PdfView {
         }
         if self.view.viewport().page_count() > 0 {
             let key = self.paper.read(cx).key();
-            keep_place(&key, self.place(), cx);
+            keep_place(&key, self.place(), cx).detach();
             self.places.insert(key, self.place());
         }
         self._paper = cx.subscribe(&paper, Self::paper_changed);
@@ -1479,13 +1484,18 @@ impl PdfView {
         cx.notify();
     }
 
+    fn keep(&self, cx: &App) -> Task<()> {
+        if self.view.viewport().page_count() == 0 {
+            return Task::ready(());
+        }
+        keep_place(&self.paper.read(cx).key(), self.place(), cx)
+    }
+
     fn place_changed(&mut self, cx: &mut Context<Self>) {
         self.save_place = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_PLACE).await;
             this.update(cx, |this, cx| {
-                if this.view.viewport().page_count() > 0 {
-                    keep_place(&this.paper.read(cx).key(), this.place(), cx);
-                }
+                this.keep(cx).detach();
                 cx.emit(PdfViewEvent::PlaceChanged);
             })
             .ok();

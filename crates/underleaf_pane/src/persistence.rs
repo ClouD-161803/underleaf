@@ -86,14 +86,15 @@ pub fn last_place(key: &Key, cx: &App) -> Option<Place> {
     read_place(&place.log_err().flatten()?)
 }
 
-pub fn keep_place(key: &Key, place: Place, cx: &App) {
+pub fn keep_place(key: &Key, place: Place, cx: &App) -> Task<()> {
     let Some(place) = write_place(place) else {
-        return;
+        return Task::ready(());
     };
     let key = place_key(key);
     let store = KeyValueStore::global(cx);
-    cx.background_spawn(async move { store.write_kvp(key, place).await })
-        .detach_and_log_err(cx);
+    cx.background_spawn(async move {
+        store.write_kvp(key, place).await.log_err();
+    })
 }
 
 impl SerializableItem for PdfView {

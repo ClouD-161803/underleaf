@@ -1119,6 +1119,44 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_place_is_kept_when_the_pane_is_closed_at_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut apart) = show(&folder, &project, cx);
+    wait(&mut apart, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    apart.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-1300.0))),
+        ..Default::default()
+    });
+    let page = view.read_with(&apart, |view, _| view.place().page);
+    assert!(page > 0);
+    let key = paper.read_with(cx, |paper, _| paper.key());
+    drop(view);
+    apart.update(|window, _| window.remove_window());
+    let start = Instant::now();
+    while cx.update(|cx| last_place(&key, cx)).is_none() {
+        cx.run_until_parked();
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(cx.update(|cx| last_place(&key, cx)).unwrap().page, page);
+    let old = Some(underleaf::view::Place::default());
+    let window = cx.add_window(|window, cx| {
+        PdfView::new(
+            paper.clone(),
+            old,
+            project.downgrade(),
+            gpui::WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    let again = window.root(cx).unwrap();
+    assert_eq!(again.read_with(cx, |view, _| view.place().page), page);
+}
+
+#[gpui::test]
 async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
