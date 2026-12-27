@@ -218,13 +218,17 @@ pub fn bars(folder: &Path, pdf: &Pdf, stop: &Cancel) -> Option<Bars> {
                 bars.entry(first.page).or_default().push(first.rect);
             }
             if first.page == last.page {
-                let text = page_text(first.page)?;
+                let Some(text) = page_text(first.page) else {
+                    continue;
+                };
                 let found = lines_of(&first, &last, &text);
                 lines.entry(first.page).or_default().extend(found);
                 continue;
             }
             for (spot, begins) in [(first, true), (last, false)] {
-                let text = page_text(spot.page)?;
+                let Some(text) = page_text(spot.page) else {
+                    continue;
+                };
                 let Some((start, end)) = paragraph(&spot, &text) else {
                     continue;
                 };
@@ -238,7 +242,9 @@ pub fn bars(folder: &Path, pdf: &Pdf, stop: &Cancel) -> Option<Bars> {
         }
     }
     for (page, lines) in lines {
-        let text = page_text(page)?;
+        let Some(text) = page_text(page) else {
+            continue;
+        };
         bars.entry(page).or_default().extend(join(&text, &lines));
     }
     Some(bars)
