@@ -60,18 +60,22 @@ impl PdfViewDb {
     }
 }
 
-fn read_place(text: &str) -> Option<Place> {
+pub fn read_place(text: &str) -> Option<Place> {
     let (page, x, y, zoom, mode) = serde_json::from_str(text).ok()?;
+    let mode = match Mode::from_u8(mode) {
+        Mode::Free => Mode::FitText,
+        mode => mode,
+    };
     Some(Place {
         page,
         x,
         y,
         zoom,
-        mode: Mode::from_u8(mode),
+        mode,
     })
 }
 
-fn write_place(place: Place) -> Option<String> {
+pub fn write_place(place: Place) -> Option<String> {
     let place = (place.page, place.x, place.y, place.zoom, place.mode.to_u8());
     serde_json::to_string(&place).ok()
 }

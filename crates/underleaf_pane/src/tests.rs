@@ -1648,6 +1648,26 @@ async fn enter_in_a_file_without_a_root_tells_why(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn a_zoom_by_hand_is_not_restored_in_a_new_session() {
+    use crate::persistence::{read_place, write_place};
+    use underleaf::view::{Mode, Place};
+    let place = Place {
+        page: 3,
+        x: 0.4,
+        y: 0.25,
+        zoom: 2.5,
+        mode: Mode::Free,
+    };
+    let read = read_place(&write_place(place).unwrap()).unwrap();
+    assert_eq!((read.page, read.y, read.mode), (3, 0.25, Mode::FitText));
+    let page = Place {
+        mode: Mode::FitPage,
+        ..place
+    };
+    assert_eq!(read_place(&write_place(page).unwrap()).unwrap().mode, Mode::FitPage);
+}
+
+#[test]
 fn the_source_is_checked_without_a_line_twice() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap().join("main.tex");
