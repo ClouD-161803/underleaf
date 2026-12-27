@@ -1805,6 +1805,7 @@ impl Render for PdfView {
                 anchored()
                     .position(*position)
                     .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.0))
                     .child(menu.clone()),
             )
             .with_priority(1)
