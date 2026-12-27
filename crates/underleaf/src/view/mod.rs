@@ -233,6 +233,15 @@ impl View {
         }
     }
 
+    pub fn settle_caret(&mut self, source: &impl PageSource) -> Result<Option<Caret>, usize> {
+        let caret = motion::ensure_caret(self.caret, &self.viewport, source)?;
+        if caret != self.caret {
+            self.caret = caret;
+            self.desired_x = None;
+        }
+        Ok(caret)
+    }
+
     pub fn caret_rects(&self, source: &impl PageSource) -> Option<CaretRects> {
         let caret = self.caret?;
         motion::caret_rects_for(caret, source)
@@ -329,7 +338,7 @@ impl View {
             return self.run_half_page(down, n, source);
         }
 
-        let current = match motion::ensure_caret(self.caret, &self.viewport, source) {
+        let current = match self.settle_caret(source) {
             Ok(Some(c)) => c,
             Ok(None) => return CommandOutcome::Done,
             Err(missing) => return CommandOutcome::NeedPage(missing),
@@ -429,8 +438,8 @@ impl View {
 
     pub fn set_search_matches(&mut self, mut matches: Vec<SearchMatch>) {
         matches.sort_by_key(|m| (m.page, m.glyphs.start));
-        let skip = self.caret.is_some();
-        self.current_match = search::step_index(&matches, self.search_origin(), skip, true, 1);
+        let (origin, skip) = self.search_origin();
+        self.current_match = search::step_index(&matches, origin, skip, true, 1);
         self.search_matches = matches;
     }
 
@@ -512,7 +521,14 @@ impl View {
                     None => (self.caret, self.desired_x, rect),
                 }
             }
-            (Some(_), _) => (self.caret, self.desired_x, rect),
+            (Some(_), _) => (
+                Some(Caret {
+                    page: target_page,
+                    glyph: 0,
+                }),
+                None,
+                rect,
+            ),
             (None, Some(g)) => (
                 Some(Caret {
                     page: target_page,
@@ -628,11 +644,17 @@ impl View {
         }
     }
 
-    fn search_origin(&self) -> Caret {
-        self.caret.unwrap_or(Caret {
-            page: self.viewport.place().page,
-            glyph: 0,
-        })
+    fn search_origin(&self) -> (Caret, bool) {
+        match self.caret.filter(|c| motion::page_in_window(c.page, &self.viewport)) {
+            Some(c) => (c, true),
+            None => (
+                Caret {
+                    page: self.viewport.place().page,
+                    glyph: 0,
+                },
+                false,
+            ),
+        }
     }
 
     fn run_search_step(
@@ -642,8 +664,7 @@ impl View {
         source: &impl PageSource,
     ) -> CommandOutcome {
         self.keep_caret_on_page(source);
-        let origin = self.search_origin();
-        let skip = self.caret.is_some();
+        let (origin, skip) = self.search_origin();
         let Some(idx) = search::step_index(&self.search_matches, origin, skip, forward, count)
         else {
             return CommandOutcome::Done;
@@ -676,8 +697,10 @@ impl View {
     }
 
     fn run_follow_link(&mut self, source: &impl PageSource) -> CommandOutcome {
-        let Some(caret) = self.caret else {
-            return CommandOutcome::Done;
+        let caret = match self.settle_caret(source) {
+            Ok(Some(c)) => c,
+            Ok(None) => return CommandOutcome::Done,
+            Err(missing) => return CommandOutcome::NeedPage(missing),
         };
         if caret.page >= self.viewport.page_count() || caret.page >= source.page_count() {
             return CommandOutcome::Done;
@@ -707,6 +730,10 @@ impl View {
                 };
                 self.push_jump();
                 self.selection_anchor = None;
+                if target_pt.glyphs.is_empty() {
+                    self.caret = Some(Caret { page, glyph: 0 });
+                    self.desired_x = None;
+                }
                 if let Some(g) = links::target_glyph_for_destination(target_pt, x, y) {
                     self.caret = Some(Caret { page, glyph: g });
                     self.desired_x = Some(motion::glyph_center_x(target_pt, g));
@@ -783,9 +810,8 @@ impl View {
             self.selection_anchor = None;
             return CommandOutcome::Done;
         }
-        match motion::ensure_caret(self.caret, &self.viewport, source) {
+        match self.settle_caret(source) {
             Ok(Some(c)) => {
-                self.caret = Some(c);
                 self.selection_anchor = Some(c);
                 CommandOutcome::Done
             }
@@ -867,6 +893,11 @@ impl View {
         };
         if pt.glyphs.is_empty() {
             self.push_jump();
+            self.caret = Some(Caret {
+                page: target,
+                glyph: 0,
+            });
+            self.desired_x = None;
         } else {
             let caret = Caret {
                 page: target,
