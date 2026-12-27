@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use editor::{Editor, EditorEvent, actions::SelectAll};
@@ -27,6 +27,7 @@ use underleaf::{
     pdf::{self, Bitmap, Palette, RenderRequest, Theme},
     shield,
     synctex::{At, Position, Spot},
+    tex::LastFix,
     view::{
         Caret, Command, CommandOutcome, Link, LinkTarget, Mode, PageSource, Place, SearchMatch,
         View, VisiblePage, selection_rects,
@@ -47,7 +48,7 @@ use crate::{
     open_origin,
     paper::{BuildState, Key, Paper, PaperEvent, follows, set_follows},
     persistence::{keep_place, last_place},
-    save_and_build,
+    recent_fixes, save_and_build,
     switches::{self, Switch},
     tell, text,
 };
@@ -185,7 +186,7 @@ pub struct PdfView {
     places: HashMap<Key, Place>,
     edited: Option<PathBuf>,
     no_figure: bool,
-    fixes: usize,
+    fixes: (usize, u64),
     gesture: Option<(Gesture, Instant)>,
     pressed: bool,
     follows: bool,
@@ -230,7 +231,7 @@ impl PdfView {
             places: HashMap::new(),
             edited: None,
             no_figure: false,
-            fixes: 0,
+            fixes: (0, 0),
             gesture: None,
             pressed: false,
             follows: follows(cx),
@@ -310,7 +311,7 @@ impl PdfView {
         self.queued.clear();
         self.pressed = false;
         self.settle = None;
-        self.fixes = 0;
+        self.fixes = (0, 0);
         self.unseen = None;
         self.rendering.clear();
         self.failed.clear();
@@ -369,9 +370,16 @@ impl PdfView {
         }
     }
 
-    pub fn set_fixes(&mut self, fixes: usize, cx: &mut Context<Self>) {
-        self.fixes = fixes;
+    pub fn set_fixes(&mut self, fix: Option<LastFix>, now: SystemTime, cx: &mut Context<Self>) {
+        self.fixes = recent_fixes(self.fixes, fix, now);
         cx.notify();
+    }
+
+    pub fn edited(&mut self, cx: &mut Context<Self>) {
+        if self.fixes.0 > 0 {
+            self.fixes.0 = 0;
+            cx.notify();
+        }
     }
 
     pub fn activated(&mut self, path: &Path) {
@@ -1553,9 +1561,9 @@ impl PdfView {
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowPaper), cx)),
                 )
             })
-            .when(self.fixes > 0, |bar| {
+            .when(self.fixes.0 > 0, |bar| {
                 bar.child(
-                    Label::new(text::fixes(self.fixes))
+                    Label::new(text::fixes(self.fixes.0))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )

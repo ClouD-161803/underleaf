@@ -181,8 +181,14 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             if edited || saved {
                 let workspace = editor.workspace();
                 let view = workspace.and_then(|workspace| shown_view(workspace.read(cx), cx));
-                if saved && let Some(view) = &view {
-                    count_fixes(path.clone(), view.downgrade(), cx);
+                if let Some(view) = &view {
+                    let root = view.read(cx).paper().read(cx).root().to_path_buf();
+                    let folder = root.parent().unwrap_or(&root);
+                    if edited {
+                        view.update(cx, |view, cx| view.edited(cx));
+                    } else if path.starts_with(folder) {
+                        count_fixes(path.clone(), view.downgrade(), cx);
+                    }
                 }
                 let first = view.is_some_and(|view| {
                     view.update(cx, |view, _| {
@@ -245,16 +251,20 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
 fn count_fixes(path: PathBuf, view: WeakEntity<PdfView>, cx: &mut Context<Editor>) {
     let fix = guarded(cx, move || tex::read_last_fix(&path));
     cx.spawn(async move |_, cx| {
-        let fixes = fix.await.map_or(0, |fix| recent_fixes(fix, SystemTime::now()));
-        view.update(cx, |view, cx| view.set_fixes(fixes, cx)).ok();
+        let fix = fix.await;
+        view.update(cx, |view, cx| view.set_fixes(fix, SystemTime::now(), cx))
+            .ok();
     })
     .detach();
 }
 
-fn recent_fixes(fix: LastFix, now: SystemTime) -> usize {
+fn recent_fixes(shown: (usize, u64), fix: Option<LastFix>, now: SystemTime) -> (usize, u64) {
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let age = now.saturating_sub(Duration::from_millis(fix.unix_ms));
-    if age < RECENT { fix.count } else { 0 }
+    let fresh = fix.filter(|fix| {
+        let age = now.saturating_sub(Duration::from_millis(fix.unix_ms));
+        age < RECENT && fix.unix_ms > shown.1
+    });
+    fresh.map_or(shown, |fix| (fix.count, fix.unix_ms))
 }
 
 fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -> Task<()> {

@@ -1490,6 +1490,12 @@ fn the_source_is_checked_without_a_line_twice() {
 #[test]
 fn only_the_fixes_of_the_last_save_are_counted() {
     let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
-    let fixes = |unix_ms| crate::recent_fixes(LastFix { count: 3, unix_ms }, now);
-    assert_eq!((fixes(999_000), fixes(900_000)), (3, 0));
+    let fixes = |shown, unix_ms| {
+        crate::recent_fixes(shown, Some(LastFix { count: 3, unix_ms }), now)
+    };
+    assert_eq!(fixes((0, 0), 999_000), (3, 999_000));
+    assert_eq!(fixes((0, 0), 900_000), (0, 0));
+    assert_eq!(fixes((0, 999_000), 999_000), (0, 999_000));
+    assert_eq!(fixes((2, 999_500), 999_000), (2, 999_500));
+    assert_eq!(crate::recent_fixes((2, 999_000), None, now), (2, 999_000));
 }
