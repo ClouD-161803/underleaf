@@ -7,20 +7,19 @@ use std::{
 
 use editor::{Editor, EditorEvent, actions::SelectAll};
 use gpui::{
-    Anchor, AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask,
-    Context, Corners, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _,
-    TouchPhase, WeakEntity, Window, anchored, canvas, deferred, ease_out_quint, fill, outline,
-    point, px, size,
+    Action, Anchor, AnyWindowHandle, App, BorderStyle, Bounds, ClickEvent, ClipboardItem,
+    ContentMask, Context, Corners, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PinchEvent, Pixels, Point,
+    Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt as _, TouchPhase,
+    WeakEntity, Window, anchored, canvas, deferred, ease_out_quint, fill, outline, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use settings::Settings as _;
 use theme::{Appearance, ThemeRegistry};
 use theme_settings::{ThemeSelection, ThemeSettings, default_theme};
 use ui::{
-    ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, PopoverMenu, TintColor, Tooltip,
-    prelude::*,
+    ButtonLike, ButtonStyle, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, IconPosition,
+    PopoverMenu, TintColor, Tooltip, prelude::*,
 };
 use underleaf::{
     page::{PageText, Rect},
@@ -1582,15 +1581,25 @@ impl PdfView {
                     .upgrade()
                     .is_some_and(|workspace| workspace.read(cx).pane_for(&view).is_none());
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    menu.context(focus)
-                        .action_checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft)
-                        .action_checked(
+                    let checked = |label: &'static str, action: Box<dyn Action>, on| {
+                        let focus = focus.clone();
+                        ContextMenuEntry::new(label)
+                            .toggleable(IconPosition::Start, on)
+                            .action(action.boxed_clone())
+                            .handler(move |window, cx| {
+                                window.focus(&focus, cx);
+                                window.dispatch_action(action.boxed_clone(), cx);
+                            })
+                    };
+                    menu.context(focus.clone())
+                        .item(checked(text::DRAFT, Box::new(ToggleDraftMode), options.draft))
+                        .item(checked(
                             text::STOP,
                             Box::new(ToggleStopAtFirstError),
                             options.stop_at_first_error,
-                        )
-                        .action_checked(text::FOLLOW, Box::new(ToggleFollow), follows)
-                        .action_checked(text::WINDOW, Box::new(ToggleWindow), apart)
+                        ))
+                        .item(checked(text::FOLLOW, Box::new(ToggleFollow), follows))
+                        .item(checked(text::WINDOW, Box::new(ToggleWindow), apart))
                         .separator()
                         .action(text::LOG, Box::new(OpenLog))
                         .action(text::COPY, Box::new(SaveCopy))
