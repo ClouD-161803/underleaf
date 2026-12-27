@@ -22,17 +22,17 @@ Zed's built-in updater is turned off at build time to prevent automatic updates 
 
 When you open a folder under `~/git/overleaf/`, the PDF pane opens automatically to the right of the source. In any other folder, run `underleaf: open pdf` from the command palette. When you switch to another `.tex` file, the PDF of the root document of this file is shown in the pane, and your reading position is saved per paper.
 
-Press `Enter` in vim normal mode in a `.tex` file to jump to the matching character in the PDF, and press `Enter` in the PDF pane to jump back to the matching character in the source. Focus moves to the destination pane. Once the PDF pane is open, you can also double-click in either pane to make the same jump. By default, moving your cursor in the source also scrolls the PDF without moving focus, which you can turn off with `Follow the cursor` in the Paper options menu.
+Press `Enter` in vim normal mode in a `.tex` file to jump to the matching character in the PDF, opening the PDF pane if it was closed. Press `Enter` in the PDF pane to jump back to the matching character in the source. Focus moves to the destination pane. Once the PDF pane is open, you can also double-click in either pane to make the same jump. By default, moving your cursor in the source also scrolls the PDF without moving focus, which you can turn off with `Follow the cursor` in the Paper options menu.
 
 Every save or disk change in the paper folder starts a `latexmk` build. You can also click Recompile in the toolbar, or press `cmd-r` or `cmd-s` in the PDF pane, to save modified paper files and rebuild. While a build is running, the arrows on Recompile spin. If a build fails, the button becomes red and the last working PDF is kept in view.
 
 Build files are written outside the paper folder, in `~/Library/Caches/underleaf/<paper>/` (or `$UNDERLEAF_CACHE` when set). If a paper cannot be built outside the paper folder, it is built in place and a notice is shown.
 
-When you edit a figure file under `figures/`, the pane builds and shows this figure alone. Click `Show full paper` or press `cmd-alt-p` to return to the whole paper.
+When you edit a figure file under `figures/`, the pane builds and shows this figure alone. Click `Show full paper` or press `cmd-alt-p` to return to the whole paper, or to reopen the PDF pane if it was closed.
 
 In a Git repository with an upstream branch, lines changed by coauthors since your last pull are marked with change bars in the PDF margin.
 
-Build errors, unbalanced delimiters and environments, undefined references and citations, and duplicate labels appear in Zed's diagnostics panel under the source `latexmk` (including source checks run by underleaf). When a paper is built in place, diagnostics are left to your LaTeX language server instead. Press `g l` in the PDF pane, or choose `Open build log` from the Paper options menu, to open the raw log file in an editor tab at the first error.
+Build errors, unbalanced delimiters and environments, undefined references and citations, and duplicate labels appear in Zed's diagnostics panel under the source `latexmk` (including source checks run by underleaf). When a paper is built in place, diagnostics are left to your LaTeX language server instead. Press `g l` in the PDF pane, or choose `Open build log` from the Paper options menu, to open the raw log file at the first error as a tab in the PDF pane.
 
 Pinch on a trackpad, or scroll with `cmd` pressed, to zoom at the pointer. The toolbar has buttons to fit text to the pane width (the default on open, which refits on resize until you zoom manually) and to fit a whole page to the window.
 
@@ -66,7 +66,7 @@ With this setting enabled, `underleaf fix` edits only lines you changed since th
 
 | Key | Where | Action |
 |---|---|---|
-| `Enter` | `.tex` (vim normal) or PDF | Jump to the matching character on the other side |
+| `Enter` | `.tex` (vim normal) or PDF | Jump to the matching character on the other side, reopening a closed PDF pane |
 | `ctrl-w l`, `ctrl-w h` | Vim normal/visual or PDF | Focus the pane to the right or left (Zed vim bindings) |
 | `h`, `j`, `k`, `l`, arrows | PDF | Move the caret by character or line |
 | `w`, `b`, `e` | PDF | Move by word |
@@ -84,8 +84,8 @@ With this setting enabled, `underleaf fix` edits only lines you changed since th
 | `Escape` | PDF or find bar | Clear a pending count, selection, or search |
 | `cmd-r`, `cmd-s` | PDF | Save modified paper files and recompile |
 | `cmd-shift-s` | PDF | Save a copy of the PDF to `~/Downloads` |
-| `g l` | PDF | Open the build log at the first error |
-| `cmd-alt-p` | `.tex` or PDF | Return to the full paper when a figure is focused |
+| `g l` | PDF | Open the build log at the first error as a tab in the PDF pane |
+| `cmd-alt-p` | `.tex` or PDF | Return to the full paper, or reopen a closed PDF pane |
 | `cmd-w`, `cmd-shift-w` | Separate PDF window | Dock the PDF back in the main window |
 | Right-click on figure | PDF (dark mode) | Invert or restore figure colors |
 
