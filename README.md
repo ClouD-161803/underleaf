@@ -22,7 +22,7 @@ Zed's built-in updater is turned off at build time to prevent automatic updates 
 
 When you open a folder under `~/git/overleaf/`, the PDF pane opens automatically to the right of the source. In any other folder, run `underleaf: open pdf` from the command palette. When you switch to another `.tex` file, the PDF of the root document of this file is shown in the pane, and your reading position is saved per paper.
 
-Press `Enter` in vim normal mode in a `.tex` file to jump to the matching character in the PDF, and press `Enter` in the PDF pane to jump back to the matching character in the source. Focus moves to the destination pane. Once the PDF pane is open, you can also double-click in either pane to make the same jump. By default, moving your cursor in the source also scrolls the PDF without moving focus, which you can turn off with `Follow source cursor` in the Paper options menu.
+Press `Enter` in vim normal mode in a `.tex` file to jump to the matching character in the PDF, and press `Enter` in the PDF pane to jump back to the matching character in the source. Focus moves to the destination pane. Once the PDF pane is open, you can also double-click in either pane to make the same jump. By default, moving your cursor in the source also scrolls the PDF without moving focus, which you can turn off with `Follow the cursor` in the Paper options menu.
 
 Every save or disk change in the paper folder starts a `latexmk` build. You can also click Recompile in the toolbar, or press `cmd-r` or `cmd-s` in the PDF pane, to save modified paper files and rebuild. While a build is running, the arrows on Recompile spin. If a build fails, the button becomes red and the last working PDF is kept in view.
 
@@ -38,7 +38,7 @@ Pinch on a trackpad, or scroll with `cmd` pressed, to zoom at the pointer. The t
 
 Click the contrast button in the toolbar (or run `underleaf: toggle dark mode`) to switch the PDF pane between light and dark mode, remembered per paper. Text and vector figures are recolored while keeping hues, and raster images keep their original colors. In dark mode, right-click a figure to invert or restore its colors.
 
-From the Paper options menu next to Recompile, you can toggle `Draft mode without images`, `Stop at the first error`, `Follow source cursor`, and `Open in a separate window` (for a second screen), or choose `Open build log`, `Save copy to Downloads`, and `Count words`.
+From the Paper options menu next to Recompile, you can toggle `Draft mode without images`, `Stop at the first error`, `Follow the cursor`, and `Open in a separate window` (for a second screen), or choose `Open build log`, `Save copy to Downloads`, and `Count words`.
 
 For spell checking in `.tex` files, install a Zed spell-check extension that supports LaTeX (e.g. Codebook).
 

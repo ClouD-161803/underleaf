@@ -10,11 +10,11 @@ pub const UNREADABLE: &str = "The build finished, but the PDF could not be read.
 pub const FAULT: &str =
     "The build stopped after an internal error. Run zed: open log and try recompiling.";
 pub const PAPER: &str = "Show full paper";
-pub const DARK: &str = "Dark mode";
+pub const DARK: &str = "Dark PDF";
 pub const SWITCH: &str = "Invert or restore figure colors";
 pub const DRAFT: &str = "Draft mode without images";
 pub const STOP: &str = "Stop at the first error";
-pub const FOLLOW: &str = "Follow source cursor";
+pub const FOLLOW: &str = "Follow the cursor";
 pub const WINDOW: &str = "Open in a separate window";
 pub const LOG: &str = "Open build log";
 pub const WORDS: &str = "Count words";
