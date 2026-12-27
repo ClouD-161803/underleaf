@@ -1486,6 +1486,14 @@ fn the_source_is_checked_without_a_line_twice() {
     assert!(found.iter().any(|found| found.kind == Kind::Label));
     assert!(found.iter().any(|found| found.kind == Kind::Unbalanced));
     assert_eq!(crate::paper::checks(&root, &found), []);
+    let references: Vec<Finding> = found
+        .iter()
+        .map(|found| Finding {
+            kind: Kind::Reference,
+            ..found.clone()
+        })
+        .collect();
+    assert_eq!(crate::paper::checks(&root, &references), found);
 }
 
 #[test]

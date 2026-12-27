@@ -586,11 +586,6 @@ pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
     let found = tex::check_document(root).log_err().unwrap_or_default();
     found
         .into_iter()
-        .filter(|found| {
-            !known
-                .iter()
-                .any(|known| known.file == found.file && known.line == found.line)
-        })
         .map(|found| Finding {
             file: found.file,
             line: found.line,
@@ -601,6 +596,15 @@ pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
                 FindingKind::DuplicateLabel => Kind::Label,
             },
             message: found.message,
+        })
+        .filter(|found| {
+            !known.iter().any(|known| {
+                let same = match found.kind {
+                    Kind::Unbalanced => matches!(known.kind, Kind::Error | Kind::Unbalanced),
+                    kind => known.kind == kind,
+                };
+                same && known.file == found.file && known.line == found.line
+            })
         })
         .collect()
 }
