@@ -1101,6 +1101,14 @@ fn a_comment_in_an_argument_does_not_end_the_count() {
 }
 
 #[test]
+fn an_unclosed_link_on_a_long_line_is_counted() {
+    for pad in ["", "a"] {
+        let text = format!("\\href{{x {pad}{}\n", "\u{e9}".repeat(1000));
+        assert_eq!(count_words_str(&text).body, 2, "{pad}");
+    }
+}
+
+#[test]
 fn accents_and_decimals_do_not_split_a_word() {
     let cases = [
         ("Poincar\\'e and Schr\\\"odinger measured 3.14 and 1,000.\n", 7),

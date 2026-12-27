@@ -336,7 +336,8 @@ fn skip_arguments(source: &Source, mut i: usize, count: usize) -> usize {
 }
 
 fn skip_link(bytes: &[u8], i: usize) -> usize {
-    lexer::skip_group(bytes, lexer::skip_options(bytes, i), b'{', b'}').unwrap_or(i)
+    let end = lexer::skip_group(bytes, lexer::skip_options(bytes, i), b'{', b'}');
+    end.filter(|end| bytes[end - 1] == b'}').unwrap_or(i)
 }
 
 fn read_brace_content<'a>(source: &Source<'a>, i: usize) -> Option<(&'a str, usize)> {
