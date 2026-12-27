@@ -1048,3 +1048,16 @@ fn a_build_of_a_killed_process_is_stopped() {
     assert!(run(&target).ok);
     assert!(is_gone(group(&folder)));
 }
+
+#[test]
+fn unclosed_groups_are_read_in_linear_time() {
+    let body = "\\begin[a \n".repeat(100_000);
+    let folder = Folder::with(&[("p/main.tex", &format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\\end{{document}}\n"))]);
+    let path = folder.path("p");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(find_root(&path, None));
+    });
+    let root = receive.recv_timeout(Duration::from_secs(20)).expect("the root was not found within 20 s");
+    assert_eq!(root, Some(folder.path("p/main.tex")));
+}
