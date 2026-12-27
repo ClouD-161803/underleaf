@@ -1004,3 +1004,18 @@ fn a_paper_that_never_settles_is_shown() {
     assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
     assert_ne!(std::fs::read(outcome.pdf.as_ref().unwrap()).unwrap(), bytes);
 }
+
+#[test]
+fn a_build_reaches_no_network() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let network = folder.path("network");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "use IO::Socket::INET;\nmy $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1:1', Proto => 'tcp');\nmy $r = ($s || !$!{{EPERM}}) ? 'reached' : 'denied';\nopen(my $f, '>', '{}'); print $f $r; close $f;\n",
+            network.display()
+        ),
+    );
+    assert!(run(&folder.target("p/main.tex")).ok);
+    assert_eq!(std::fs::read_to_string(network).unwrap(), "denied");
+}

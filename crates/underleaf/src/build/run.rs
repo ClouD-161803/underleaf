@@ -7,6 +7,7 @@ use std::fs::{File, TryLockError};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RC: &str = r#"if ( ( $ENV{UNDERLEAF_DEPTH} // 0 ) > 1 ) { exit 0; }
@@ -26,6 +27,8 @@ const GENERATED: &[&str] = &[
 const CPU_SECONDS: libc::rlim_t = 600;
 const LIMIT: Duration = Duration::from_secs(600);
 const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
+const SANDBOX: &str = "/usr/bin/sandbox-exec";
+const OFFLINE: &str = "(version 1)(allow default)(deny network*)";
 const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
 
 type Stamp = (u64, u64);
@@ -183,6 +186,15 @@ fn engine(target: &Target, members: &[PathBuf]) -> u8 {
     if lua { 4 } else { 1 }
 }
 
+fn offline() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        let mut probe = Command::new(SANDBOX);
+        probe.args(["-p", OFFLINE, "/usr/bin/true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        probe.status().is_ok_and(|status| status.success())
+    })
+}
+
 fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     let bin = job.latexmk.parent().unwrap_or(Path::new("/")).to_path_buf();
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -194,7 +206,13 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     std::fs::write(&rc, RC)?;
     let transcript = File::create(&job.transcript)?;
 
-    let mut command = Command::new(job.latexmk);
+    let mut command = if offline() {
+        let mut command = Command::new(SANDBOX);
+        command.args(["-p", OFFLINE]).arg(job.latexmk);
+        command
+    } else {
+        Command::new(job.latexmk)
+    };
     if let Some(rc) = &job.rc {
         command.arg("-r").arg(rc);
     }
