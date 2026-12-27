@@ -1063,7 +1063,7 @@ impl<'a> Scanner<'a> {
                 return next;
             }
             "iffalse" => {
-                return text[end..].find("\\fi").map_or(end, |stop| end + stop + 3);
+                return crate::build::end_of_false(text, end, &mut HashMap::new()).unwrap_or(end);
             }
             "verb" => {
                 let Some(mark) = text[rest..].chars().next() else {
@@ -1732,6 +1732,14 @@ mod tests {
         assert_eq!(scan("\\[\\sum_{i}^n x_a^b \\min_x\\]").1, "nσixbaminx");
         assert_eq!(scan("$$\\frac{\\sum_i^n}{2}$$").1, "σni2");
         assert_eq!(scan("$L_\\text{ab}^\\text{cd}x$").1, "lcdabx");
+    }
+
+    #[test]
+    fn a_false_branch_ends_at_its_own_fi() {
+        let text = "a \\iffalse b \\figref{x} \\fixme{c} \\ifx\\y\\z d \\fi e \\fi f";
+        assert_eq!(scan(text).1, "af");
+        assert_eq!(scan("a \\iffalse b % \\fi\n c \\fi d").1, "ad");
+        assert_eq!(scan("a \\iffalse b \\else c \\fi d").1, "acd");
     }
 
     #[test]
