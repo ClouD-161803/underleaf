@@ -1191,10 +1191,11 @@ impl PdfView {
                     .marks
                     .push(fill(place(origin, caret.line), player.cursor.opacity(0.08)));
                 let bounds = place(origin, caret.caret);
+                let accent = look.colors().text_accent;
                 frames.marks.push(if focused {
-                    fill(bounds, player.cursor.opacity(0.45))
+                    fill(bounds, accent.opacity(0.6))
                 } else {
-                    outline(bounds, player.cursor, BorderStyle::Solid)
+                    outline(bounds, accent, BorderStyle::Solid)
                 });
             }
         }
