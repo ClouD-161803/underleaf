@@ -235,6 +235,8 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         }
         let (file, number, message) = if let Some(message) = line.strip_prefix("! ") {
             (None, 0, message.trim())
+        } else if let Some(message) = line.strip_prefix("!pdfTeX error:") {
+            (None, 0, message.trim())
         } else if let Some((file, number, message)) = place.located(line) {
             (Some(file), number, message)
         } else {
@@ -287,6 +289,8 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
             raw.token = Some(format!("\\begin{{{name}}}"));
         } else if let Some(name) = raw.message.contains("' not found").then(|| quoted(&raw.message)).flatten() {
             raw.token = Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string());
+        } else if let Some((_, rest)) = raw.message.split_once("(file ") {
+            raw.token = rest.split_once(')').map(|(name, _)| bare(name)).filter(|name| !name.is_empty());
         }
         if let Some(text) = runaway.take()
             && raw.message.contains("ended")
@@ -298,6 +302,11 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         raws.push(raw);
     }
     raws
+}
+
+fn bare(name: &str) -> String {
+    let path = Path::new(name).with_extension("");
+    path.strip_prefix(".").unwrap_or(&path).to_string_lossy().into_owned()
 }
 
 fn runaway(cache: &mut Cache, place: &Place, file: &Path, text: &str) -> Option<(PathBuf, u32)> {
@@ -370,6 +379,14 @@ fn settle(cache: &mut Cache, place: &Place, raw: &Raw) -> (PathBuf, u32, u32, u3
     let mut file = raw.file.clone().unwrap_or_else(|| place.root.clone());
     let mut line = raw.line.max(1);
     let mut token = raw.token.as_deref();
+    if raw.file.is_none()
+        && raw.line == 0
+        && let Some(name) = token
+        && let Some((path, number)) = runaway(cache, place, &file, name)
+            .or_else(|| runaway(cache, place, &file, &name[name.rfind('/').map_or(0, |at| at + 1)..]))
+    {
+        (file, line) = (path, number);
+    }
     if let Some((begin, from)) = &raw.opened {
         let last = raw.message.contains("ended by \\end{document}");
         if let Some(path) = opener(cache, place, &file, *from, begin, !last).filter(|path| last || *path != file) {

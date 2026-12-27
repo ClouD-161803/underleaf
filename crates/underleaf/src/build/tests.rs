@@ -963,3 +963,29 @@ fn private_papers() {
     }
     assert!(!failed);
 }
+
+fn read_log(folder: &Folder, log: &str) -> super::log::Report {
+    let place = super::log::Place {
+        root: folder.path("p/main.tex"),
+        folder: folder.path("p"),
+        real_folder: folder.path("p"),
+        work: folder.path("p/work"),
+        sources: vec![folder.path("p/main.tex")],
+        wrapper: None,
+        passed: false,
+    };
+    super::log::read_log(log, &place)
+}
+
+#[test]
+fn a_fatal_error_of_pdftex_is_read() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nhello\n\n\\includegraphics{figs/plot}\n\\end{document}\n",
+    )]);
+    let log = "!pdfTeX error: pdflatex (file ./figs/plot.pdf): xpdf: reading PDF image failed\n ==> Fatal error occurred, no output PDF file produced!\n";
+    let report = read_log(&folder, log);
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (6, "figs/plot"));
+}
