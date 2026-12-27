@@ -6,15 +6,15 @@ This directory contains original public LaTeX documents used by the automated te
 
 | Document | Purpose |
 |---|---|
-| `paper/main.tex` | Seven-page `pdflatex` and `bibtex` paper on ocean tides with `\input` sections (`sections/`) and `refs.bib`. Includes ligatures, accented words, math (`align`, matrix, sums, integrals, fractions), cross-references, citations, a table, footnotes, lists, internal links, a URL, a TikZ diagram (`figures/diagram.tex`), and a generated JPEG photo (`figures/photo.jpg`). |
+| `paper/main.tex` | Seven-page `pdflatex` and `bibtex` paper on ocean tides with `\input` sections (`sections/`) and `refs.bib`. Includes ligatures, accented words, math (`align`, matrix, sums, integrals, fractions), cross-references, citations, a table, footnotes, lists, internal links, a URL, a TikZ diagram (`figures/diagram.tex`), and a generated JPEG image (`figures/photo.jpg`). |
 | `broken/undefined-ref/main.tex` | Single undefined reference warning for log-parser tests. |
 | `broken/undefined-cite/main.tex` | Single undefined citation warning for log-parser tests. |
-| `broken/duplicate-label/main.tex` | Single multiply-defined label warning for log-parser tests. |
+| `broken/duplicate-label/main.tex` | Single duplicate label warning for log-parser tests. |
 | `broken/env-mismatch/main.tex` | Single mismatched environment error (`\begin{itemize}` closed by `\end{enumerate}`) for log-parser tests. |
 | `broken/missing-brace/main.tex` | Single unclosed brace error (runaway argument to `\textbf`) for log-parser tests. |
 | `broken/undefined-cmd-child/main.tex` | Single undefined control sequence error inside an `\input` child file (`child.tex`) for child-file diagnostic routing. |
 | `broken/bad-bib/main.tex` | Single BibTeX syntax error in `refs.bib` (missing comma between fields) for bibliography failure parsing. |
-| `fix/spacing/` | `before.tex` and `after.tex` pair for trailing space removal and `~` before `\ref` and `\cite` (from a plain space). |
+| `fix/spacing/` | `before.tex` and `after.tex` pair for removing trailing spaces and replacing a plain space with `~` before `\ref` and `\cite`, while leaving already tied or unspaced commands unchanged. |
 | `fix/punctuation/` | `before.tex` and `after.tex` pair for `\ ` after `e.g.` and `i.e.` followed by a space, and `...` to `\dots`. |
 | `fix/unchanged/` | Identical `before.tex` and `after.tex` pair with already formatted text, a comment line, a `verbatim` block, a URL, and dots in a file path. |
 | `fix/combined/` | `before.tex` and `after.tex` pair combining all fix-on-save rules and protected regions in one document. |
