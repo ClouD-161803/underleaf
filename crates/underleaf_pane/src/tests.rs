@@ -18,7 +18,7 @@ use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
-    build::{self, Finding, Kind},
+    build::{self, Finding, Kind, Options},
     page::{Glyph, PageText, Rect},
     synctex::{At, Position, Source},
     tex::LastFix,
@@ -32,7 +32,7 @@ use crate::{
     FitPage, FitText, Jump, Recompile, ShowPaper, ToggleDarkMode, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
     motion::follow,
-    paper::{BuildState, Paper, PaperEvent, is_source},
+    paper::{BuildState, Paper, PaperEvent, Pdf, is_source},
     pdf_view::{PdfView, beside},
     pdf_window::shown_view,
     persistence::last_place,
@@ -2443,8 +2443,10 @@ async fn closed_during_a_prepare(quit: bool, cx: &mut TestAppContext) {
         cx.executor().tick();
     }
     assert!(engines(&folder) > 0 && engines(&folder) <= 2);
+    cx.executor().set_block_on_ticks(100_000..=100_000);
     if quit {
         cx.cx.update(|cx| cx.shutdown());
+        assert_eq!(engines(&folder), 0);
     } else {
         workspace.update_in(cx, |workspace, window, cx| {
             let pane = workspace.pane_for(&view).unwrap();
@@ -2472,4 +2474,104 @@ async fn no_engine_stays_after_a_close_during_a_prepare(cx: &mut TestAppContext)
 #[gpui::test]
 async fn no_engine_stays_after_a_quit_during_a_prepare(cx: &mut TestAppContext) {
     closed_during_a_prepare(true, cx).await;
+}
+
+#[gpui::test]
+async fn no_engine_stays_after_a_close_and_a_quit_at_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    cx.executor().set_block_on_ticks(100_000..=100_000);
+    let (paper, view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+    })
+    .await;
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(&mut window, |paper, cx| paper.build_saved(&[root], cx));
+    drop(view);
+    drop(paper);
+    window.update(|window, _| window.remove_window());
+    cx.update(|cx| cx.shutdown());
+    let left = engines(&folder);
+    no_engine(&folder, cx).await;
+    assert_eq!(left, 0);
+}
+
+#[gpui::test]
+async fn no_engine_stays_after_a_quit_while_a_stale_standby_wakes(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    cx.executor().set_block_on_ticks(100_000..=100_000);
+    let (paper, _view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+    })
+    .await;
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(&mut window, |paper, cx| paper.build_saved(&[root], cx));
+    glimpsed(&paper, &mut window);
+    std::fs::write(folder.paper.path().join("extra.tex"), "").unwrap();
+    let start = Instant::now();
+    while paper.read_with(&window, |paper, _| paper.state() == BuildState::Building) {
+        if !window.executor().tick() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() < PATIENCE);
+    }
+    cx.update(|cx| cx.shutdown());
+    let left = engines(&folder);
+    no_engine(&folder, cx).await;
+    assert_eq!(left, 0);
+}
+
+#[gpui::test]
+async fn a_jump_from_after_the_last_record_of_a_file_finds_its_page(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = folder.root();
+    let bib = root.with_file_name("refs.bib");
+    let spots = |pdf: &Pdf| {
+        [&root, &bib].map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let line = if *path == root { text.lines().count() - 1 } else { 1 };
+            let position = Position { line: line as u32, column: 0 };
+            let source = Source { path, position, text: Some(&text) };
+            pdf.forward(source, None).map(|spot| spot.page)
+        })
+    };
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    let before = spots(&pdf);
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    let section = root.with_file_name("sections").join("observations.tex");
+    let text = std::fs::read_to_string(&section).unwrap();
+    std::fs::write(&section, text.replacen("A fuller account", "Tides A fuller account", 1)).unwrap();
+    paper.update(cx, |paper, cx| paper.build_saved(&[section], cx));
+    glimpsed(&paper, cx);
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    assert_eq!(spots(&pdf), before, "{:?}", pdf.glimpse_pages());
+}
+
+#[gpui::test]
+async fn a_glimpse_in_flight_keeps_no_standby_of_old_options(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = folder.root();
+    let diagram = root.with_file_name("figures").join("diagram.tex");
+    let target = build::figure(&diagram, &root).unwrap();
+    let figure = cx.update(|_, cx| Paper::open(target, cx));
+    wait(cx, |cx| figure.read_with(cx, |figure, _| figure.state() == BuildState::Ready)).await;
+    let edited = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[edited], cx));
+    let change = |options: &mut Options| options.stop_at_first_error = !options.stop_at_first_error;
+    figure.update(cx, |figure, cx| figure.change_options(change, cx));
+    glimpsed(&paper, cx);
+    let options = paper.read_with(cx, |paper, _| (paper.standby_options(), *paper.options()));
+    assert!(options.0.is_none_or(|held| held == options.1), "{options:?}");
+    wait(cx, |cx| {
+        let ready = |paper: &Entity<Paper>| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready);
+        ready(&figure) && ready(&paper) && paper.read_with(cx, |paper, _| paper.has_standby())
+    })
+    .await;
+    let options = paper.read_with(cx, |paper, _| (paper.standby_options(), *paper.options()));
+    assert_eq!(options.0, Some(options.1));
 }

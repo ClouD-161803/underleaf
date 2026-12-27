@@ -85,6 +85,7 @@ pub fn init(cx: &mut App) {
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_cursor).detach();
     cx.observe_keystrokes(watch_saves).detach();
+    cx.on_app_quit(paper::stop_all).detach();
 }
 
 fn watch_saves(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
