@@ -158,7 +158,7 @@ fn key_at(line: &str, key: &str, open: bool) -> Option<usize> {
         let at = from + next;
         from = at + key.len();
         let before = line[..at].trim_end();
-        let left = before.ends_with(['{', ',', '=']) || (open && before.is_empty());
+        let left = before.ends_with(['{', '[', ',', '=']) || (open && before.is_empty());
         let right = line[from..].trim_start();
         if left && (right.is_empty() || right.starts_with(['}', ',', ']'])) {
             return Some(at);

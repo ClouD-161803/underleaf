@@ -1075,3 +1075,14 @@ fn a_missing_file_above_the_folder_is_marked() {
     let report = read_log(&folder, &log);
     assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (5, "../figs/plot"));
 }
+
+#[test]
+fn an_undefined_hyper_reference_is_marked() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\nSee \\hyperref[sec:x]{there}.\n\\end{document}\n",
+    )]);
+    let report = read_log(&folder, "LaTeX Warning: Hyper reference `sec:x' on page 1 undefined on input line 4.\n");
+    let found: Vec<_> = report.findings.iter().map(|finding| (finding.line, finding.kind, marked(finding))).collect();
+    assert_eq!(found, [(4, Kind::Reference, "sec:x".to_string())]);
+}
