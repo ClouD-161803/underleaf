@@ -16,6 +16,7 @@ pub(super) struct Query {
 }
 
 fn fold(text: &str, exact: bool, mut push: impl FnMut(char)) {
+    let bare = text.chars().count() == 1;
     for c in text.nfkd() {
         let c = match c {
             '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
@@ -23,10 +24,13 @@ fn fold(text: &str, exact: bool, mut push: impl FnMut(char)) {
             '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{ad}' => '-',
             '\u{3f5}' => '\u{3b5}',
             '\u{3d5}' => '\u{3c6}',
+            '\u{131}' => 'i',
+            '\u{237}' => 'j',
             c => c,
         };
         if is_combining_mark(c)
-            || matches!(c, '\u{b4}' | '\u{a8}' | '\u{2c6}' | '\u{2dc}' | '\u{af}')
+            || matches!(c, '\u{b4}' | '\u{a8}' | '\u{2c6}' | '\u{2c7}' | '\u{2dc}' | '\u{af}')
+            || (bare && c == '`')
         {
             continue;
         }
@@ -221,5 +225,21 @@ mod tests {
         assert_eq!(found("x=1", &page), ["\u{1d465}=1"]);
         assert_eq!(found("cafe", &page), ["caf\u{e9}"]);
         assert_eq!(found("café", &page), ["caf\u{e9}"]);
+    }
+
+    #[test]
+    fn accents_set_apart_and_dotless_letters_are_plain() {
+        let page = page(&[&[
+            "citt`a",
+            "Lu\u{b4}\u{131}s",
+            "Dvo\u{2c7}r\u{b4}ak",
+            "\u{2c7}\u{237}",
+        ]]);
+        assert_eq!(found("città", &page), ["citt`a"]);
+        assert_eq!(found("citta", &page), ["citt`a"]);
+        assert_eq!(found("Luís", &page), ["Lu\u{b4}\u{131}s"]);
+        assert_eq!(found("luis", &page), ["Lu\u{b4}\u{131}s"]);
+        assert_eq!(found("Dvořák", &page), ["Dvo\u{2c7}r\u{b4}ak"]);
+        assert_eq!(found("\u{1f0}", &page), ["\u{2c7}\u{237}"]);
     }
 }
