@@ -619,6 +619,22 @@ async fn the_log_is_opened_beside_the_pdf(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn cmd_s_in_the_pdf_builds_the_paper(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let builds = count_builds(&paper, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("cmd-s");
+    end_of_build(&paper, cx).await;
+    assert_eq!(*builds.borrow(), 1);
+}
+
+#[gpui::test]
 async fn unsaved_changes_are_built_once(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
