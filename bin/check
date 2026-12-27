@@ -23,6 +23,9 @@ absent() {
 }
 
 step "tests, without network"
+offline /usr/bin/perl -MIO::Socket::INET -MIO::Socket::UNIX -e \
+  'IO::Socket::INET->new(PeerAddr => "127.0.0.1:1") || !$!{EPERM} and exit 1; IO::Socket::UNIX->new(Peer => "/var/run/mDNSResponder") || !$!{EPERM} and exit 1' ||
+  fail "the network is not denied"
 cargo fetch --locked
 offline cargo test --workspace --locked --offline
 
