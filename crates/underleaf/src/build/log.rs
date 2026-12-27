@@ -158,7 +158,7 @@ fn key_at(line: &str, key: &str, open: bool) -> Option<usize> {
         let at = from + next;
         from = at + key.len();
         let before = line[..at].trim_end();
-        let left = before.ends_with(['{', ',', '=']) || (open && before.is_empty());
+        let left = before.ends_with(['{', '[', ',', '=']) || (open && before.is_empty());
         let right = line[from..].trim_start();
         if left && (right.is_empty() || right.starts_with(['}', ',', ']'])) {
             return Some(at);
@@ -235,6 +235,8 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         }
         let (file, number, message) = if let Some(message) = line.strip_prefix("! ") {
             (None, 0, message.trim())
+        } else if let Some(message) = line.strip_prefix("!pdfTeX error:") {
+            (None, 0, message.trim())
         } else if let Some((file, number, message)) = place.located(line) {
             (Some(file), number, message)
         } else {
@@ -245,16 +247,20 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
             continue;
         }
         let context: Vec<&str> = lines[index + 1..].iter().take(12).copied().collect();
-        let mut text = message.to_string();
+        let mut text = message.strip_suffix(" .").map_or(message.to_string(), |rest| format!("{rest}."));
         if message.starts_with("Emergency stop") {
-            if let Some(last) = raws.last_mut() {
+            let reason = context.iter().find_map(|line| line.strip_prefix("*** ("));
+            let lost = reason.is_some_and(|reason| reason.contains("no legal \\end found"));
+            if let Some(last) = raws.last_mut()
+                && (last.file.is_none() || !lost)
+            {
                 if last.file.is_none() {
                     last.file = file;
                     last.line = number;
                 }
                 continue;
             }
-            if let Some(reason) = context.iter().find_map(|line| line.strip_prefix("*** (")) {
+            if let Some(reason) = reason {
                 text = reason.trim_end_matches(')').to_string();
             }
         }
@@ -262,7 +268,9 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         if let Some(found) = context.iter().find(|line| line.starts_with("l.")) {
             let rest = found[2..].trim_start_matches(|c: char| c.is_ascii_digit());
             raw.before = rest.trim().to_string();
-            raw.start = raw.before == "\\begin{document}";
+            let above = &lines[index.saturating_sub(3)..index];
+            raw.start = raw.before == "\\begin{document}"
+                && above.iter().any(|line| REREAD.iter().any(|extension| line.contains(&format!(".{extension})"))));
             if raw.file.is_none() {
                 raw.line = number_after(found, "l.").unwrap_or(0);
             }
@@ -286,7 +294,9 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
             let name = raw.message[at + 12..].split(' ').next().unwrap_or("");
             raw.token = Some(format!("\\begin{{{name}}}"));
         } else if let Some(name) = raw.message.contains("' not found").then(|| quoted(&raw.message)).flatten() {
-            raw.token = Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string());
+            raw.token = Some(bare(name)).filter(|name| !name.is_empty());
+        } else if let Some((_, rest)) = raw.message.split_once("(file ") {
+            raw.token = rest.split_once(')').map(|(name, _)| bare(name)).filter(|name| !name.is_empty());
         }
         if let Some(text) = runaway.take()
             && raw.message.contains("ended")
@@ -298,6 +308,11 @@ fn collect(lines: &[&str], place: &Place) -> Vec<Raw> {
         raws.push(raw);
     }
     raws
+}
+
+fn bare(name: &str) -> String {
+    let path = Path::new(name).with_extension("");
+    path.strip_prefix(".").unwrap_or(&path).to_string_lossy().into_owned()
 }
 
 fn runaway(cache: &mut Cache, place: &Place, file: &Path, text: &str) -> Option<(PathBuf, u32)> {
@@ -370,6 +385,14 @@ fn settle(cache: &mut Cache, place: &Place, raw: &Raw) -> (PathBuf, u32, u32, u3
     let mut file = raw.file.clone().unwrap_or_else(|| place.root.clone());
     let mut line = raw.line.max(1);
     let mut token = raw.token.as_deref();
+    if raw.file.is_none()
+        && raw.line == 0
+        && let Some(name) = token
+        && let Some((path, number)) = runaway(cache, place, &file, name)
+            .or_else(|| runaway(cache, place, &file, &name[name.rfind('/').map_or(0, |at| at + 1)..]))
+    {
+        (file, line) = (path, number);
+    }
     if let Some((begin, from)) = &raw.opened {
         let last = raw.message.contains("ended by \\end{document}");
         if let Some(path) = opener(cache, place, &file, *from, begin, !last).filter(|path| last || *path != file) {
@@ -444,6 +467,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         let found = settle(&mut cache, place, &raw);
         push(&mut report, found, kind, &raw.message);
     }
+    let written = lines.iter().any(|line| line.starts_with("Output written on "));
     for (index, line) in lines.iter().enumerate() {
         if let Some(rest) = line.strip_prefix("### ") {
             let Some(number) = number_after(rest, "entered at line ") else { continue };
@@ -462,7 +486,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         }
         let body = line.split_once("Warning: ").map(|(_, body)| body).unwrap_or("");
         if body.starts_with("Label ") && body.contains("multiply defined") {
-            let Some(key) = quoted(body) else { continue };
+            let Some(key) = quoted(body).filter(|_| written) else { continue };
             for found in labels(&mut cache, place, key) {
                 push(&mut report, found, Kind::Label, &format!("Label '{key}' is defined more than once"));
             }
@@ -488,7 +512,11 @@ pub fn read_log(text: &str, place: &Place) -> Report {
             }
         }
         let word = if kind == Kind::Citation { "Citation" } else { "Reference" };
-        let found = find_key(&mut cache, place, key, number).unwrap_or_else(|| (place.root.clone(), 1, 0, 0));
+        let Some(found) = find_key(&mut cache, place, key, number)
+            .or_else(|| find_key(&mut cache, place, key, u32::MAX).is_none().then(|| (place.root.clone(), 1, 0, 0)))
+        else {
+            continue;
+        };
         push(&mut report, found, kind, &format!("{word} '{key}' is undefined"));
     }
     report

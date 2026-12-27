@@ -63,8 +63,10 @@ pub struct Command {
     pub args: Vec<String>,
 }
 
+const GROUP: usize = 4096;
+
 fn group(text: &str, open: u8, close: u8) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
+    let bytes = &text.as_bytes()[..text.len().min(GROUP)];
     if bytes.first() != Some(&open) {
         return None;
     }

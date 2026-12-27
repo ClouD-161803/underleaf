@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::build::Kept;
 use crate::page::{PageText, Rect};
 use align::{Context, File, Grams, PageMap};
 use parse::{Record, Records};
@@ -96,12 +97,13 @@ impl SyncTex {
             .collect();
         inputs.sort();
 
+        let kept = Kept::of(path.as_ref());
         let mut macros = Macros::default();
         let mut labels = Labels::default();
         let mut texts: HashMap<PathBuf, String> = HashMap::new();
         for (_, path) in &inputs {
             if !texts.contains_key(path)
-                && let Some(text) = read_text(path)
+                && let Some(text) = read_text(path, kept.as_ref())
             {
                 texts.insert(path.clone(), text);
             }
@@ -153,7 +155,7 @@ impl SyncTex {
             if names.contains_key(&path) {
                 continue;
             }
-            if let Some(text) = read_text(&path) {
+            if let Some(text) = read_text(&path, kept.as_ref()) {
                 let source = Text::new(path.clone(), Style::Bib, text, &macros, &labels);
                 names.insert(path, sources.len());
                 sources.push(source);
@@ -455,7 +457,7 @@ impl SyncTex {
 
     fn pages_after(&self, index: usize, line: u32, seen: &[usize]) -> Vec<usize> {
         let near = |record: &Record| {
-            (line..line.saturating_add(10)).contains(&record.line)
+            (line.saturating_add(1)..line.saturating_add(11)).contains(&record.line)
                 && matches!(self.files.get(&record.input), Some(File::Source(other)) if *other == index)
         };
         (0..self.records.pages.len())
@@ -601,7 +603,7 @@ fn heading_lines(
 ) -> Vec<(usize, u32, u32)> {
     let mut headings: Vec<(String, (usize, u32, u32))> = Vec::new();
     for (index, source) in sources.iter().enumerate() {
-        for (start, end) in source.headings() {
+        for (start, end) in source.headings.iter().copied() {
             let title = source.atoms[start as usize..end as usize].iter();
             headings.push((title.map(|atom| atom.ch).collect(), (index, start, end)));
         }
@@ -658,9 +660,10 @@ fn extension(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
-fn read_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path)
-        .ok()
+fn read_text(path: &Path, kept: Option<&Kept>) -> Option<String> {
+    let bytes = kept
+        .and_then(|kept| kept.read(path))
+        .or_else(|| std::fs::read(path).ok())
         .filter(|bytes| bytes.len() < 16 << 20)?;
     Some(match String::from_utf8(bytes) {
         Ok(text) => text,

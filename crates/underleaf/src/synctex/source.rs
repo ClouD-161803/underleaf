@@ -38,6 +38,7 @@ pub(super) struct Source {
     pub open: Vec<u32>,
     pub close: Vec<u32>,
     pub entries: HashMap<String, (u32, u32)>,
+    pub headings: Vec<(u32, u32)>,
 }
 
 impl Source {
@@ -76,7 +77,7 @@ impl Source {
             Style::Tex => groups(&text, count),
             _ => ((0..count as u32).collect(), (0..count as u32).collect()),
         };
-        Self {
+        let mut source = Self {
             path,
             style,
             text,
@@ -87,7 +88,12 @@ impl Source {
             open,
             close,
             entries,
+            headings: Vec::new(),
+        };
+        if style == Style::Tex {
+            source.find_headings(macros, labels);
         }
+        source
     }
 
     pub fn line_of(&self, offset: u32) -> usize {
@@ -105,12 +111,15 @@ impl Source {
         (start as usize + column).min(end) as u32
     }
 
-    pub fn headings(&self) -> Vec<(u32, u32)> {
-        let span = Span::file(&self.text);
+    fn find_headings(&mut self, macros: &Macros, labels: &Labels) {
+        let text = self.text.clone();
+        let span = Span::file(&text);
+        let mut scanner = Scanner::new(macros, labels);
+        let count = self.atoms.len();
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(at) = find_command(&self.text, i) {
-            let (name, end) = command(&self.text, at);
+        while let Some(at) = find_command(&text, i) {
+            let (name, end) = command(&text, at);
             i = end;
             if !matches!(
                 name,
@@ -118,16 +127,29 @@ impl Source {
             ) {
                 continue;
             }
-            if let Some((_, title)) = argument(&span, hide(&span, star(&self.text, end), "o")) {
+            let mut end = star(&text, end);
+            if let Some((next, title)) = option(&span, end) {
+                end = next;
+                let start = scanner.atoms.len();
+                scanner.gap = true;
+                scanner.scan(&title);
+                if scanner.atoms.len() > start {
+                    let place = |at: usize| (count + at) as u32;
+                    found.push((place(start), place(scanner.atoms.len())));
+                }
+            }
+            if let Some((_, title)) = argument(&span, end) {
                 let (start, end) = title.range(0, title.text.len());
-                let atom = |offset: u32| self.atoms.partition_point(|atom| atom.start < offset);
+                let atoms = &self.atoms;
+                let atom = |offset: u32| atoms.partition_point(|atom| atom.start < offset);
                 let (start, end) = (atom(start) as u32, atom(end) as u32);
                 if end > start {
                     found.push((start, end));
                 }
             }
         }
-        found
+        self.atoms.append(&mut scanner.atoms);
+        self.headings = found;
     }
 
     pub fn line(&self, line: usize) -> &str {
@@ -769,6 +791,7 @@ impl<'a> Scanner<'a> {
                     let double = text[next..].starts_with('$');
                     self.math = !self.math;
                     self.display = self.math && double;
+                    self.operator = None;
                     i = next + double as usize;
                 }
                 '#' => {
@@ -807,6 +830,7 @@ impl<'a> Scanner<'a> {
                 }
                 _ => {
                     self.push(ch, span.range(i, next));
+                    self.operator = None;
                     i = next;
                 }
             }
@@ -867,10 +891,12 @@ impl<'a> Scanner<'a> {
             "(" | "[" => {
                 self.math = true;
                 self.display = name == "[";
+                self.operator = None;
                 return end;
             }
             ")" | "]" => {
                 self.math = false;
+                self.operator = None;
                 return end;
             }
             "begin" => return self.begin(span, at, end),
@@ -881,6 +907,7 @@ impl<'a> Scanner<'a> {
                 if is_math(name.text) {
                     self.math = false;
                     self.display = false;
+                    self.operator = None;
                 }
                 if name.text == "tikzpicture" {
                     self.picture = None;
@@ -1036,7 +1063,7 @@ impl<'a> Scanner<'a> {
                 return next;
             }
             "iffalse" => {
-                return text[end..].find("\\fi").map_or(end, |stop| end + stop + 3);
+                return crate::build::end_of_false(text, end, &mut HashMap::new()).unwrap_or(end);
             }
             "verb" => {
                 let Some(mark) = text[rest..].chars().next() else {
@@ -1705,6 +1732,24 @@ mod tests {
         assert_eq!(scan("\\[\\sum_{i}^n x_a^b \\min_x\\]").1, "nσixbaminx");
         assert_eq!(scan("$$\\frac{\\sum_i^n}{2}$$").1, "σni2");
         assert_eq!(scan("$L_\\text{ab}^\\text{cd}x$").1, "lcdabx");
+    }
+
+    #[test]
+    fn a_false_branch_ends_at_its_own_fi() {
+        let text = "a \\iffalse b \\figref{x} \\fixme{c} \\ifx\\y\\z d \\fi e \\fi f";
+        assert_eq!(scan(text).1, "af");
+        assert_eq!(scan("a \\iffalse b % \\fi\n c \\fi d").1, "ad");
+        assert_eq!(scan("a \\iffalse b \\else c \\fi d").1, "acd");
+    }
+
+    #[test]
+    fn an_operator_takes_only_the_scripts_right_after_it() {
+        assert_eq!(scan("\\[\\max(a,b)^2\\]").1, "max(a,b)2");
+        assert_eq!(scan("\\[\\min f(x)=x^2\\]").1, "minf(x)=x2");
+        let text = "\\begin{equation}\\det(A)=0\\end{equation}\nSome prose.\n\\begin{equation}y^2\\end{equation}";
+        assert_eq!(scan(text).1, "det(a)=0someprose.y2");
+        assert_eq!(scan("\\[\\sum\\]\\[{}^2\\]").1, "σ2");
+        assert_eq!(scan("$$\\sum$$ $${}^2$$").1, "σ2");
     }
 
     #[test]

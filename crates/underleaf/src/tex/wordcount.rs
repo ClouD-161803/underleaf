@@ -336,7 +336,8 @@ fn skip_arguments(source: &Source, mut i: usize, count: usize) -> usize {
 }
 
 fn skip_link(bytes: &[u8], i: usize) -> usize {
-    lexer::skip_group(bytes, lexer::skip_options(bytes, i), b'{', b'}').unwrap_or(i)
+    let end = lexer::skip_group(bytes, lexer::skip_options(bytes, i), b'{', b'}');
+    end.filter(|end| bytes[end - 1] == b'}').unwrap_or(i)
 }
 
 fn read_brace_content<'a>(source: &Source<'a>, i: usize) -> Option<(&'a str, usize)> {
@@ -623,18 +624,26 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = after;
                     continue;
                 }
-                if name == "input" || name == "include" {
-                    if let Some((target, end)) = read_brace_content(source, after) {
-                        if active_bucket != Bucket::Skip {
-                            let t = target.trim();
-                            if !t.is_empty() && !t.contains('#') {
-                                inputs.push(t.to_string());
-                            }
+                if matches!(name, "input" | "include" | "subfile" | "import" | "subimport") {
+                    let found = match read_brace_content(source, after) {
+                        Some((folder, end)) if name.ends_with("import") => read_brace_content(source, end)
+                            .map(|(file, end)| (Path::new(folder.trim()).join(file.trim()).to_string_lossy().into_owned(), end)),
+                        Some((target, end)) => Some((target.trim().to_string(), end)),
+                        None if name == "input" => {
+                            let from = skip_ws(bytes, after);
+                            let word = text[from..].split(|c: char| c.is_whitespace() || "\\{}%".contains(c)).next();
+                            word.filter(|word| !word.is_empty()).map(|word| (word.to_string(), from + word.len()))
                         }
-                        i = end;
+                        None => None,
+                    };
+                    let Some((target, end)) = found else {
+                        i = after;
                         continue;
+                    };
+                    if active_bucket != Bucket::Skip && !target.is_empty() && !target.contains('#') {
+                        inputs.push(target);
                     }
-                    i = after;
+                    i = end;
                     continue;
                 }
                 if name == "iffalse" {
@@ -696,8 +705,8 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = skip_brace_group(source, p);
                     continue;
                 }
-                if name == "hyperref" || name == "item" {
-                    i = skip_bracket_group(source, after);
+                if matches!(name, "hyperref" | "item" | "\\") {
+                    i = skip_bracket_group(source, after + usize::from(bytes.get(after) == Some(&b'*')));
                     continue;
                 }
                 i = after;

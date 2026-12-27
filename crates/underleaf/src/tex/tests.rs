@@ -72,10 +72,10 @@ fn run_git(dir: &Path, args: &[&str]) {
 fn fix_testdocs_pairs_and_idempotency() {
     let root = testdocs_root().join("fix");
     let cases = [
-        ("spacing", 6usize),
+        ("spacing", 4usize),
         ("punctuation", 4usize),
         ("unchanged", 0usize),
-        ("combined", 6usize),
+        ("combined", 5usize),
     ];
     for (name, expected_fixes) in cases {
         let before = std::fs::read_to_string(root.join(name).join("before.tex")).unwrap();
@@ -128,16 +128,16 @@ fn fix_ref_and_cite_variants_and_exclusions() {
         "Attached word\\eqref{eq:1} and text\\citep{k2020} and starred Section \\ref*{s1}.\n",
     );
     let expected = concat!(
-        "See Section~\\ref{a}, Eq.~\\eqref{b}, page~\\pageref{c}, and~\\cite{d},~\\citep{e},~\\parencite{f},~\\autocite{g}.\n",
+        "See Section~\\ref{a}, Eq.~\\eqref{b}, page~\\pageref{c}, and~\\cite{d},~\\citep{e},~\\parencite{f}, \\autocite{g}.\n",
         "No tie for \\cref{a}, \\Cref{b}, \\citet{c}, \\autoref{d}, \\href{https://x}{y}, \\label{z}.\n",
         "No tie after (\\ref{a}), Equations~\\eqref{a}--\\eqref{b}, \\,\\eqref{c}, or \\item \\cite{d}.\n",
         "\\cite{start} at start of line.\n",
         "    \\ref{indented} indented.\n",
-        "Attached word~\\eqref{eq:1} and text~\\citep{k2020} and starred Section~\\ref*{s1}.\n",
+        "Attached word\\eqref{eq:1} and text\\citep{k2020} and starred Section~\\ref*{s1}.\n",
     );
     let res = fix_all(src);
     assert_eq!(res.text, expected);
-    assert_eq!(res.fixes, 10);
+    assert_eq!(res.fixes, 7);
     assert_eq!(fix_all(&res.text).fixes, 0);
 }
 
@@ -166,12 +166,12 @@ fn fix_protected_regions_and_edge_cases() {
         "Comma form (e.g., alpha) and already (e.g.\\ beta) and cap E.g.\\ gamma and I.e.\\ delta.\n",
         "Trailing after abbrev e.g.\n",
         "Four dots .... stay, three \\dots{} change, prefix worde.g. stays.\n",
-        "Comment % Section \\ref{a} e.g. x ...   \n",
+        "Comment % Section \\ref{a} e.g. x ...\n",
         "Path \\includegraphics[width=1cm]{../figs/.../plot.pdf} and \\href{https://ex.org/...}{Section~\\ref{a}}.\n",
     );
     let res = fix_all(src);
     assert_eq!(res.text, expected);
-    assert_eq!(res.fixes, 6);
+    assert_eq!(res.fixes, 7);
     assert_eq!(fix_all(&res.text).fixes, 0);
 }
 
@@ -702,6 +702,17 @@ fn lines_of_a_coauthor_in_an_unfinished_merge_are_left_alone() {
 }
 
 #[test]
+fn a_line_that_lost_its_trailing_blanks_is_left_alone() {
+    let repo = TempDir::new("trimmed");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", &format!("One\n{TIDE}Low, e.g. now \t\n"))]);
+    let file = repo.path().join("tide.tex");
+    let buffer = format!("One\n{}\nLow, e.g. now\n", TIDE.trim_end());
+    assert!(changed_lines_since_head(&file, &buffer).is_empty());
+    untouched(&file, &buffer);
+}
+
+#[test]
 fn a_line_that_was_moved_or_copied_is_left_alone() {
     let repo = TempDir::new("move");
     run_git(repo.path(), &["init"]);
@@ -729,10 +740,19 @@ fn dots_in_a_list_after_an_equals_sign_stay() {
 }
 
 #[test]
-fn a_tie_without_a_space_needs_a_word_before_it() {
+fn a_tie_is_put_only_in_place_of_a_space() {
     let text = "Assumption A\\ref{as:1}, Fig.~S\\ref{fig:s1}, 3\\ref{sub:a}, and claim\\footcite{k} or claim \\footcite{k}.\n";
     assert_eq!(fix_all(text).text, text);
-    assert_eq!(fix_all("Section\\ref{a}\n").text, "Section~\\ref{a}\n");
+    let text = "Section\\ref{a}, a claim\\cite{k}, a claim \\autocite{k}.\n";
+    assert_eq!(fix_all(text).text, text);
+}
+
+#[test]
+fn a_tie_is_not_put_after_the_end_of_a_sentence() {
+    let text = "It ends. \\cite{a} showed it! \\cite{b} Why? \\cite{c} By NASA. \\ref{d}\n";
+    assert_eq!(fix_all(text).text, text);
+    let text = "See Fig. \\ref{a}, Eqs. \\eqref{b}, and Sec. \\ref{c}.\n";
+    assert_eq!(fix_all(text).text, "See Fig.~\\ref{a}, Eqs.~\\eqref{b}, and Sec.~\\ref{c}.\n");
 }
 
 #[test]
@@ -898,6 +918,31 @@ fn messages_of_packages_are_left_alone() {
 }
 
 #[test]
+fn environments_that_a_paper_makes_verbatim_are_left_alone() {
+    let body = "a ... e.g. b \\ref{c}\n";
+    let mut text = String::from(concat!(
+        "\\lstnewenvironment{python}{}{}\n",
+        "\\DefineVerbatimEnvironment{tide}{Verbatim}{}\n",
+        "\\newminted{julia}{}\n",
+        "\\newminted[surge]{c}{}\n",
+        "\\newtcblisting[auto counter]{moon}{}\n",
+    ));
+    for env in ["python", "tide", "juliacode", "surge", "moon", "spverbatim", "verbatimtab", "MyListing"] {
+        text.push_str(&format!("\\begin{{{env}}}\n{body}\\end{{{env}}}\n"));
+    }
+    assert_eq!(fix_all(&text).text, text);
+    let plain = format!("\\begin{{python}}\n{body}\\end{{python}}\n");
+    assert_eq!(fix_all(&plain).text, "\\begin{python}\na \\dots{} e.g.\\ b~\\ref{c}\n\\end{python}\n");
+}
+
+#[test]
+fn the_parameter_text_of_a_definition_stays() {
+    let text = "\\def\\tide#1...#2{#1}\n\\gdef\\surge...{a}\n\\long\\edef \\moon#1...{#1}\n";
+    assert_eq!(fix_all(text).text, text);
+    assert_eq!(fix_all("\\def\\tide{a ... b}\n").text, "\\def\\tide{a \\dots{} b}\n");
+}
+
+#[test]
 fn dots_between_numbers_stay() {
     let text = "\\includepdf[pages=1...5]{a.pdf} or 1...5\n";
     assert_eq!(fix_all(text).text, text);
@@ -927,6 +972,7 @@ fn a_backslash_in_inline_code_does_not_hide_the_line() {
 fn blanks_around_a_tie_and_an_abbreviation() {
     let cases = [
         ("Results, e.g. \tfirst\n", "Results, e.g.\\ first\n"),
+        ("Results, e.g.\tfirst, i.e.\t\tsecond\n", "Results, e.g.\\ first, i.e.\\ second\n"),
         ("\\color{red} \\cite{a}\n", "\\color{red} \\cite{a}\n"),
         ("\\section {Intro} \\cite{a}\n", "\\section {Intro} \\cite{a}\n"),
         ("\\emph {Tide} \\cite{a}\n", "\\emph {Tide}~\\cite{a}\n"),
@@ -1051,6 +1097,36 @@ fn a_comment_in_an_argument_does_not_end_the_count() {
     ];
     for (text, words) in cases {
         assert_eq!(count_words_str(text).body, words, "{text}");
+    }
+}
+
+#[test]
+fn every_form_of_input_is_counted() {
+    let folder = TempDir::new("forms");
+    let files = [
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input sec\n\\subfile{part}\n\\import{d/}{sub}\n\\end{document}\n"),
+        ("sec.tex", "one two three\n"),
+        ("part.tex", "four five\n"),
+        ("d/sub.tex", "a b c d e f g\n"),
+    ];
+    for (name, text) in files {
+        std::fs::create_dir_all(folder.path().join(name).parent().unwrap()).unwrap();
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
+    let words = count_words(&folder.path().join("main.tex")).unwrap();
+    assert_eq!((words.body, words.files.len()), (12, 4));
+}
+
+#[test]
+fn the_space_of_a_line_break_is_not_a_word() {
+    assert_eq!(count_words_str("One two\\\\[3pt] three\\\\*[2pt]\nfour\\\\ five\n").body, 5);
+}
+
+#[test]
+fn an_unclosed_link_on_a_long_line_is_counted() {
+    for pad in ["", "a"] {
+        let text = format!("\\href{{x {pad}{}\n", "\u{e9}".repeat(1000));
+        assert_eq!(count_words_str(&text).body, 2, "{pad}");
     }
 }
 

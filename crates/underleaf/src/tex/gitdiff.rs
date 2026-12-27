@@ -89,6 +89,10 @@ fn answer(folder: &Path, args: &[&str]) -> Option<String> {
     git(folder, args).filter(|(done, _)| *done).map(|(_, text)| text)
 }
 
+fn bare(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim_end_matches([' ', '\t'])
+}
+
 fn changed(file: &Path, buffer: &str) -> Option<BTreeSet<usize>> {
     let file = file.canonicalize().ok()?;
     let folder = file.parent()?;
@@ -111,7 +115,6 @@ fn changed(file: &Path, buffer: &str) -> Option<BTreeSet<usize>> {
             _ => {}
         }
     }
-    let bare = |line| str::trim_start_matches(line, '\u{feff}');
     let known: HashSet<&str> = texts.iter().flat_map(|text| text.split(['\n', '\r'])).map(bare).collect();
     let lines = split_lines_with_endings(buffer);
     let new = lines.iter().map(|(line, _)| line.split('\r').all(|part| !known.contains(bare(part))));
