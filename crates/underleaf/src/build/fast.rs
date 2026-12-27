@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -102,6 +102,25 @@ struct Process {
     reaped: bool,
 }
 
+static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+fn engines() -> MutexGuard<'static, Vec<i32>> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn halt() {
+    let engines = engines();
+    HALTED.store(true, Ordering::SeqCst);
+    for group in engines.iter() {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
+pub fn resume() {
+    HALTED.store(false, Ordering::SeqCst);
+}
+
 fn exited(pid: u32) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
@@ -132,7 +151,11 @@ impl Process {
         if self.reaped {
             return false;
         }
-        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        let group = self.child.id() as i32;
+        let mut engines = engines();
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        engines.retain(|engine| *engine != group);
+        drop(engines);
         self.reaped = true;
         self.child.wait().is_ok_and(|status| status.success())
     }
@@ -766,7 +789,13 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
     }
     #[cfg(test)]
     let launched = Instant::now();
+    let mut engines = engines();
+    if HALTED.load(Ordering::SeqCst) {
+        return None;
+    }
     let child = command.spawn().ok()?;
+    engines.push(child.id() as i32);
+    drop(engines);
     let process = Process { child, reaped: false };
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = {
@@ -1311,6 +1340,9 @@ fn take(running: &mut Running, cancel: &Cancel, until: Instant) -> Option<Fed> {
 }
 
 pub fn standby(target: &Target, options: &Options, texts: &[(PathBuf, String)]) -> Option<Standby> {
+    if HALTED.load(Ordering::SeqCst) {
+        return None;
+    }
     let setup = setup(target, options)?;
     let given: Vec<(PathBuf, &str)> = texts.iter().map(|(path, text)| (real(path), text.as_str())).collect();
     let root = read_lines(&real(&setup.root), &given)?;

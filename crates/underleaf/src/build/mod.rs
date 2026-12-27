@@ -5,7 +5,7 @@ mod root;
 mod run;
 mod source;
 
-pub use fast::{Glimpse, Standby};
+pub use fast::{Glimpse, Standby, halt, resume};
 pub(crate) use kept::Kept;
 pub use root::{figure, find_root};
 pub(crate) use source::{end_of_false, end_of_line, utf16};

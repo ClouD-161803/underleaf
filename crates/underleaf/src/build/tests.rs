@@ -1728,6 +1728,65 @@ fn two_roots_in_one_folder_keep_their_own_fast_files() {
     same_as_exact(&a, &first, "Zebra");
 }
 
+fn alive(group: i32) -> bool {
+    let mut pids = [0i32; 256];
+    let size = std::mem::size_of_val(&pids) as i32;
+    let bytes = unsafe { libc::proc_listpids(2, group as u32, pids.as_mut_ptr().cast(), size) };
+    pids[..bytes.max(0) as usize / 4].iter().filter(|pid| **pid > 0).any(|pid| {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let read = unsafe { libc::proc_pidinfo(*pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), std::mem::size_of::<libc::proc_bsdinfo>() as i32) };
+        read > 0 && info.pbi_status != 5
+    })
+}
+
+#[test]
+fn halt_ends_every_engine_without_a_drop() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "build::tests::halted_engines", "--include-ignored", "--test-threads=1"])
+        .env("UNDERLEAF_HALTED", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore]
+fn halted_engines() {
+    if std::env::var_os("UNDERLEAF_HALTED").is_none() {
+        return;
+    }
+    let names = ["p0/main.tex", "p1/main.tex", "p2/main.tex"];
+    let folder = Folder::with(&names.map(|name| (name, long_paper(30))).iter().map(|(name, text)| (*name, text.as_str())).collect::<Vec<_>>());
+    let targets: Vec<Target> = names.iter().map(|name| folder.target(name)).collect();
+    for target in &targets {
+        assert!(run(target).ok);
+    }
+    let standbys: Vec<Standby> = std::thread::scope(|scope| {
+        let threads: Vec<_> = targets.iter().map(|target| scope.spawn(|| ready(target))).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    let mut groups: Vec<i32> = standbys.iter().map(|standby| standby.group()).collect();
+    let flight = ready(&targets[0]);
+    groups.push(flight.group());
+    swap(&folder, names[0], "Mark12x3", "\\def\\spin{\\spin}\\spin");
+    let saved = folder.path(names[0]);
+    let thread = std::thread::spawn(move || flight.glimpse(&[saved], &Cancel::default()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(groups.iter().all(|group| alive(*group)));
+    super::halt();
+    super::halt();
+    let begun = Instant::now();
+    while groups.iter().any(|group| alive(*group)) {
+        assert!(begun.elapsed() < Duration::from_secs(1), "{groups:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(thread.join().unwrap(), None);
+    assert!(targets[1].standby(&Options::default()).is_none());
+    super::resume();
+    assert!(targets[1].standby(&Options::default()).is_some());
+    drop(standbys);
+}
+
 #[test]
 fn measure_the_fast_path() {
     let (Some(roots), Some(out)) = (std::env::var_os("UNDERLEAF_FAST_ROOTS"), std::env::var_os("UNDERLEAF_FAST_OUT")) else { return };
