@@ -2575,3 +2575,35 @@ async fn a_glimpse_in_flight_keeps_no_standby_of_old_options(cx: &mut TestAppCon
     let options = paper.read_with(cx, |paper, _| (paper.standby_options(), *paper.options()));
     assert_eq!(options.0, Some(options.1));
 }
+
+#[gpui::test]
+async fn the_pages_on_screen_are_drawn_before_the_save_key(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (_, editor, view, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    prepared(&paper, cx).await;
+    let revision = paper.read_with(cx, |paper, _| paper.prepared().unwrap().revision);
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_drawn_ahead())).await;
+    cx.simulate_keystrokes("cmd-s");
+    rebuilt(&paper, cx).await;
+    let rendered = view.read_with(cx, |view, _| view.rendered().to_vec());
+    assert!(!rendered.is_empty());
+    assert!(!rendered.contains(&revision), "{revision} {rendered:?}");
+}
+
+#[gpui::test]
+async fn a_hidden_pane_prepares_nothing(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, view, paper, cx) = editing(&folder, cx).await;
+    workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.pane_for(&view).unwrap();
+        let other = cx.new(|cx| Editor::single_line(window, cx));
+        pane.update(cx, |pane, cx| pane.add_item(Box::new(other), false, false, None, window, cx));
+    });
+    let glimpses = paper.read_with(cx, |paper, _| paper.glimpses());
+    type_in(&editor, "Tides ", cx);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait(cx, |_| true).await;
+    assert!(!paper.read_with(cx, |paper, _| paper.has_prepared()));
+    assert_eq!(paper.read_with(cx, |paper, _| paper.glimpses()), glimpses);
+}

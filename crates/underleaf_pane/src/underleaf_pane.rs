@@ -203,13 +203,18 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             };
             if edited || saved {
                 let workspace = editor.workspace();
-                let view = workspace.and_then(|workspace| shown_view(workspace.read(cx), cx));
+                let view = workspace
+                    .as_ref()
+                    .and_then(|workspace| shown_view(workspace.read(cx), cx));
                 if let Some(view) = &view {
                     let root = view.read(cx).paper().read(cx).root().to_path_buf();
                     let folder = root.parent().unwrap_or(&root);
                     if edited {
                         view.update(cx, |view, cx| view.edited(cx));
-                        if path.starts_with(folder) {
+                        let pane = workspace.and_then(|workspace| workspace.read(cx).pane_for(view));
+                        let active = pane.and_then(|pane| pane.read(cx).active_item());
+                        let seen = active.is_none_or(|item| item.item_id() == view.entity_id());
+                        if seen && path.starts_with(folder) {
                             let paper = view.read(cx).paper().clone();
                             let editor = this.downgrade();
                             paper.update(cx, |paper, cx| paper.typed(editor, path.clone(), cx));

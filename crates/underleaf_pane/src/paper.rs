@@ -157,7 +157,6 @@ impl Pdf {
         }
     }
 
-    #[cfg(test)]
     pub fn glimpse_pages(&self) -> Option<usize> {
         self.early.as_ref().map(|(pages, _)| *pages)
     }
@@ -210,7 +209,7 @@ type Texts = Vec<(PathBuf, String)>;
 
 struct Prepared {
     texts: Texts,
-    early: Early,
+    pdf: Pdf,
 }
 
 struct Keyed {
@@ -221,6 +220,7 @@ struct Keyed {
 
 pub enum PaperEvent {
     Loaded,
+    Prepared,
     StateChanged,
     BarsChanged,
     LookChanged,
@@ -703,25 +703,36 @@ impl Paper {
         }
         self.keep(next, cx);
         self.waking = None;
-        if let Some(early) = early {
-            warm(&early, cx);
-            self.show(early, cx);
+        if let Some(pdf) = early.and_then(|early| self.join(early, cx)) {
+            self.show(pdf, cx);
         }
     }
 
-    fn show(&mut self, (document, sync, pages): Early, cx: &mut Context<Self>) {
-        let Some(pdf) = &self.pdf else {
-            return;
-        };
+    fn join(&mut self, early: Early, cx: &App) -> Option<Pdf> {
+        warm(&early, cx);
+        let (document, sync, pages) = early;
+        let pdf = self.pdf.as_ref()?;
         self.revision += 1;
-        self.early = Some(Pdf {
+        Some(Pdf {
             document: document.join(&pdf.document, pages),
             early: Some((pages, sync)),
             revision: self.revision,
             ..pdf.clone()
-        });
+        })
+    }
+
+    fn show(&mut self, pdf: Pdf, cx: &mut Context<Self>) {
+        self.early = Some(pdf);
         cx.emit(PaperEvent::Loaded);
         cx.notify();
+    }
+
+    pub fn exact_revision(&self) -> Option<usize> {
+        self.pdf.as_ref().map(|pdf| pdf.revision)
+    }
+
+    pub fn prepared(&self) -> Option<&Pdf> {
+        self.prepared.as_ref().map(|prepared| &prepared.pdf)
     }
 
     fn forget_early(&mut self, loaded: bool, cx: &mut Context<Self>) {
@@ -842,14 +853,14 @@ impl Paper {
         self.preparing = None;
         self.keep(next, cx);
         self.waking = None;
-        if let Some(early) = early {
-            warm(&early, cx);
+        if let Some(pdf) = early.and_then(|early| self.join(early, cx)) {
             let keyed = self.keyed.as_mut().filter(|keyed| keyed.texts == texts);
             if keyed.map(|keyed| keyed.shown = true).is_some() {
-                self.show(early.clone(), cx);
+                self.show(pdf.clone(), cx);
             }
             if texts == self.texts(cx) {
-                discard(self.prepared.replace(Prepared { texts, early }), cx);
+                discard(self.prepared.replace(Prepared { texts, pdf }), cx);
+                cx.emit(PaperEvent::Prepared);
             }
         }
         match self.deferred.take() {
@@ -874,14 +885,14 @@ impl Paper {
             .ok();
         });
         let prepared = self.prepared.as_ref().filter(|prepared| prepared.texts == texts);
-        let early = prepared.map(|prepared| prepared.early.clone());
+        let early = prepared.map(|prepared| prepared.pdf.clone());
         self.keyed = Some(Keyed {
             texts,
             shown: early.is_some(),
             _expire: expire,
         });
         match early {
-            Some(early) => self.show(early, cx),
+            Some(pdf) => self.show(pdf, cx),
             None => self.prepare(cx),
         }
     }
