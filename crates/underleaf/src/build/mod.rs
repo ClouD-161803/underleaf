@@ -139,7 +139,11 @@ impl Target {
     }
 
     pub fn standby(&self, options: &Options) -> Option<Standby> {
-        fast::standby(self, options)
+        fast::standby(self, options, &[])
+    }
+
+    pub fn standby_of(&self, options: &Options, texts: &[(PathBuf, String)]) -> Option<Standby> {
+        fast::standby(self, options, texts)
     }
 }
 

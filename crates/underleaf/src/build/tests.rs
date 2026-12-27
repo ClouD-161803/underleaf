@@ -1368,6 +1368,90 @@ fn glimpse_after_an_edit_in_the_root() {
     same_as_exact(&target, &glimpse, "Quail");
 }
 
+fn listing(from: &Path, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            listing(&entry.path(), out);
+        } else {
+            out.push((entry.path(), entry.metadata().unwrap().modified().unwrap()));
+        }
+    }
+    out.sort();
+}
+
+#[test]
+fn glimpse_of_texts_not_yet_saved() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let mut before = Vec::new();
+    listing(&folder.path("paper"), &mut before);
+    let child = "paper/sections/harmonics.tex";
+    let word = |name: &str| {
+        let text = std::fs::read_to_string(folder.path(name)).unwrap();
+        text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string()
+    };
+    let (first, last) = (word(child), word("paper/sections/observations.tex"));
+    let edits = [
+        (child, first.as_str(), "Zebu"),
+        (child, "Zebu", "Yakko"),
+        ("paper/main.tex", "We present", "Quokka We present"),
+        ("paper/sections/observations.tex", last.as_str(), "Wombat"),
+    ];
+    for (name, from, to) in edits {
+        let standby = ready(&target);
+        let unsaved = std::fs::read_to_string(folder.path(name)).unwrap().replacen(from, to, 1);
+        let glimpse = standby.glimpse_of(&[(folder.path(name), unsaved.clone())], &Cancel::default()).expect(to);
+        assert!(glimpse.texts.iter().any(|(path, text)| *path == source::real(&folder.path(name)) && *text == unsaved));
+        let mut after = Vec::new();
+        listing(&folder.path("paper"), &mut after);
+        assert_eq!(after, before);
+        folder.write(name, &unsaved);
+        same_as_exact(&target, &glimpse, to.split(' ').next().unwrap());
+        before.clear();
+        listing(&folder.path("paper"), &mut before);
+    }
+    let standby = ready(&target);
+    let nested = folder.path("paper/figures/diagram.tex");
+    let text = std::fs::read_to_string(&nested).unwrap() + "%\n";
+    assert_eq!(standby.glimpse_of(&[(nested, text)], &Cancel::default()), None);
+}
+
+#[test]
+fn a_standby_parks_on_texts_not_yet_saved() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let mut before = Vec::new();
+    listing(&folder.path("paper"), &mut before);
+    let child = folder.path("paper/sections/harmonics.tex");
+    let other = folder.path("paper/sections/observations.tex");
+    let text = std::fs::read_to_string(&child).unwrap();
+    let word = text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string();
+    let first = vec![(child.clone(), text.replacen(&word, "Zebu", 1))];
+    ready(&target).glimpse_of(&first, &Cancel::default()).expect("first");
+    let mut standby = target.standby_of(&Options::default(), &first).expect("standby");
+    standby.ready();
+    let second = vec![(child.clone(), first[0].1.replacen("Separating", "Yakko Separating", 1))];
+    standby.glimpse_of(&second, &Cancel::default()).expect("second");
+    let mut standby = target.standby_of(&Options::default(), &second).expect("standby");
+    standby.ready();
+    assert!(standby.child() && standby.point() > 20, "{}", standby.point());
+    let third = vec![(child.clone(), second[0].1.replacen("Yakko", "Quail", 1)), (other.clone(), std::fs::read_to_string(&other).unwrap() + "\nWombat\n")];
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse_of(&third, &Cancel::default()).expect("third");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    let mut after = Vec::new();
+    listing(&folder.path("paper"), &mut after);
+    assert_eq!(after, before);
+    for (path, text) in &third {
+        std::fs::write(path, text).unwrap();
+    }
+    same_as_exact(&target, &glimpse, "Quail");
+    let nested = vec![(folder.path("paper/figures/diagram.tex"), "%\n".to_string())];
+    assert!(target.standby_of(&Options::default(), &nested).is_none());
+}
+
 #[test]
 fn glimpse_after_an_edit_in_a_child() {
     let folder = Folder::testdoc("paper");
