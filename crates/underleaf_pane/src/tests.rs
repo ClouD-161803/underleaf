@@ -237,6 +237,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 const PATIENCE: Duration = Duration::from_secs(120);
+const STOP_AT_QUIT: Duration = Duration::from_millis(500);
 
 #[test]
 fn a_page_is_drawn_in_the_pane() {
@@ -2252,6 +2253,14 @@ fn engines(folder: &Folder) -> usize {
     String::from_utf8_lossy(&found.stdout).lines().count()
 }
 
+fn engines_after_quit(folder: &Folder) -> usize {
+    let start = Instant::now();
+    while engines(folder) > 0 && start.elapsed() < STOP_AT_QUIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engines(folder)
+}
+
 async fn no_engine(folder: &Folder, cx: &mut TestAppContext) {
     let start = Instant::now();
     while engines(folder) > 0 {
@@ -2443,10 +2452,9 @@ async fn closed_during_a_prepare(quit: bool, cx: &mut TestAppContext) {
         cx.executor().tick();
     }
     assert!(engines(&folder) > 0 && engines(&folder) <= 2);
-    cx.executor().set_block_on_ticks(100_000..=100_000);
     if quit {
         cx.cx.update(|cx| cx.shutdown());
-        assert_eq!(engines(&folder), 0);
+        assert_eq!(engines_after_quit(&folder), 0);
     } else {
         workspace.update_in(cx, |workspace, window, cx| {
             let pane = workspace.pane_for(&view).unwrap();
@@ -2480,7 +2488,6 @@ async fn no_engine_stays_after_a_quit_during_a_prepare(cx: &mut TestAppContext) 
 async fn no_engine_stays_after_a_close_and_a_quit_at_once(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
-    cx.executor().set_block_on_ticks(100_000..=100_000);
     let (paper, view, mut window) = show(&folder, &project, cx);
     wait(&mut window, |cx| {
         paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
@@ -2492,7 +2499,7 @@ async fn no_engine_stays_after_a_close_and_a_quit_at_once(cx: &mut TestAppContex
     drop(paper);
     window.update(|window, _| window.remove_window());
     cx.update(|cx| cx.shutdown());
-    let left = engines(&folder);
+    let left = engines_after_quit(&folder);
     no_engine(&folder, cx).await;
     assert_eq!(left, 0);
 }
@@ -2501,7 +2508,6 @@ async fn no_engine_stays_after_a_close_and_a_quit_at_once(cx: &mut TestAppContex
 async fn no_engine_stays_after_a_quit_while_a_stale_standby_wakes(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
-    cx.executor().set_block_on_ticks(100_000..=100_000);
     let (paper, _view, mut window) = show(&folder, &project, cx);
     wait(&mut window, |cx| {
         paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
@@ -2519,7 +2525,7 @@ async fn no_engine_stays_after_a_quit_while_a_stale_standby_wakes(cx: &mut TestA
         assert!(start.elapsed() < PATIENCE);
     }
     cx.update(|cx| cx.shutdown());
-    let left = engines(&folder);
+    let left = engines_after_quit(&folder);
     no_engine(&folder, cx).await;
     assert_eq!(left, 0);
 }

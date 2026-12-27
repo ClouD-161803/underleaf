@@ -39,7 +39,7 @@ pub(super) type Stamp = (u64, u64);
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub outcome: Outcome,
-    options: Options,
+    pub(super) options: Options,
     good: bool,
     published: Stamp,
     sources: Vec<(PathBuf, Stamp)>,
