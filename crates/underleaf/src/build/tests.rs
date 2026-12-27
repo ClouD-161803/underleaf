@@ -704,7 +704,7 @@ fn nothing_is_started_after_a_cancel() {
     cancel.cancel();
     let mut command = std::process::Command::new("/usr/bin/touch");
     command.arg(folder.path("marker"));
-    let result = super::run::supervise(command, &cancel, Instant::now() + Duration::from_secs(5));
+    let result = super::run::supervise(command, &cancel, Instant::now() + Duration::from_secs(5), None);
     assert!(matches!(result, Err(Error::Cancelled)));
     assert!(!folder.path("marker").exists());
 }
@@ -1018,4 +1018,33 @@ fn a_build_reaches_no_network() {
     );
     assert!(run(&folder.target("p/main.tex")).ok);
     assert_eq!(std::fs::read_to_string(network).unwrap(), "denied");
+}
+
+#[test]
+fn a_build_of_a_killed_process_is_stopped() {
+    if std::env::var_os("UNDERLEAF_APART").is_some() {
+        let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
+        let _ = run(&paper(&base.join("p/main.tex")).within(&base.join("cache")));
+        return;
+    }
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300';"));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "build::tests::a_build_of_a_killed_process_is_stopped", "--nocapture"])
+        .env("UNDERLEAF_APART", "1")
+        .env("UNDERLEAF_BASE", folder.path(""))
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !folder.path("group").exists() && begun.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let target = folder.target("p/main.tex");
+    assert!(target.building());
+    folder.write("p/latexmkrc", "");
+    assert!(run(&target).ok);
+    assert!(is_gone(group(&folder)));
 }

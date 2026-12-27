@@ -4,6 +4,7 @@ use super::{Cancel, Error, Options, Outcome, Target, root};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -57,6 +58,7 @@ struct Job<'a> {
     transcript: PathBuf,
     rc: Option<PathBuf>,
     until: Instant,
+    held: RawFd,
 }
 
 fn nanos(time: SystemTime) -> u64 {
@@ -125,13 +127,31 @@ impl Drop for Lock {
     }
 }
 
+fn stray(path: &Path) {
+    let ids: Vec<i32> = read(path).unwrap_or_default().split_whitespace().filter_map(|id| id.parse().ok()).collect();
+    let &[parent, group] = ids.as_slice() else { return };
+    if parent <= 0 || group <= 1 || unsafe { libc::kill(parent, 0) } == 0 {
+        return;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
 pub fn lock(target: &Target, cancel: &Cancel) -> Result<Lock, Error> {
-    let file = File::options().create(true).truncate(false).write(true).open(lock_path(target))?;
+    let path = lock_path(target);
+    let file = File::options().create(true).truncate(false).write(true).open(&path)?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Lock(file)),
+            Ok(()) => {
+                std::fs::write(&path, std::process::id().to_string())?;
+                return Ok(Lock(file));
+            }
             Err(TryLockError::WouldBlock) if cancel.cancelled() => return Err(Error::Cancelled),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => {
+                stray(&path);
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
@@ -240,14 +260,19 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
         command.arg("-g");
     }
     command.arg(&job.source);
+    let held = job.held;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             let limit = libc::rlimit { rlim_cur: CPU_SECONDS, rlim_max: CPU_SECONDS };
             libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            libc::fcntl(held, libc::F_SETFD, 0);
             Ok(())
         });
     }
-    supervise(command, cancel, job.until)
+    let mark = job.home.join("lock");
+    let result = supervise(command, cancel, job.until, Some(&mark));
+    let _ = std::fs::write(&mark, std::process::id().to_string());
+    result
 }
 
 struct Running {
@@ -286,11 +311,14 @@ impl Drop for Running {
     }
 }
 
-pub fn supervise(mut command: Command, cancel: &Cancel, until: Instant) -> Result<bool, Error> {
+pub fn supervise(mut command: Command, cancel: &Cancel, until: Instant, mark: Option<&Path>) -> Result<bool, Error> {
     if cancel.cancelled() {
         return Err(Error::Cancelled);
     }
     let child = command.process_group(0).spawn()?;
+    if let Some(mark) = mark {
+        let _ = std::fs::write(mark, format!("{} {}", std::process::id(), child.id()));
+    }
     let mut running = Running { group: -(child.id() as i32), child, stopped: false };
     while !running.ended() {
         if cancel.cancelled() {
@@ -447,7 +475,7 @@ pub fn copy_folder(from: &Path, to: &Path, log: &Path, cancel: &Cancel, until: I
         }
     }
     command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-    supervise(command, cancel, until)
+    supervise(command, cancel, until, None)
 }
 
 fn works_in_place(job: &Job, cancel: &Cancel) -> Result<Option<bool>, Error> {
@@ -499,7 +527,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     }
     let work = home.join("work");
     std::fs::create_dir_all(&work)?;
-    let _lock = lock(target, cancel)?;
+    let held = lock(target, cancel)?;
     if cancel.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -535,6 +563,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         transcript: home.join(format!("{stem}.txt")),
         rc: if root::latexmkrc(&folder).is_none() { above() } else { None },
         until: begun + limit,
+        held: held.0.as_raw_fd(),
     };
     let mut place = Place {
         root: target.root.clone(),
