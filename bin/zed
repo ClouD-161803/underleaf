@@ -109,7 +109,8 @@ PLIST
     print '</dict>\n</plist>'
   } > $app/Contents/Info.plist
   plutil -lint -s $app/Contents/Info.plist
-  codesign --force --deep --sign - $app 2>$work/codesign.log || fail "Code signing failed for $app:"$'\n'"$(<$work/codesign.log)"
+  xattr -cr $app
+  { codesign --force --sign - $app/Contents/MacOS/{cli,underleaf} && codesign --force --sign - $app } 2>$work/codesign.log || fail "Code signing failed for $app:"$'\n'"$(<$work/codesign.log)"
   codesign --verify --deep --strict $app
 }
 
@@ -125,9 +126,12 @@ case ${1:-} in
     prepare_source
     ;;
   app)
+    folder=${2:-$root/build}
+    [[ ! -e $folder/Zed.app ]] || plutil -extract UnderleafCommit raw $folder/Zed.app/Contents/Info.plist >/dev/null 2>&1 ||
+      fail "$folder/Zed.app is not a build of underleaf, and nothing was built. Pass another folder and run the command again."
     prepare_source
     build
-    bundle ${2:-$root/build}
+    bundle $folder
     ;;
   *)
     print -u2 "usage: bin/zed tree [source] | source | app [folder]"
