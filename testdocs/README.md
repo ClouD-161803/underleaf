@@ -14,7 +14,7 @@ This directory contains original public LaTeX documents used by the automated te
 | `broken/missing-brace/main.tex` | Single unclosed brace error (runaway argument to `\textbf`) for log-parser tests. |
 | `broken/undefined-cmd-child/main.tex` | Single undefined control sequence error inside an `\input` child file (`child.tex`) for child-file diagnostic routing. |
 | `broken/bad-bib/main.tex` | Single BibTeX syntax error in `refs.bib` (missing comma between fields) for bibliography failure parsing. |
-| `fix/spacing/` | `before.tex` and `after.tex` pair for trailing space removal and `~` before `\ref` and `\cite` (from a plain space or no space). |
+| `fix/spacing/` | `before.tex` and `after.tex` pair for trailing space removal and `~` before `\ref` and `\cite` (from a plain space). |
 | `fix/punctuation/` | `before.tex` and `after.tex` pair for `\ ` after `e.g.` and `i.e.` followed by a space, and `...` to `\dots`. |
 | `fix/unchanged/` | Identical `before.tex` and `after.tex` pair with already formatted text, a comment line, a `verbatim` block, a URL, and dots in a file path. |
 | `fix/combined/` | `before.tex` and `after.tex` pair combining all fix-on-save rules and protected regions in one document. |
