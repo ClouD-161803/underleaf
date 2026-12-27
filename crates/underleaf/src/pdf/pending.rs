@@ -66,6 +66,13 @@ impl<T> Pending<T> {
         pending
     }
 
+    pub(super) fn ready(&self, timeout: std::time::Duration) -> bool {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let answered = |state: &mut State<T>| !state.answered;
+        let waited = self.0.ready.wait_timeout_while(state, timeout, answered);
+        waited.unwrap_or_else(|e| e.into_inner()).0.answered
+    }
+
     pub fn wait(self) -> Result<T, Error> {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {

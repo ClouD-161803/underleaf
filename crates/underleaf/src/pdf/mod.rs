@@ -10,6 +10,9 @@ use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+const TICK: Duration = Duration::from_millis(20);
 
 pub use pending::Pending;
 
@@ -192,12 +195,19 @@ impl Document {
         };
         let (first, rest, pages) = (self.0.search(query), after.search(query), *pages);
         let (reply, found) = pending::pending();
-        let joined = move || -> Result<Vec<Match>, Error> {
-            let first = first.wait()?.into_iter().filter(|found| found.page < pages);
-            let rest = rest.wait()?.into_iter().filter(|found| found.page >= pages);
-            Ok(first.chain(rest).collect())
-        };
-        std::thread::spawn(move || reply.send(joined()));
+        std::thread::spawn(move || {
+            while !(first.ready(TICK) && rest.ready(TICK)) {
+                if reply.cancelled() {
+                    return;
+                }
+            }
+            let joined = || -> Result<Vec<Match>, Error> {
+                let first = first.wait()?.into_iter().filter(|found| found.page < pages);
+                let rest = rest.wait()?.into_iter().filter(|found| found.page >= pages);
+                Ok(first.chain(rest).collect())
+            };
+            reply.send(joined())
+        });
         found
     }
 }

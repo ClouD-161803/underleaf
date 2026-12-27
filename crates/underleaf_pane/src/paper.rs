@@ -81,9 +81,50 @@ pub struct Pdf {
 
 impl Pdf {
     pub fn sync_at(&self, page: usize) -> Option<&SyncTex> {
+        self.lazy_at(page).get()
+    }
+
+    fn lazy_at(&self, page: usize) -> &Lazy {
         match &self.early {
-            Some((pages, early)) if page < *pages => early.get(),
-            _ => self.sync.get(),
+            Some((pages, early)) if page < *pages => early,
+            _ => &self.sync,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn glimpse_pages(&self) -> Option<usize> {
+        self.early.as_ref().map(|(pages, _)| *pages)
+    }
+
+    pub fn forward(&self, source: Source<'_>, near: Option<usize>) -> Option<Spot> {
+        let pages = self.early.as_ref().map_or(0, |(pages, _)| *pages);
+        let early = self.sync_at(0).filter(|sync| pages > 0 && sync.reaches(source, pages));
+        let (sync, mine): (_, &dyn Fn(usize) -> bool) = match early {
+            Some(early) => (early, &|page| page < pages),
+            None => (self.sync.get()?, &|page| page >= pages),
+        };
+        let text = |page: usize| mine(page).then(|| self.document.text(page).wait().ok())?;
+        sync.forward(source, near, text).filter(|spot| mine(spot.page))
+    }
+
+    pub fn inverse(&self, page: usize, at: At, roots: &[PathBuf]) -> Option<Trace> {
+        let text = self.document.text(page).wait().ok()?;
+        let sync = self.lazy_at(page).clone();
+        let origin = sync.get()?.inverse(page, &text, at, roots)?;
+        Some(Trace { origin, sync })
+    }
+}
+
+pub struct Trace {
+    pub origin: Origin,
+    sync: Lazy,
+}
+
+impl Trace {
+    pub fn follow(&self, text: &str) -> Position {
+        match self.sync.get() {
+            Some(sync) => sync.track(&self.origin.path, self.origin.position, text),
+            None => self.origin.position,
         }
     }
 }
@@ -187,6 +228,8 @@ impl Paper {
                 });
                 if stale {
                     this.build(cx);
+                } else {
+                    this.wake(cx);
                 }
             })
             .ok();
@@ -207,6 +250,7 @@ impl Paper {
         cx.on_release(|this, cx| {
             this.cancel.cancel();
             this.stop_bars.cancel();
+            discard(this.standby.take(), cx);
             this.publish(&[], cx);
         })
         .detach();
@@ -214,6 +258,7 @@ impl Paper {
             this.cancel.cancel();
             this.standby = None;
             this.waking = None;
+            this.work = None;
             cx.background_executor().timer(STOP)
         })
         .detach();
@@ -338,7 +383,7 @@ impl Paper {
 
     pub fn change_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
         change(&mut self.options);
-        self.standby = None;
+        discard(self.standby.take(), cx);
         let options = self.options;
         if let Some(text) = serde_json::to_string(&options).log_err() {
             let key = options_key(self.root());
@@ -347,7 +392,11 @@ impl Paper {
                 .detach_and_log_err(cx);
         }
         for other in self.others(cx) {
-            other.update(cx, |other, _| other.options = options);
+            other.update(cx, |other, cx| {
+                other.options = options;
+                other.waking = None;
+                discard(other.standby.take(), cx);
+            });
         }
         self.build(cx);
     }
@@ -441,6 +490,7 @@ impl Paper {
         self.cancel.cancel();
         self.cancel = Cancel::default();
         self.check = None;
+        self.edited.clear();
         self.set_state(BuildState::Building, cx);
         let target = self.target.clone();
         let cancel = self.cancel.clone();
@@ -449,13 +499,20 @@ impl Paper {
         let text_box = self.pdf.as_ref().map(|pdf| pdf.text_box);
         self.waking = None;
         let fast = self.standby.take();
-        let fast = fast.filter(|_| !saved.is_empty() && self.pdf.is_some());
+        let (fast, idle) = if !saved.is_empty() && self.pdf.is_some() {
+            (fast, None)
+        } else {
+            (None, fast)
+        };
+        discard(idle, cx);
         let glimpse = fast.map(|standby| {
             let (target, cancel) = (target.clone(), cancel.clone());
             guarded(cx, move || {
                 let glimpse = shield::run(|| standby.glimpse(&saved, &cancel)).flatten();
-                let early = glimpse.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
-                Some((early, shield::run(|| target.standby(&options)).flatten()))
+                let early = glimpse.filter(|_| !cancel.cancelled());
+                let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
+                let next = (!cancel.cancelled()).then(|| shield::run(|| target.standby(&options)));
+                Some((early, next.flatten().flatten()))
             })
         });
         let build = move || {
@@ -478,7 +535,10 @@ impl Paper {
             let build = cx.background_spawn(async move { shield::run(build).flatten() });
             let result = build.await;
             this.update(cx, |this, cx| match result {
-                Some(Ok((outcome, pdf))) => this.finish(outcome, pdf, cx),
+                Some(Ok((outcome, pdf))) => {
+                    this.finish(outcome, pdf, cx);
+                    this.wake(cx);
+                }
                 failed => {
                     let fault = failed
                         .and_then(Result::err)
@@ -495,7 +555,11 @@ impl Paper {
     }
 
     fn glimpsed(&mut self, early: Option<Early>, next: Option<Standby>, cx: &mut Context<Self>) {
-        self.standby = next;
+        if self.cancel.cancelled() {
+            discard(next, cx);
+            return;
+        }
+        discard(std::mem::replace(&mut self.standby, next), cx);
         self.waking = None;
         let (Some((document, sync, pages)), Some(pdf)) = (early, &self.pdf) else {
             return;
@@ -524,12 +588,16 @@ impl Paper {
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
-        self.standby = None;
+        let held = self.standby.take();
         let (target, options) = (self.target.clone(), self.options);
-        let standby = guarded(cx, move || target.standby(&options));
+        let standby = guarded(cx, move || match held.filter(|held| !held.stale()) {
+            Some(held) => Some(held),
+            None => target.standby(&options),
+        });
         self.waking = Some(cx.spawn(async move |this, cx| {
             let standby = standby.await;
-            this.update(cx, |this, _| this.standby = standby).ok();
+            this.update(cx, |this, cx| discard(std::mem::replace(&mut this.standby, standby), cx))
+                .ok();
         }));
     }
 
@@ -598,9 +666,6 @@ impl Paper {
             self.find_bars(cx);
         }
         self.set_state(state, cx);
-        if self.standby.as_ref().is_none_or(Standby::stale) {
-            self.wake(cx);
-        }
     }
 
     fn find_bars(&mut self, cx: &mut Context<Self>) {
@@ -706,18 +771,7 @@ impl Paper {
                 position,
                 text: text.as_deref(),
             };
-            let text = |page: usize| pdf.document.text(page).wait().ok();
-            let spot = match &pdf.early {
-                Some((pages, early)) => early
-                    .get()
-                    .and_then(|sync| sync.forward(source, near, text))
-                    .filter(|spot| spot.page < *pages)
-                    .or_else(|| {
-                        let spot = pdf.sync.get()?.forward(source, near, text)?;
-                        (spot.page >= *pages).then_some(spot)
-                    }),
-                None => pdf.sync.get()?.forward(source, near, text),
-            }?;
+            let spot = pdf.forward(source, near)?;
             let text = pdf.document.text(spot.page).wait().ok()?;
             Some((spot, text, pdf.revision))
         })
@@ -731,21 +785,7 @@ impl Paper {
         receiver
     }
 
-    pub fn track(&self, origin: Origin, text: String, cx: &App) -> Task<Position> {
-        let pdf = self.pdf().cloned();
-        let known = origin.position;
-        let tracked = guarded(cx, move || {
-            let pdf = pdf?;
-            let sync = match &pdf.early {
-                Some((_, early)) => early.get(),
-                None => pdf.sync.get(),
-            };
-            Some(sync?.track(&origin.path, origin.position, &text))
-        });
-        cx.background_spawn(async move { tracked.await.unwrap_or(known) })
-    }
-
-    pub fn inverse(&self, page: usize, at: At, cx: &App) -> Task<Option<Origin>> {
+    pub fn inverse(&self, page: usize, at: At, cx: &App) -> Task<Option<Trace>> {
         let Some(pdf) = self.pdf().cloned() else {
             return Task::ready(None);
         };
@@ -756,16 +796,13 @@ impl Paper {
                 roots.extend(worktrees.map(|worktree| worktree.read(cx).abs_path().to_path_buf()));
             }
         }
-        guarded(cx, move || {
-            let text = pdf.document.text(page).wait().ok()?;
-            let mut origin = pdf.sync_at(page)?.inverse(page, &text, at, &roots)?;
-            if pdf.early.as_ref().is_some_and(|(pages, _)| page >= *pages) {
-                let saved = std::fs::read_to_string(&origin.path).ok()?;
-                let sync = pdf.sync.get()?;
-                origin.position = sync.track(&origin.path, origin.position, &saved);
-            }
-            Some(origin)
-        })
+        guarded(cx, move || pdf.inverse(page, at, &roots))
+    }
+}
+
+fn discard(standby: Option<Standby>, cx: &App) {
+    if let Some(standby) = standby {
+        cx.background_spawn(async move { drop(standby) }).detach();
     }
 }
 
