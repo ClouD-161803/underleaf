@@ -99,15 +99,12 @@ pub fn on_page(
 fn origin(pdf: &Pdf, page: usize, text: &PageText, figure: Rect) -> Option<String> {
     [true, false].into_iter().find_map(|below| {
         let glyph = caption(text, figure, below)?;
-        let origin = pdf
-            .sync
-            .as_ref()?
-            .inverse(page, text, At::Glyph(glyph), &[])?;
+        let sync = pdf.sync.as_ref()?;
+        let origin = sync.inverse(page, text, At::Glyph(glyph), &[])?;
         let source = std::fs::read(&origin.path).ok()?;
-        name(
-            &String::from_utf8_lossy(&source),
-            origin.position.line as usize,
-        )
+        let source = String::from_utf8_lossy(&source);
+        let line = sync.track(&origin.path, origin.position, &source).line;
+        name(&source, line as usize)
     })
 }
 
