@@ -615,10 +615,10 @@ impl Paper {
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
-        self.start(Vec::new(), cx);
+        self.start(Vec::new(), false, cx);
     }
 
-    fn start(&mut self, saved: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn start(&mut self, saved: Vec<PathBuf>, told: bool, cx: &mut Context<Self>) {
         let keyed = self.keyed.take();
         let flying = keyed.as_ref().is_some_and(|keyed| {
             !keyed.shown && self.preparing.as_ref().is_some_and(|(made, _)| same(made, &keyed.texts))
@@ -630,7 +630,7 @@ impl Paper {
         let pending = !clean && state.is_some_and(|state| state.is_some());
         let ready = self.prepared.as_ref().filter(|prepared| {
             let covered = prepared.texts.iter().all(|(path, _)| saved.contains(path));
-            served.is_none() && covered && !saved.is_empty() && self.on_disk(&prepared.texts, &saved, cx) == Some(true)
+            served.is_none() && covered && !saved.is_empty() && self.on_disk(&prepared.texts, if told { &saved } else { &[] }, cx) == Some(true)
         });
         let ready = ready.map(|prepared| prepared.pdf.clone());
         let matched = clean || pending || ready.is_some();
@@ -1016,7 +1016,7 @@ impl Paper {
     pub fn build_saved(&mut self, saved: &[PathBuf], cx: &mut Context<Self>) {
         let runs = self.state == BuildState::Building || !saved.is_empty();
         if self.started.is_none() || !runs || self.misses(saved) {
-            self.start(saved.to_vec(), cx);
+            self.start(saved.to_vec(), true, cx);
         }
     }
 
@@ -1099,7 +1099,7 @@ impl Paper {
                 this.check = None;
                 let edited = std::mem::take(&mut this.edited);
                 if stale && this.state != BuildState::Building {
-                    this.start(edited, cx);
+                    this.start(edited, false, cx);
                 }
             })
             .ok();
@@ -1133,7 +1133,7 @@ impl Paper {
                 self.check(cx);
             }
         } else if self.state == BuildState::Building && self.misses(&sources) {
-            self.start(sources, cx);
+            self.start(sources, false, cx);
         }
     }
 

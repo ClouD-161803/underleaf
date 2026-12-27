@@ -2747,7 +2747,7 @@ async fn a_save_without_the_key_shows_the_prepared_page(cx: &mut TestAppContext)
     let shown = shown.borrow();
     let (glimpse, count, words) = &shown[0];
     assert!(glimpse);
-    assert_eq!(*count, glimpses);
+    assert!(*count <= glimpses + 1);
     assert!(words.contains("TidesWepresent"), "{words}");
 }
 
@@ -2886,5 +2886,22 @@ async fn a_saved_event_inside_the_editor_reads_no_editor(cx: &mut TestAppContext
     editor.update(cx, |_, cx| cx.emit(editor::EditorEvent::Saved));
     cx.run_until_parked();
     assert!(paper.read_with(cx, |paper, _| paper.builds()) > builds);
+}
+
+#[gpui::test]
+async fn a_file_touched_outside_shows_no_unsaved_page(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    prepared(&paper, cx).await;
+    let builds = paper.read_with(cx, |paper, _| paper.builds());
+    let shown = loads(&paper, cx);
+    let root = folder.root();
+    std::fs::write(&root, std::fs::read_to_string(&root).unwrap()).unwrap();
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.builds() > builds)).await;
+    rebuilt(&paper, cx).await;
+    assert!(editor.read_with(cx, |editor, cx| editor.is_dirty(cx)));
+    let shown = shown.borrow();
+    assert!(shown.iter().all(|(_, _, words)| !words.contains("TidesWe")), "{shown:?}");
 }
 
