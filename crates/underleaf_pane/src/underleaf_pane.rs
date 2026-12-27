@@ -84,7 +84,8 @@ pub fn init(cx: &mut App) {
     register_serializable_item::<PdfView>(cx);
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_cursor).detach();
-    cx.on_app_quit(paper::stop_all).detach();
+    build::resume();
+    cx.on_app_quit(paper::halt).detach();
 }
 
 pub fn bind_default_keys(cx: &mut App) {
