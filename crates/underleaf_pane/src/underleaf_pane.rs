@@ -360,7 +360,7 @@ fn focus_figure(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) {
                 }
                 return;
             };
-            if active_tex(workspace, cx).as_ref() == Some(&path) {
+            if active_tex(workspace, cx).is_none_or(|active| active == path) {
                 show_paper(workspace, target, window, cx);
             }
         })
@@ -374,8 +374,11 @@ fn whole_paper(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(shown) = shown_target(workspace, cx) {
-        show_paper(workspace, build::paper(&shown.root), window, cx);
+    match shown_target(workspace, cx) {
+        Some(shown) => {
+            show_paper(workspace, build::paper(&shown.root), window, cx);
+        }
+        None => open_pdf(workspace, &OpenPdf, window, cx),
     }
 }
 

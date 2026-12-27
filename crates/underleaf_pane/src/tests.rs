@@ -1530,6 +1530,67 @@ async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_closed_pdf_opens_again_from_the_source(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (_, paper) = jump_in_the_first_build(&workspace, &source, cx);
+    end_of_build(&paper, cx).await;
+    let shown = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| shown_view(workspace, cx))
+    };
+    let close = |cx: &mut VisualTestContext| {
+        let view = shown(cx).unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.pane_for(&view).unwrap();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(view.entity_id(), false, true, window, cx)
+            });
+            workspace.activate_item(&source, true, true, window, cx);
+        });
+        rest(cx);
+        assert!(shown(cx).is_none());
+    };
+
+    close(cx);
+    cx.dispatch_action(ShowPaper);
+    wait(cx, |cx| shown(cx).is_some()).await;
+    let view = shown(cx).unwrap();
+    assert!(view.read_with(cx, |view, cx| view.paper().read(cx).target().figure.is_none()));
+
+    close(cx);
+    go_to(&source, 22, cx);
+    cx.dispatch_action(Jump);
+    wait(cx, |cx| {
+        shown(cx).is_some_and(|view| view.read_with(cx, |view, _| view.caret_text().is_some()))
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn a_figure_is_shown_when_the_focus_is_already_in_the_pdf(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, source, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, _) = jump_in_the_first_build(&workspace, &source, cx);
+    let figure = folder.root().with_file_name("figures/diagram.tex");
+    let editor = open(&workspace, &figure, cx).await;
+    rest(cx);
+    let is_figure = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.paper().read(cx).target().figure.is_some())
+    };
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.insert(" ", window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&view, true, true, window, cx)
+        });
+    });
+    assert!(!is_figure(cx));
+    wait(cx, |cx| is_figure(cx)).await;
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+}
+
+#[gpui::test]
 async fn a_build_that_cannot_start_is_tried_once(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let file = folder.cache.path().join("file");
