@@ -852,7 +852,28 @@ fn open_log(
         return;
     };
     to_front(workspace, window, cx);
-    open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);
+    let editor = open_beside(workspace, &view, log, window, cx);
+    cx.spawn_in(window, async move |_, cx| {
+        let editor = editor.await?;
+        editor.update_in(cx, |editor, window, cx| {
+            if let Some(row) = first_error(&editor.text(cx)) {
+                editor.go_to_singleton_buffer_point(Point::new(row, 0), window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn first_error(log: &str) -> Option<u32> {
+    let row = log.lines().position(|line| {
+        let mut parts = line.splitn(3, ':');
+        let file = parts.next().is_some_and(|file| !file.is_empty());
+        let number = parts
+            .next()
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+        line.starts_with('!') || file && number && parts.next().is_some()
+    })?;
+    u32::try_from(row).ok()
 }
 
 fn open_beside(

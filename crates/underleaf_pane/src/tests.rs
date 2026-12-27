@@ -619,6 +619,43 @@ async fn the_log_is_opened_beside_the_pdf(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn the_log_opens_at_the_first_error(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.insert("\\nosuchtide ", window, cx)
+    });
+    cx.dispatch_action(Recompile);
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Failed)
+    })
+    .await;
+    let log = paper.read_with(cx, |paper, _| paper.outcome().unwrap().log.clone());
+    let row = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .position(|line| line.contains("Undefined control sequence"))
+        .unwrap() as u32;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("g l");
+    wait(cx, |cx| {
+        let log = workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx));
+        log.is_some_and(|log| {
+            log.update(cx, |log, cx| {
+                let snapshot = log.display_snapshot(cx);
+                log.selections.newest::<Point>(&snapshot).head().row == row
+            })
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
 async fn cmd_s_in_the_pdf_builds_the_paper(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
