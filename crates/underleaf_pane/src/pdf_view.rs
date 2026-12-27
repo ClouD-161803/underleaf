@@ -659,6 +659,12 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub fn query(&self, cx: &App) -> Option<String> {
+        let search = self.search.as_ref().filter(|search| search.open)?;
+        Some(search.input.read(cx).text(cx))
+    }
+
+    #[cfg(test)]
     pub fn drawn_pages(&self) -> usize {
         self.shown.len()
     }
@@ -1786,7 +1792,6 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::toggle_follow))
             .on_action(cx.listener(Self::fit_text))
             .on_action(cx.listener(Self::fit_page))
-            .on_action(cx.listener(Self::open_find))
             .w_full()
             .flex_1()
             .min_h_0()
@@ -1843,6 +1848,7 @@ impl Render for PdfView {
             .with_priority(1)
         });
         v_flex()
+            .on_action(cx.listener(Self::open_find))
             .size_full()
             .child(pages)
             .children(search_bar)

@@ -1298,6 +1298,9 @@ async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
     assert_eq!(at(cx), Some(entry));
     cx.simulate_keystrokes("/");
     cx.simulate_input("x");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("y");
+    assert_eq!(view.read_with(cx, |view, cx| view.query(cx)), Some("y".into()));
     cx.simulate_keystrokes("escape 2 shift-g");
     wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
 }

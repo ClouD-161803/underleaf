@@ -95,6 +95,7 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("g l", OpenLog, Some(PDF)),
         KeyBinding::new("/", Find, Some(PDF)),
         KeyBinding::new("cmd-f", Find, Some(PDF)),
+        KeyBinding::new("cmd-f", Find, Some(FIND)),
         KeyBinding::new("enter", AcceptFind, Some(FIND)),
         KeyBinding::new("escape", CancelFind, Some(FIND)),
         KeyBinding::new("cmd-w", ToggleWindow, Some(PDF_WINDOW)),
