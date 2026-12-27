@@ -379,11 +379,13 @@ fn engine_of_the_paper() {
         ("b/main.tex", "% !TEX program = lualatex\n\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
         ("c/main.tex", "\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
         ("c/latexmkrc", "$pdf_mode = 4;\n"),
+        ("d/main.tex", "\\documentclass{journal}\n\\begin{document}\nx\n\\end{document}\n"),
+        ("d/journal.cls", "\\NeedsTeXFormat{LaTeX2e}\n\\ProvidesClass{journal}\n\\LoadClass{article}\n\\RequirePackage{iftex}\n\\ifPDFTeX\\else\\RequirePackage{fontspec}\\fi\n"),
     ]);
-    for name in ["a", "b", "c"] {
+    for (name, engine) in [("a", "LuaHBTeX"), ("b", "LuaHBTeX"), ("c", "LuaHBTeX"), ("d", "pdfTeX")] {
         let outcome = run(&folder.target(&format!("{name}/main.tex")));
         assert!(outcome.ok, "{outcome:?}");
-        assert!(std::fs::read_to_string(outcome.log).unwrap().starts_with("This is LuaHBTeX"), "{name}");
+        assert!(std::fs::read_to_string(outcome.log).unwrap().starts_with(&format!("This is {engine}")), "{name}");
     }
 }
 

@@ -187,11 +187,7 @@ fn engine(target: &Target, members: &[PathBuf]) -> u8 {
         }
     }
     let mut lua = false;
-    for path in members {
-        let extension = path.extension().unwrap_or_default();
-        if extension != "tex" && extension != "sty" && extension != "cls" {
-            continue;
-        }
+    for path in members.iter().filter(|path| path.extension().is_some_and(|extension| extension == "tex")) {
         let text = code(&read(path).unwrap_or_default());
         for command in commands(&text, &["usepackage", "RequirePackage", "documentclass"]) {
             for name in command.args.first().map(String::as_str).unwrap_or("").split(',') {
