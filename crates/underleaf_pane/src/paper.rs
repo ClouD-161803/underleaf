@@ -447,6 +447,7 @@ impl Paper {
         let options = self.options;
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
         let text_box = self.pdf.as_ref().map(|pdf| pdf.text_box);
+        self.waking = None;
         let fast = self.standby.take();
         let fast = fast.filter(|_| !saved.is_empty() && self.pdf.is_some());
         let glimpse = fast.map(|standby| {

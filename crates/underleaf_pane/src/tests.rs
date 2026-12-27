@@ -2081,11 +2081,11 @@ async fn a_save_shows_the_changed_page_before_the_exact_build(cx: &mut TestAppCo
         assert_eq!(paper.outcome().cloned(), outcome);
         assert!(paper.revision().unwrap() > revision);
     });
+    let glimpse = paper.read_with(cx, |paper, _| paper.revision().unwrap());
     assert!(words(&paper, 0, cx).contains("TidesWepresent"));
     assert_eq!(view.read_with(cx, |view, _| view.place()), place);
     wait(cx, |cx| caret(&view, cx).is_some()).await;
     assert_eq!(caret(&view, cx).unwrap().0, before.0);
-    let glimpse = paper.read_with(cx, |paper, _| paper.revision().unwrap());
     wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)).await;
     paper.read_with(cx, |paper, _| {
         assert!(!paper.shows_glimpse());
@@ -2157,7 +2157,7 @@ async fn two_quick_saves_never_show_the_first(cx: &mut TestAppContext) {
 fn engines(folder: &Folder) -> usize {
     let found = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg(folder.cache.path().canonicalize().unwrap())
+        .arg(folder.cache.path().file_name().unwrap())
         .output()
         .unwrap();
     String::from_utf8_lossy(&found.stdout).lines().count()
