@@ -1545,7 +1545,7 @@ async fn read(cx: &mut TestAppContext) -> (Folder, Entity<PdfView>, VisualTestCo
     (folder, view, window)
 }
 
-fn press_at_once(keys: &str, window: &mut Window, cx: &mut gpui::App) {
+fn press_at_once(keys: &'static str, window: &mut Window, cx: &mut gpui::App) {
     for key in keys.split(' ') {
         window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
     }
