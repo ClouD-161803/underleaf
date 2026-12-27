@@ -34,7 +34,7 @@ impl fmt::Display for Error {
             Self::Encrypted => f.write_str("This PDF is encrypted and cannot be opened."),
             Self::Page => f.write_str("The requested page does not exist in this PDF."),
             Self::Size => f.write_str("The rendered page exceeds the maximum image size."),
-            Self::Cancelled => f.write_str("The render was cancelled."),
+            Self::Cancelled => f.write_str("The render was canceled."),
         }
     }
 }
