@@ -51,10 +51,9 @@ trap 'cleanup; exit 130' INT TERM HUP
 
 is_ours() { plutil -extract UnderleafCommit raw $app/Contents/Info.plist >/dev/null 2>&1 }
 
-check_closed() {
-  [[ ! -e $app ]] || ! lsof -t -- $app/Contents/MacOS/zed >/dev/null 2>&1 ||
-    fail "Zed is running. Quit Zed and run the command again."
-}
+running() { [[ -e $app ]] && lsof -t -- $app/Contents/MacOS/zed >/dev/null 2>&1 }
+
+check_closed() { ! running || fail "Zed is running. Quit Zed and run the command again." }
 
 check_backup() {
   [[ ! -e $app || ! -e $backup ]] || is_ours ||
@@ -116,7 +115,10 @@ fi
 $root/bin/zed app $work
 print "Checking that the new Zed starts..."
 check_start $work/Zed.app
-check_closed
+if running; then
+  print "Zed is running. Quit Zed to finish the install."
+  while running; do sleep 1; done
+fi
 check_backup
 stage_folder
 mv $work/Zed.app $stage/Zed.app || fail "The new app could not be copied to $applications. $app was not changed."
