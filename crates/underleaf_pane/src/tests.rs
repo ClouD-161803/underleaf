@@ -290,7 +290,13 @@ fn a_page_is_drawn_in_the_pane() {
             .filter(|pixel| pixel.0[..3].iter().all(|channel| test(*channel)));
         found.count() as f32 / shot.pixels().len() as f32
     };
+    let save = |shot: &RgbaImage, name: &str| {
+        if let Some(folder) = std::env::var_os("UNDERLEAF_SHOTS") {
+            shot.save(Path::new(&folder).join(name)).unwrap();
+        }
+    };
     let shot = settle(&mut cx);
+    save(&shot, "dark.png");
     assert!(share(&shot, |channel| channel < 90) > 0.5);
     assert!(share(&shot, |channel| channel > 250) < 0.05);
     cx.update(|cx| {
@@ -300,9 +306,7 @@ fn a_page_is_drawn_in_the_pane() {
     })
     .unwrap();
     let shot = settle(&mut cx);
-    if let Some(path) = std::env::var_os("UNDERLEAF_SHOT") {
-        shot.save(path).unwrap();
-    }
+    save(&shot, "light.png");
     assert!(share(&shot, |channel| channel > 250) > 0.5);
     assert!(share(&shot, |channel| channel < 90) > 0.005);
 
