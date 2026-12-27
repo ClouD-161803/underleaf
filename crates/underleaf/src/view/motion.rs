@@ -373,7 +373,10 @@ pub(crate) fn ensure_caret(
     if let Some(vis) = visible_caret(viewport, source)? {
         return Ok(Some(vis));
     }
-    Ok(first_text_page(source)?.map(|p| Caret { page: p, glyph: 0 }))
+    match viewport.visible().first() {
+        Some(top) if top.page < source.page_count() => caret_near(top.page, 0, source),
+        _ => Ok(first_text_page(source)?.map(|p| Caret { page: p, glyph: 0 })),
+    }
 }
 
 pub(crate) fn glyph_center_x(pt: &PageText, glyph: usize) -> f32 {

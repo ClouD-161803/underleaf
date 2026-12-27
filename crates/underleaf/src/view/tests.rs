@@ -1347,6 +1347,21 @@ fn motions_after_a_scroll_start_in_the_window() {
 }
 
 #[test]
+fn first_motion_on_a_page_without_text_starts_after_it() {
+    let doc = multi_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.viewport_mut().scroll_to_page(1);
+    view.viewport_mut().scroll_by(0.0, 100.0);
+    let shown: Vec<usize> = view.viewport().visible().iter().map(|v| v.page).collect();
+    assert_eq!(shown, vec![1]);
+    let scroll = view.viewport().scroll().1;
+    assert_eq!(view.run(Command::Down, &doc), CommandOutcome::Done);
+    assert_eq!(view.caret().unwrap().page, 2);
+    assert!(view.viewport().scroll().1 >= scroll);
+}
+
+#[test]
 fn fit_text_reveal_does_not_shift_sideways_on_line_ends() {
     let mut lines = Vec::new();
     for i in 0..10 {
