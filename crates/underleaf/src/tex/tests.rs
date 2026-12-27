@@ -1101,6 +1101,11 @@ fn a_comment_in_an_argument_does_not_end_the_count() {
 }
 
 #[test]
+fn the_space_of_a_line_break_is_not_a_word() {
+    assert_eq!(count_words_str("One two\\\\[3pt] three\\\\*[2pt]\nfour\\\\ five\n").body, 5);
+}
+
+#[test]
 fn an_unclosed_link_on_a_long_line_is_counted() {
     for pad in ["", "a"] {
         let text = format!("\\href{{x {pad}{}\n", "\u{e9}".repeat(1000));

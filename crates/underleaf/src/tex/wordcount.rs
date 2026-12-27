@@ -697,8 +697,8 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = skip_brace_group(source, p);
                     continue;
                 }
-                if name == "hyperref" || name == "item" {
-                    i = skip_bracket_group(source, after);
+                if matches!(name, "hyperref" | "item" | "\\") {
+                    i = skip_bracket_group(source, after + usize::from(bytes.get(after) == Some(&b'*')));
                     continue;
                 }
                 i = after;
