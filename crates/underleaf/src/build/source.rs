@@ -174,7 +174,7 @@ fn step(text: &str, at: usize) -> usize {
     at + first.map_or(1, char::len_utf8) + second.map_or(0, char::len_utf8)
 }
 
-const BRACED: &[&str] = &[
+pub const BRACED: &[&str] = &[
     "iff", "ifthenelse", "ifdef", "ifundef", "ifcsdef", "ifcsundef", "ifdefmacro", "ifcsmacro", "ifdefparam",
     "ifcsparam", "ifdefprefix", "ifcsprefix", "ifdefprotected", "ifcsprotected", "ifdefltxprotect", "ifcsltxprotect",
     "ifdefempty", "ifcsempty", "ifdefvoid", "ifcsvoid", "ifdefequal", "ifcsequal", "ifdefstring", "ifcsstring",

@@ -1285,3 +1285,189 @@ fn a_missing_program_is_put_on_the_first_line() {
     assert_eq!(brief(&outcome), [("main.tex".into(), 1, Kind::Error)]);
     assert!(outcome.findings[0].message.contains("nobibtex"), "{outcome:?}");
 }
+
+fn paragraphs(count: usize) -> String {
+    let words = ["tide", "moon", "shelf", "basin", "wave", "phase", "gauge", "coast", "swell", "orbit", "flood", "ebb"];
+    let mut out = String::new();
+    for at in 0..count {
+        if at % 6 == 0 {
+            out.push_str(&format!("\\section{{Part {at}}}\n"));
+        }
+        for line in 0..7 {
+            let text: Vec<&str> = (0..14).map(|word| words[(at * 7 + line * 3 + word * 5) % words.len()]).collect();
+            out.push_str(&format!("Mark{at}x{line} {}.\n", text.join(" ")));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn long_paper(count: usize) -> String {
+    format!("\\documentclass{{article}}\n\\begin{{document}}\n{}\\end{{document}}\n", paragraphs(count))
+}
+
+fn texts(pdf: &Path) -> Vec<String> {
+    let document = crate::pdf::Document::open(pdf).unwrap();
+    (0..document.page_count())
+        .map(|page| document.text(page).wait().unwrap().glyphs.iter().map(|glyph| glyph.text.as_str()).collect())
+        .collect()
+}
+
+fn swap(folder: &Folder, name: &str, from: &str, to: &str) {
+    let text = std::fs::read_to_string(folder.path(name)).unwrap();
+    assert!(text.contains(from), "{from}");
+    folder.write(name, &text.replacen(from, to, 1));
+}
+
+fn ready(target: &Target) -> Standby {
+    let mut standby = target.standby(&Options::default()).expect("standby");
+    standby.ready();
+    standby
+}
+
+fn same_as_exact(target: &Target, glimpse: &Glimpse, word: &str) {
+    let fast = texts(&glimpse.pdf);
+    let exact = run(target);
+    assert!(exact.ok);
+    let exact = texts(exact.pdf.as_ref().unwrap());
+    assert!(glimpse.pages >= 1 && glimpse.pages <= exact.len() && glimpse.pages <= fast.len(), "{} {} {}", glimpse.pages, exact.len(), fast.len());
+    assert_eq!(fast[..glimpse.pages], exact[..glimpse.pages]);
+    let page = exact.iter().position(|text| text.replace(['-', '\u{2010}'], "").contains(word)).unwrap();
+    assert!(page < glimpse.pages, "{word} on page {} of {}", page + 1, glimpse.pages);
+    let synctex = std::fs::read_to_string(glimpse.synctex.as_ref().unwrap()).unwrap();
+    let inputs: Vec<&str> = synctex.lines().filter(|line| line.starts_with("Input:")).collect();
+    assert!(inputs.iter().all(|line| !line.contains("/feed/")), "{inputs:?}");
+    assert!(inputs.iter().any(|line| line.ends_with(&*target.root.to_string_lossy())), "{inputs:?}");
+}
+
+#[test]
+fn glimpse_after_an_edit_in_the_root() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(40))]);
+    let target = folder.target("p/main.tex");
+    let pages = texts(run(&target).pdf.as_ref().unwrap()).len();
+    assert!(pages >= 8, "{pages}");
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark12x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse");
+    assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
+    same_as_exact(&target, &glimpse, "Zebra");
+
+    let standby = ready(&target);
+    assert!(standby.point() > 3);
+    swap(&folder, "p/main.tex", "Mark12x5", "Yak");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("warm glimpse");
+    assert!(glimpse.pages < pages);
+    same_as_exact(&target, &glimpse, "Yak");
+
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark2x1", "Quail");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("cold glimpse");
+    same_as_exact(&target, &glimpse, "Quail");
+}
+
+#[test]
+fn glimpse_after_an_edit_in_a_child() {
+    let folder = Folder::testdoc("paper");
+    let target = folder.target("paper/main.tex");
+    assert!(run(&target).ok);
+    let child = "paper/sections/harmonics.tex";
+    let text = std::fs::read_to_string(folder.path(child)).unwrap();
+    let word = text.split_whitespace().find(|word| word.len() > 7 && word.chars().all(|c| c.is_ascii_lowercase())).unwrap().to_string();
+    let standby = ready(&target);
+    swap(&folder, child, &word, "Zebu");
+    let glimpse = standby.glimpse(&[folder.path(child)], &Cancel::default()).expect("glimpse");
+    same_as_exact(&target, &glimpse, "Zebu");
+
+    let standby = ready(&target);
+    assert!(standby.child());
+    swap(&folder, child, "Zebu", "Yakko");
+    let glimpse = standby.glimpse(&[folder.path(child)], &Cancel::default()).expect("warm glimpse");
+    same_as_exact(&target, &glimpse, "Yakko");
+}
+
+#[test]
+fn no_glimpse_after_a_change_the_fast_path_cannot_serve() {
+    let macros = "\\newcommand\\who{Walrus}\n";
+    let main = format!("\\documentclass{{article}}\n\\input{{macros}}\n\\begin{{document}}\n\\who\n\n{}\\end{{document}}\n", paragraphs(12));
+    let folder = Folder::with(&[("p/main.tex", &main), ("p/macros.tex", macros)]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    std::thread::sleep(Duration::from_millis(20));
+    folder.write("p/macros.tex", "\\newcommand\\who{Otter}\n");
+    assert_eq!(standby.glimpse(&[folder.path("p/macros.tex")], &Cancel::default()), None);
+
+    folder.write("p/macros.tex", macros);
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark5x2", "\\undefinedthing");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+
+    swap(&folder, "p/main.tex", "\\undefinedthing", "Mark5x2");
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "\\documentclass{article}", "\\documentclass[12pt]{article}");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+}
+
+#[test]
+fn papers_the_fast_path_does_not_serve() {
+    let folder = Folder::with(&[
+        ("a/main.tex", &long_paper(3)),
+        ("b/main.tex", "% !TEX program = lualatex\n\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n"),
+        ("c/main.tex", "\\documentclass{article}\n\\begin{document}\n\\include{part}\n\\end{document}\n"),
+        ("c/part.tex", "x\n"),
+        ("d/main.tex", PLAIN),
+    ]);
+    let a = folder.target("a/main.tex");
+    assert!(a.standby(&Options::default()).is_none());
+    assert!(run(&a).ok);
+    assert!(a.standby(&Options { draft: true, ..Options::default() }).is_none());
+    for root in ["b/main.tex", "c/main.tex"] {
+        let target = folder.target(root);
+        assert!(run(&target).ok, "{root}");
+        assert!(target.standby(&Options::default()).is_none(), "{root}");
+    }
+    folder.write("d/figures/plot.tex", "\\documentclass{standalone}\n\\begin{document}\nx\n\\end{document}\n");
+    let figure = figure(&folder.path("d/figures/plot.tex"), &folder.path("d/main.tex")).unwrap().within(&folder.path("cache"));
+    assert!(figure.build(&Options::default(), &Cancel::default()).unwrap().ok);
+    assert!(figure.standby(&Options::default()).is_none());
+}
+
+#[test]
+fn a_standby_leaves_no_engine_behind() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(8))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    assert!(!standby.stale());
+    let group = standby.group();
+    assert!(unsafe { libc::kill(-group, 0) } == 0);
+    drop(standby);
+    assert!(is_gone(group));
+
+    let standby = target.standby(&Options::default()).unwrap();
+    let group = standby.group();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    swap(&folder, "p/main.tex", "Mark3x1", "Zebra");
+    assert_eq!(standby.glimpse(&[], &cancel), None);
+    assert!(is_gone(group));
+
+    let standby = ready(&target);
+    let group = standby.group();
+    assert!(standby.glimpse(&[], &Cancel::default()).is_some());
+    assert!(is_gone(group));
+}
+
+#[test]
+fn a_standby_is_stale_after_an_exact_build_changes_what_tex_reads_back() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(8))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let standby = ready(&target);
+    assert!(!standby.stale());
+    swap(&folder, "p/main.tex", "\\section{Part 6}", "\\section{Part 6}\\label{six}See page \\pageref{six}.");
+    assert!(run(&target).ok);
+    assert!(standby.stale());
+}
