@@ -1136,3 +1136,23 @@ fn a_copy_that_failed_is_not_made_again() {
     assert!(!run(&target).ok);
     assert!(!std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
 }
+
+#[test]
+fn a_figure_beside_a_paper_built_in_place_is_a_source() {
+    let folder = Folder::with(&[
+        ("f/diagram.tex", PLAIN),
+        ("p/main.tex", "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{made}\\includegraphics{diagram.pdf}\n\\end{document}\n"),
+        ("p/latexmkrc", NEEDS_ITS_FOLDER),
+    ]);
+    let figure = run(&folder.target("f/diagram.tex")).pdf.unwrap();
+    std::fs::copy(&figure, folder.path("p/diagram.pdf")).unwrap();
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).in_place);
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
+    assert!(!target.stale());
+    let mut bytes = std::fs::read(&figure).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(folder.path("p/diagram.pdf"), bytes).unwrap();
+    assert!(target.stale());
+}

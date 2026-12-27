@@ -392,9 +392,9 @@ fn listed(place: &Place, stem: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_output(path: &Path, folder: &Path) -> bool {
+fn is_output(path: &Path, folder: &Path, stem: &str) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.parent() == Some(folder) && GENERATED.iter().any(|extension| name.ends_with(&format!(".{extension}")))
+    path.parent() == Some(folder) && GENERATED.iter().any(|extension| *name == format!("{stem}.{extension}"))
         || path.starts_with(folder) && name.ends_with(".aux")
         || path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("_minted"))
 }
@@ -619,7 +619,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         .sources
         .iter()
         .chain(root::latexmkrc(&folder).iter())
-        .filter(|path| !(in_place && is_output(path, &folder)))
+        .filter(|path| !(in_place && is_output(path, &folder, &stem)))
         .map(|path| {
             let now = stamp(path);
             let raced = now.0 >= began && !before.contains(path);
