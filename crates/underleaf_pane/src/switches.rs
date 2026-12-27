@@ -94,32 +94,37 @@ pub fn on_page(pdf: &Pdf, file: Option<&Path>, page: usize) -> Option<Vec<Switch
 }
 
 fn origin(pdf: &Pdf, page: usize, text: &PageText, figure: Rect) -> Option<String> {
-    let glyph = caption(text, figure)?;
-    let origin = pdf
-        .sync
-        .as_ref()?
-        .inverse(page, text, At::Glyph(glyph), &[])?;
-    let source = std::fs::read(&origin.path).ok()?;
-    name(
-        &String::from_utf8_lossy(&source),
-        origin.position.line as usize,
-    )
+    [true, false].into_iter().find_map(|below| {
+        let glyph = caption(text, figure, below)?;
+        let origin = pdf
+            .sync
+            .as_ref()?
+            .inverse(page, text, At::Glyph(glyph), &[])?;
+        let source = std::fs::read(&origin.path).ok()?;
+        name(
+            &String::from_utf8_lossy(&source),
+            origin.position.line as usize,
+        )
+    })
 }
 
-fn caption(text: &PageText, figure: Rect) -> Option<usize> {
-    let below = |rect: &Rect| {
+fn caption(text: &PageText, figure: Rect, below: bool) -> Option<usize> {
+    let side = |rect: &Rect| {
         let middle = (rect.y0 + rect.y1) / 2.0;
-        (rect.x1 > figure.x0 && rect.x0 < figure.x1 && middle > figure.y1).then_some(middle)
+        let gap = if below {
+            middle - figure.y1
+        } else {
+            figure.y0 - middle
+        };
+        (rect.x1 > figure.x0 && rect.x0 < figure.x1 && gap > 0.0).then_some(gap)
     };
-    let places = text.glyphs.iter().filter_map(|glyph| below(&glyph.rect));
+    let places = text.glyphs.iter().filter_map(|glyph| side(&glyph.rect));
     let first = places.min_by(f32::total_cmp)?;
-    if first - figure.y1 > CAPTION {
+    if first > CAPTION {
         return None;
     }
     let mut line: Vec<usize> = (0..text.glyphs.len())
-        .filter(|glyph| {
-            below(&text.glyphs[*glyph].rect).is_some_and(|middle| middle - first < LINE)
-        })
+        .filter(|glyph| side(&text.glyphs[*glyph].rect).is_some_and(|gap| gap - first < LINE))
         .collect();
     line.sort_by(|a, b| {
         let start = |glyph: usize| text.glyphs[glyph].rect.x0;
@@ -131,7 +136,7 @@ fn caption(text: &PageText, figure: Rect) -> Option<usize> {
 pub fn name(source: &str, line: usize) -> Option<String> {
     let lines: Vec<&str> = source
         .lines()
-        .map(|line| line.split('%').next().unwrap_or_default())
+        .map(uncommented)
         .collect();
     let here = lines.get(line)?;
     let start = lines[..=line]
@@ -150,7 +155,20 @@ pub fn name(source: &str, line: usize) -> Option<String> {
         .position(|line| line.contains("\\end{figure"))
         .map_or(lines.len(), |end| line + end + 1);
     let float = lines[start..end].join("\n");
-    only(files(&float)).or_else(|| argument(float.split_once("\\label")?.1).map(str::to_string))
+    only(files(&float)).or_else(|| {
+        let label = float.split("\\label").skip(1).find_map(argument)?;
+        Some(label.to_string())
+    })
+}
+
+fn uncommented(line: &str) -> &str {
+    let mut escaped = false;
+    let comment = line.char_indices().find(|(_, letter)| {
+        let found = *letter == '%' && !escaped;
+        escaped = *letter == '\\' && !escaped;
+        found
+    });
+    &line[..comment.map_or(line.len(), |(at, _)| at)]
 }
 
 fn only(mut files: Vec<String>) -> Option<String> {

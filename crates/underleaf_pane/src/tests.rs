@@ -408,6 +408,9 @@ fn a_figure_is_named_by_its_file_or_its_label() {
     let two = "\\includegraphics{results/loss.pdf}\n\\includegraphics{./ablation/loss.pdf}\n";
     assert_eq!(switches::name(two, 0).as_deref(), Some("results/loss"));
     assert_eq!(switches::name(two, 1).as_deref(), Some("ablation/loss"));
+    let half = "\\begin{figure}\n\\setlength{\\labelsep}{1em}\n\\includegraphics{a}\n\
+        \\includegraphics{b}\n\\caption{Half, 50\\% of it.}\\label{fig:half}\n\\end{figure}\n";
+    assert_eq!(switches::name(half, 4).as_deref(), Some("fig:half"));
 }
 
 async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
