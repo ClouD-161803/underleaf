@@ -158,7 +158,8 @@ fn space(file: &File) -> Option<i64> {
 }
 
 fn end(group: i32) {
-    if engines().iter().any(|(engine, _)| *engine == group) {
+    let engines = engines();
+    if engines.iter().any(|(engine, _)| *engine == group) {
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
 }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use db::kvp::KeyValueStore;
-use editor::Editor;
+use language::Buffer;
 use futures::channel::oneshot;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, Subscription, Task,
@@ -24,7 +24,6 @@ use underleaf::{
     view::compute_text_box,
 };
 use util::ResultExt as _;
-use workspace::item::Item as _;
 use worktree::PathChange;
 
 use crate::{
@@ -34,7 +33,7 @@ use crate::{
     pdf_view::PdfView,
     seen,
     switches::{self, Switch},
-    tex_path, text,
+    text,
 };
 
 const TEXT_PAGES: usize = 8;
@@ -181,6 +180,7 @@ struct Prepared {
 struct Keyed {
     texts: Texts,
     shown: bool,
+    saved: bool,
     _expire: Task<()>,
 }
 
@@ -209,7 +209,7 @@ pub struct Paper {
     waking: Option<Job>,
     settling: Option<Task<()>>,
     edited: Vec<PathBuf>,
-    editors: Vec<WeakEntity<Editor>>,
+    buffers: Vec<WeakEntity<Buffer>>,
     view: Option<WeakEntity<PdfView>>,
     refused: Option<Texts>,
     prepared: Option<Prepared>,
@@ -223,6 +223,8 @@ pub struct Paper {
     gate: Option<oneshot::Receiver<()>>,
     #[cfg(test)]
     waits: bool,
+    #[cfg(test)]
+    expiries: usize,
     bars: Bars,
     find_bars: Option<Task<()>>,
     stop_bars: Cancel,
@@ -338,7 +340,7 @@ impl Paper {
             waking: None,
             settling: None,
             edited: Vec::new(),
-            editors: Vec::new(),
+            buffers: Vec::new(),
             view: None,
             refused: None,
             prepared: None,
@@ -352,6 +354,8 @@ impl Paper {
             gate: None,
             #[cfg(test)]
             waits: false,
+            #[cfg(test)]
+            expiries: 0,
             bars: Bars::new(),
             find_bars: None,
             stop_bars: Cancel::default(),
@@ -464,6 +468,16 @@ impl Paper {
     #[cfg(test)]
     pub fn glimpses(&self) -> usize {
         self.glimpses
+    }
+
+    #[cfg(test)]
+    pub fn expiries(&self) -> usize {
+        self.expiries
+    }
+
+    #[cfg(test)]
+    pub fn is_keyed(&self) -> bool {
+        self.keyed.is_some()
     }
 
     #[cfg(test)]
@@ -607,24 +621,29 @@ impl Paper {
     fn start(&mut self, saved: Vec<PathBuf>, cx: &mut Context<Self>) {
         let keyed = self.keyed.take();
         let flying = keyed.as_ref().is_some_and(|keyed| {
-            !keyed.shown && self.preparing.as_ref().is_some_and(|(made, _)| *made == keyed.texts)
+            !keyed.shown && self.preparing.as_ref().is_some_and(|(made, _)| same(made, &keyed.texts))
         });
-        let served = keyed.as_ref().filter(|keyed| keyed.shown || flying);
-        let matched = !saved.is_empty() && served.is_some_and(|keyed| self.written(&keyed.texts, cx));
+        let served = keyed.as_ref().filter(|keyed| !saved.is_empty() && (keyed.shown || flying));
+        let state = served.map(|keyed| self.on_disk(&keyed.texts, &saved, cx));
+        let brings = served.is_some_and(|keyed| keyed.texts.iter().any(|(path, _)| saved.contains(path)));
+        let clean = brings && state == Some(Some(true));
+        let pending = !clean && state.is_some_and(|state| state.is_some());
         let ready = self.prepared.as_ref().filter(|prepared| {
             let covered = prepared.texts.iter().all(|(path, _)| saved.contains(path));
-            served.is_none() && covered && !saved.is_empty() && self.written(&prepared.texts, cx)
+            served.is_none() && covered && !saved.is_empty() && self.on_disk(&prepared.texts, &saved, cx) == Some(true)
         });
         let ready = ready.map(|prepared| prepared.pdf.clone());
-        let matched = matched || ready.is_some();
+        let matched = clean || pending || ready.is_some();
         if let Some(pdf) = ready {
             self.show(pdf, cx);
         }
-        let beside = flying && matched;
+        let beside = flying && (clean || pending);
         self.run(saved, matched, beside, cx);
-        if beside {
-            self.keyed = keyed.map(|keyed| Keyed { _expire: Task::ready(()), ..keyed });
-        }
+        self.keyed = match keyed {
+            Some(keyed) if clean => Some(Keyed { saved: true, _expire: Task::ready(()), ..keyed }),
+            Some(keyed) if pending => Some(keyed),
+            _ => None,
+        };
     }
 
     fn run(&mut self, saved: Vec<PathBuf>, matched: bool, beside: bool, cx: &mut Context<Self>) {
@@ -791,18 +810,20 @@ impl Paper {
         discard(std::mem::replace(&mut self.standby, next), cx);
     }
 
-    pub fn typed(&mut self, editor: WeakEntity<Editor>, view: WeakEntity<PdfView>, cx: &mut Context<Self>) {
-        self.editors.retain(|known| known.upgrade().is_some());
-        if !self.editors.iter().any(|known| known.entity_id() == editor.entity_id()) {
-            self.editors.push(editor);
+    pub fn typed(&mut self, buffer: WeakEntity<Buffer>, view: WeakEntity<PdfView>, cx: &mut Context<Self>) {
+        self.buffers.retain(|known| known.upgrade().is_some());
+        if !self.buffers.iter().any(|known| known.entity_id() == buffer.entity_id()) {
+            self.buffers.push(buffer);
         }
         self.view = Some(view);
         self.refused = None;
-        if self.state != BuildState::Building && self.keyed.take().is_some_and(|keyed| keyed.shown) {
+        let moved = self.keyed.as_ref().is_some_and(|keyed| !keyed.saved && self.on_disk(&keyed.texts, &[], cx).is_none());
+        if moved && self.keyed.take().is_some_and(|keyed| keyed.shown) {
             self.forget_early(false, cx);
         }
-        if let Some(prepared) = self.prepared.take() {
-            discard(Some(prepared), cx);
+        let stale = self.prepared.as_ref().is_some_and(|prepared| self.on_disk(&prepared.texts, &[], cx).is_none());
+        if stale {
+            discard(self.prepared.take(), cx);
             cx.emit(PaperEvent::Prepared);
         }
         self.pause = Some(cx.spawn(async move |this, cx| {
@@ -814,13 +835,13 @@ impl Paper {
     fn texts(&self, cx: &App) -> Texts {
         let folder = self.root().parent().unwrap_or(self.root());
         let mut texts: Texts = self
-            .editors
+            .buffers
             .iter()
-            .filter_map(|editor| {
-                let editor = editor.upgrade()?;
-                let editor = editor.read(cx);
-                let path = tex_path(editor, cx).filter(|path| path.starts_with(folder))?;
-                editor.is_dirty(cx).then(|| (path, editor.text(cx)))
+            .filter_map(|buffer| {
+                let buffer = buffer.upgrade()?;
+                let buffer = buffer.read(cx);
+                let path = tex_of(buffer, cx).filter(|path| path.starts_with(folder))?;
+                buffer.is_dirty().then(|| (path, buffer.text()))
             })
             .collect();
         texts.sort();
@@ -828,14 +849,18 @@ impl Paper {
         texts
     }
 
-    fn written(&self, texts: &Texts, cx: &App) -> bool {
-        let editors: Vec<_> = self.editors.iter().filter_map(WeakEntity::upgrade).collect();
-        texts.iter().all(|(path, text)| {
-            editors.iter().any(|editor| {
-                let editor = editor.read(cx);
-                tex_path(editor, cx).as_ref() == Some(path) && editor.text(cx) == *text
-            })
-        })
+    fn on_disk(&self, texts: &Texts, saved: &[PathBuf], cx: &App) -> Option<bool> {
+        let buffers: Vec<_> = self.buffers.iter().filter_map(WeakEntity::upgrade).collect();
+        let mut clean = true;
+        for (path, text) in texts {
+            let buffer = buffers.iter().find(|buffer| tex_of(buffer.read(cx), cx).as_ref() == Some(path))?;
+            let buffer = buffer.read(cx);
+            if !alike(&buffer.text(), text) {
+                return None;
+            }
+            clean &= saved.contains(path) || !buffer.is_dirty();
+        }
+        Some(clean)
     }
 
     fn resume(&mut self, cx: &mut Context<Self>) {
@@ -898,12 +923,12 @@ impl Paper {
     ) {
         self.preparing = None;
         let fresh = builds == self.builds;
-        let current = fresh && texts == self.texts(cx);
+        let current = fresh && same(&texts, &self.texts(cx));
         if current && early.is_none() {
             self.refused = Some(texts.clone());
         }
         let building = self.state == BuildState::Building;
-        let keyed = self.keyed.as_mut().filter(|keyed| keyed.texts == texts && (current || !fresh && building));
+        let keyed = self.keyed.as_mut().filter(|keyed| same(&keyed.texts, &texts) && (current || !fresh && building));
         let wanted = keyed.map(|keyed| keyed.shown = true).is_some();
         if fresh {
             self.keep(next, cx);
@@ -930,8 +955,13 @@ impl Paper {
     pub fn save_key(&mut self, saving: &[PathBuf], cx: &mut Context<Self>) {
         let texts = self.texts(cx);
         let covered = texts.iter().all(|(path, _)| saving.contains(path));
-        if texts.is_empty() || !covered || self.pdf.is_none() {
+        let repeated = self.keyed.as_ref().is_some_and(|keyed| same(&keyed.texts, &texts));
+        if texts.is_empty() || !covered || repeated || self.pdf.is_none() {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.expiries += 1;
         }
         self.pause = None;
         let expire = cx.spawn(async move |this, cx| {
@@ -943,11 +973,12 @@ impl Paper {
             })
             .ok();
         });
-        let prepared = self.prepared.as_ref().filter(|prepared| prepared.texts == texts);
+        let prepared = self.prepared.as_ref().filter(|prepared| same(&prepared.texts, &texts));
         let early = prepared.map(|prepared| prepared.pdf.clone());
         self.keyed = Some(Keyed {
             texts,
             shown: early.is_some(),
+            saved: false,
             _expire: expire,
         });
         match early {
@@ -1166,6 +1197,24 @@ fn warm((_, sync, _): &Early, cx: &App) {
     let sync = sync.clone();
     cx.background_spawn(async move { shield::run(|| sync.get().is_some()) })
         .detach();
+}
+
+fn tex_of(buffer: &Buffer, cx: &App) -> Option<PathBuf> {
+    let file = buffer.file()?;
+    let latex = file.file_name(cx).ends_with(".tex");
+    latex.then(|| Some(file.as_local()?.abs_path(cx)))?
+}
+
+fn same(one: &Texts, other: &Texts) -> bool {
+    one.len() == other.len() && one.iter().zip(other).all(|((one, this), (other, that))| one == other && alike(this, that))
+}
+
+fn alike(one: &str, other: &str) -> bool {
+    fn lines(text: &str) -> impl Iterator<Item = &str> {
+        let text = text.trim_end_matches(['\n', '\r', ' ', '\t']);
+        text.split('\n').map(|line| line.trim_end_matches([' ', '\t', '\r']))
+    }
+    lines(one).eq(lines(other))
 }
 
 fn checked(mut outcome: Outcome, found: Vec<Finding>) -> Outcome {

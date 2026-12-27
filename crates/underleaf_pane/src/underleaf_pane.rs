@@ -248,13 +248,14 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             let edited = matches!(event, EditorEvent::Edited { .. });
             let saved = matches!(event, EditorEvent::Saved);
             let moved = matches!(event, EditorEvent::SelectionsChanged { local: true });
-            if !edited && !saved && !moved {
+            let changed = matches!(event, EditorEvent::BufferEdited { .. });
+            if !edited && !saved && !moved && !changed {
                 return;
             }
             let Some(path) = tex_path(editor, cx) else {
                 return;
             };
-            if edited || saved {
+            if edited || saved || changed {
                 let workspace = editor.workspace();
                 let view = workspace
                     .as_ref()
@@ -262,19 +263,24 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                 if let Some(view) = &view {
                     let root = view.read(cx).paper().read(cx).root().to_path_buf();
                     let folder = root.parent().unwrap_or(&root);
-                    if edited {
-                        view.update(cx, |view, cx| view.edited(cx));
-                        if seen(view, cx) && path.starts_with(folder) {
+                    if changed {
+                        let buffer = editor.buffer().read(cx).as_singleton();
+                        if let Some(buffer) = buffer.filter(|_| path.starts_with(folder)) {
                             let paper = view.read(cx).paper().clone();
-                            let (editor, shown) = (this.downgrade(), view.downgrade());
-                            paper.update(cx, |paper, cx| paper.typed(editor, shown, cx));
+                            let (buffer, shown) = (buffer.downgrade(), view.downgrade());
+                            paper.update(cx, |paper, cx| paper.typed(buffer, shown, cx));
                         }
+                    } else if edited {
+                        view.update(cx, |view, cx| view.edited(cx));
                     } else if path.starts_with(folder) {
                         let paper = view.read(cx).paper().clone();
                         let saved = [path.clone()];
                         paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
                         count_fixes(path.clone(), view.downgrade(), cx);
                     }
+                }
+                if changed {
+                    return;
                 }
                 let first = view.is_some_and(|view| {
                     view.update(cx, |view, _| {
