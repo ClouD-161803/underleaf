@@ -1054,6 +1054,39 @@ async fn a_click_that_shakes_does_not_select(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn enter_starts_from_the_caret_in_the_window(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("g g");
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+    let height = view.read_with(cx, |view, _| {
+        let page = view.viewport().page_rect(0).unwrap();
+        page.y1 - page.y0
+    });
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-height - 100.0))),
+        ..Default::default()
+    });
+    let page = view.read_with(cx, |view, _| view.place().page);
+    assert!(page > 0);
+    wait(cx, |cx| {
+        cx.dispatch_action(Jump);
+        view.read_with(cx, |view, _| view.current_page()) == Some(page)
+    })
+    .await;
+}
+
+#[gpui::test]
 async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;

@@ -1437,8 +1437,13 @@ impl PdfView {
     }
 
     fn jump(&mut self, _: &Jump, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(caret) = self.view.caret() else {
-            return;
+        let caret = match self.guard(cx, |this, _| this.view.settle_caret(&this.texts)) {
+            Some(Ok(Some(caret))) => caret,
+            Some(Err(page)) => {
+                self.request_text(page, cx);
+                return;
+            }
+            _ => return,
         };
         let known = self.texts.pages.get(caret.page).and_then(Option::as_ref);
         let at = match known {
