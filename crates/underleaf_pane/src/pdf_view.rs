@@ -646,6 +646,11 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub fn drawn_pages(&self) -> usize {
+        self.shown.len()
+    }
+
+    #[cfg(test)]
     pub fn drawn_scale(&self, page: usize) -> Option<f32> {
         [true, false]
             .into_iter()
@@ -845,10 +850,14 @@ impl PdfView {
         cx.notify();
     }
 
-    fn switch_theme(&mut self, from: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_flip(window);
+    fn switch_theme(&mut self, from: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
+        let old = match self.flip.take() {
+            Some(flip) => std::mem::replace(&mut self.shown, flip.old),
+            None => std::mem::take(&mut self.shown),
+        };
+        self.failed.clear();
         self.flip = Some(Flip {
-            old: std::mem::take(&mut self.shown),
+            old,
             theme: self.theme(cx),
             around: surround(self.paper.read(cx).is_dark(cx), cx),
             from,

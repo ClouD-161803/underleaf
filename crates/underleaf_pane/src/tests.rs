@@ -309,6 +309,21 @@ fn a_page_is_drawn_in_the_pane() {
     save(&shot, "light.png");
     assert!(share(&shot, |channel| channel > 250) > 0.5);
     assert!(share(&shot, |channel| channel < 90) > 0.005);
+    let drawn = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| window.read_with(cx, |view, _| view.drawn_pages()))
+            .unwrap()
+    };
+    let before = drawn(&mut cx);
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx);
+            view.toggle_dark(&ToggleDarkMode, window, cx);
+        })
+    })
+    .unwrap();
+    assert_eq!(drawn(&mut cx), before);
+    let shot = settle(&mut cx);
+    assert!(share(&shot, |channel| channel > 250) > 0.5);
 
     let pages = cx.update(|cx| paper.read(cx).pdf().unwrap().document.page_count());
     let mut names = Vec::new();
