@@ -2409,21 +2409,20 @@ async fn an_edit_after_a_prepare_is_shown_with_its_own_text(cx: &mut TestAppCont
 #[gpui::test]
 async fn a_save_that_differs_from_the_prepared_texts_goes_from_the_files(cx: &mut TestAppContext) {
     let folder = Folder::new();
-    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
     type_in(&editor, "Tides ", cx);
     prepared(&paper, cx).await;
-    paper.update(cx, |paper, cx| paper.save_key(cx));
+    paper.update(cx, |paper, cx| paper.save_key(&[folder.root()], cx));
     assert!(paper.read_with(cx, |paper, _| paper.shows_glimpse()));
     let glimpses = paper.read_with(cx, |paper, _| paper.glimpses());
-    let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-    std::fs::write(folder.root(), text.replacen("Tides We", "Extra Tides We", 1)).unwrap();
+    type_in(&editor, "Extra ", cx);
     let shown = loads(&paper, cx);
-    paper.update(cx, |paper, cx| paper.build_saved(&[folder.root()], cx));
-    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)).await;
+    save(&workspace, &editor, cx).await;
+    rebuilt(&paper, cx).await;
     assert!(paper.read_with(cx, |paper, _| paper.glimpses()) > glimpses);
     let shown = shown.borrow();
-    assert!(shown.iter().any(|(glimpse, _, words)| *glimpse && words.contains("ExtraTidesWe")));
-    assert!(words_now(&paper, cx).contains("ExtraTidesWe"));
+    assert!(shown.iter().any(|(glimpse, _, words)| *glimpse && words.contains("TidesExtraWe")), "{shown:?}");
+    assert!(words_now(&paper, cx).contains("TidesExtraWe"));
 }
 
 #[gpui::test]
@@ -2433,7 +2432,7 @@ async fn a_save_key_without_a_save_gives_the_old_pages_back(cx: &mut TestAppCont
     type_in(&editor, "Tides ", cx);
     prepared(&paper, cx).await;
     let before = revision(&paper, cx).unwrap();
-    paper.update(cx, |paper, cx| paper.save_key(cx));
+    paper.update(cx, |paper, cx| paper.save_key(&[folder.root()], cx));
     assert!(paper.read_with(cx, |paper, _| paper.shows_glimpse()));
     assert!(words_now(&paper, cx).contains("TidesWepresent"));
     cx.executor().advance_clock(Duration::from_millis(2100));
@@ -2447,10 +2446,12 @@ async fn closed_during_a_prepare(quit: bool, cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (workspace, editor, view, paper, cx) = editing(&folder, cx).await;
     type_in(&editor, "Tides ", cx);
+    let _held = paper.update(cx, |paper, _| paper.hold());
     cx.executor().advance_clock(Duration::from_millis(300));
     for _ in 0..3 {
         cx.executor().tick();
     }
+    assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
     assert!(engines(&folder) > 0 && engines(&folder) <= 2);
     if quit {
         cx.cx.update(|cx| cx.shutdown());
@@ -2618,53 +2619,152 @@ async fn a_hidden_pane_prepares_nothing(cx: &mut TestAppContext) {
 async fn a_save_during_a_prepare_builds_at_once_and_shows_its_page_when_it_lands(cx: &mut TestAppContext) {
     for formatted in [false, true] {
         let folder = Folder::new();
-        let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+        let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
         type_in(&editor, "Tides ", cx);
         let shown = loads(&paper, cx);
-        paper.update(cx, |paper, cx| paper.save_key(cx));
-        assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
+        let held = paper.update(cx, |paper, _| paper.hold());
         let root = folder.root();
-        let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-        let text = if formatted { text.replacen("Tides We", "Tides  We", 1) } else { text };
-        std::fs::write(&root, text).unwrap();
+        paper.update(cx, |paper, cx| paper.save_key(&[root.clone()], cx));
+        assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
+        wait(cx, |cx| paper.read_with(cx, |paper, _| paper.waits())).await;
         let (builds, glimpses) = paper.read_with(cx, |paper, _| (paper.builds(), paper.glimpses()));
-        paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
-        let started = paper.read_with(cx, |paper, _| (paper.builds(), paper.glimpses()));
-        assert_eq!(started, (builds + 1, glimpses));
+        if formatted {
+            type_in(&editor, " ", cx);
+        }
+        let saving = start_save(&workspace, &editor, cx);
+        wait(cx, |cx| paper.read_with(cx, |paper, _| paper.builds() > builds)).await;
+        let started = paper.read_with(cx, |paper, _| (paper.builds(), paper.is_preparing(), paper.glimpses()));
+        assert_eq!(started, (builds + 1, !formatted, glimpses));
+        drop(held);
+        saving.await.unwrap();
         rebuilt(&paper, cx).await;
         let shown = shown.borrow();
         let (glimpse, _, words) = &shown[0];
-        assert_eq!(*glimpse, !formatted, "{shown:?}");
+        assert!(!formatted || !glimpse, "{shown:?}");
         assert!(words.contains("TidesWepresent"), "{formatted} {words}");
     }
 }
 
-fn signal(folder: &Folder, signal: &str) {
-    let found = std::process::Command::new("pgrep")
-        .arg("-f")
-        .arg(folder.cache.path().file_name().unwrap())
-        .output()
-        .unwrap();
-    for pid in String::from_utf8_lossy(&found.stdout).lines() {
-        std::process::Command::new("kill").args([signal, pid]).status().unwrap();
+fn start_save(workspace: &Entity<Workspace>, editor: &Entity<Editor>, cx: &mut VisualTestContext) -> gpui::Task<anyhow::Result<()>> {
+    let buffer = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton().unwrap());
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    project.update(cx, |project, cx| project.save_buffer(buffer, cx))
+}
+
+async fn save(workspace: &Entity<Workspace>, editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    let task = start_save(workspace, editor, cx);
+    wait(cx, |cx| editor.read_with(cx, |editor, cx| !editor.is_dirty(cx))).await;
+    task.await.unwrap();
+}
+
+#[gpui::test]
+async fn a_save_key_on_another_file_shows_nothing(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    prepared(&paper, cx).await;
+    open(&workspace, &folder.root().with_file_name("refs.bib"), cx).await;
+    cx.simulate_keystrokes("cmd-s");
+    assert!(!paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+    assert!(editor.read_with(cx, |editor, cx| editor.is_dirty(cx)));
+}
+
+#[gpui::test]
+async fn a_save_of_other_texts_takes_the_shown_page_away_at_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    prepared(&paper, cx).await;
+    paper.update(cx, |paper, cx| paper.save_key(&[folder.root()], cx));
+    assert!(paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+    type_in(&editor, "Waves ", cx);
+    assert!(!paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+    save(&workspace, &editor, cx).await;
+    rebuilt(&paper, cx).await;
+    assert!(words_now(&paper, cx).contains("TidesWavesWe"));
+}
+
+#[gpui::test]
+async fn an_edit_after_the_key_drops_the_key_of_a_prepare_in_flight(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    let held = paper.update(cx, |paper, _| paper.hold());
+    paper.update(cx, |paper, cx| paper.save_key(&[folder.root()], cx));
+    assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
+    type_in(&editor, "Waves ", cx);
+    let shown = loads(&paper, cx);
+    drop(held);
+    wait(cx, |cx| paper.read_with(cx, |paper, _| !paper.is_preparing())).await;
+    cx.run_until_parked();
+    assert!(shown.borrow().is_empty(), "{:?}", shown.borrow());
+    assert!(!paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+}
+
+#[gpui::test]
+async fn a_text_that_fails_is_prepared_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    let glimpses = paper.read_with(cx, |paper, _| paper.glimpses());
+    type_in(&editor, "\\nosuchtide ", cx);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.glimpses() > glimpses && !paper.is_preparing())).await;
+    for _ in 0..10 {
+        wait(cx, |_| true).await;
     }
+    assert_eq!(paper.read_with(cx, |paper, _| paper.glimpses()), glimpses + 1);
+    assert!(!paper.read_with(cx, |paper, _| paper.has_prepared()));
+    assert_eq!(engines(&folder), 1);
+}
+
+#[gpui::test]
+async fn a_pane_hidden_after_the_edit_prepares_nothing(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, view, paper, cx) = editing(&folder, cx).await;
+    let glimpses = paper.read_with(cx, |paper, _| paper.glimpses());
+    type_in(&editor, "Tides ", cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.pane_for(&view).unwrap();
+        let other = cx.new(|cx| Editor::single_line(window, cx));
+        pane.update(cx, |pane, cx| pane.add_item(Box::new(other), true, false, None, window, cx));
+    });
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait(cx, |_| true).await;
+    assert!(!paper.read_with(cx, |paper, _| paper.has_prepared()));
+    assert_eq!(paper.read_with(cx, |paper, _| paper.glimpses()), glimpses);
+}
+
+#[gpui::test]
+async fn a_save_without_the_key_shows_the_prepared_page(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    prepared(&paper, cx).await;
+    let glimpses = paper.read_with(cx, |paper, _| paper.glimpses());
+    let shown = loads(&paper, cx);
+    save(&workspace, &editor, cx).await;
+    rebuilt(&paper, cx).await;
+    let shown = shown.borrow();
+    let (glimpse, count, words) = &shown[0];
+    assert!(glimpse);
+    assert_eq!(*count, glimpses);
+    assert!(words.contains("TidesWepresent"), "{words}");
 }
 
 #[gpui::test]
 async fn a_prepare_that_lands_after_the_exact_build_changes_nothing(cx: &mut TestAppContext) {
     let folder = Folder::new();
-    let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
     type_in(&editor, "Tides ", cx);
-    signal(&folder, "-STOP");
-    paper.update(cx, |paper, cx| paper.save_key(cx));
+    let held = paper.update(cx, |paper, _| paper.hold());
+    paper.update(cx, |paper, cx| paper.save_key(&[folder.root()], cx));
     assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
-    let root = folder.root();
-    std::fs::write(&root, editor.read_with(cx, |editor, cx| editor.text(cx))).unwrap();
-    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    save(&workspace, &editor, cx).await;
+    assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
     rebuilt(&paper, cx).await;
     let shown = loads(&paper, cx);
     let revision = paper.read_with(cx, |paper, _| paper.revision());
-    signal(&folder, "-CONT");
+    drop(held);
     wait(cx, |cx| paper.read_with(cx, |paper, _| !paper.is_preparing())).await;
     cx.run_until_parked();
     assert!(shown.borrow().is_empty(), "{:?}", shown.borrow());

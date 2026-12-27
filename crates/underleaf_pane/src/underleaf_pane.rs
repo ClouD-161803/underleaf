@@ -11,6 +11,7 @@ mod tests;
 mod text;
 
 use std::{
+    any::Any,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +22,7 @@ use editor::{
     SelectionEffects, ToPoint as _,
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
+    App, AppContext as _, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _, KeyBinding,
     KeystrokeEvent, Task, TaskExt as _, WeakEntity, Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
@@ -34,7 +35,7 @@ use underleaf::{
 };
 use util::ResultExt as _;
 use workspace::{
-    MultiWorkspace, Pane, SplitDirection, Toast, Workspace,
+    MultiWorkspace, Pane, SaveIntent, SplitDirection, Toast, Workspace,
     item::{Item as _, SaveOptions},
     notifications::NotificationId,
     register_serializable_item,
@@ -93,19 +94,70 @@ fn watch_saves(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let Some(action) = event.action.as_ref().map(|action| action.as_any()) else {
         return;
     };
-    let saves = action.is::<workspace::Save>()
-        || action.is::<workspace::SaveAll>()
-        || action.is::<workspace::FormatAndSave>()
-        || action.is::<workspace::SaveWithoutFormat>()
-        || action.is::<Recompile>();
-    let Some(Some(root)) = saves.then(|| window.root::<MultiWorkspace>()).flatten() else {
+    let workspace = match window.root::<MultiWorkspace>().flatten() {
+        Some(root) => Some(root.read(cx).workspace().clone()),
+        None => pdf_window::workspace_of(window, cx),
+    };
+    let Some(workspace) = workspace else {
         return;
     };
-    let workspace = root.read(cx).workspace().read(cx);
-    if let Some(view) = shown_view(workspace, cx) {
-        let paper = view.read(cx).paper().clone();
-        paper.update(cx, |paper, cx| paper.save_key(cx));
+    let main = window.root::<MultiWorkspace>().flatten().is_some();
+    if main && workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx)) {
+        return;
     }
+    let workspace = workspace.read(cx);
+    let Some(view) = shown_view(workspace, cx) else {
+        return;
+    };
+    let paper = view.read(cx).paper().clone();
+    if let Some(saving) = saving(action, workspace, &paper, cx) {
+        paper.update(cx, |paper, cx| paper.save_key(&saving, cx));
+    }
+}
+
+fn saving(action: &dyn Any, workspace: &Workspace, paper: &Entity<Paper>, cx: &App) -> Option<Vec<PathBuf>> {
+    let plain = |intent: &Option<SaveIntent>| {
+        !matches!(intent, Some(SaveIntent::SaveAs | SaveIntent::Close | SaveIntent::Overwrite | SaveIntent::Skip))
+    };
+    let active = || workspace.active_item_as::<Editor>(cx).into_iter().collect::<Vec<_>>();
+    let editors = if let Some(save) = action.downcast_ref::<workspace::Save>() {
+        plain(&save.save_intent).then(active)?
+    } else if action.is::<workspace::FormatAndSave>() || action.is::<workspace::SaveWithoutFormat>() {
+        active()
+    } else if let Some(save) = action.downcast_ref::<workspace::SaveAll>() {
+        plain(&save.save_intent).then(|| workspace.items_of_type::<Editor>(cx).collect())?
+    } else if action.is::<Recompile>() {
+        let root = paper.read(cx).root();
+        let folder = root.parent().unwrap_or(root);
+        let inside = |editor: &Entity<Editor>| file_path(editor.read(cx), cx).is_some_and(|path| path.starts_with(folder));
+        workspace.items_of_type::<Editor>(cx).filter(inside).collect()
+    } else {
+        return None;
+    };
+    Some(editors.iter().filter_map(|editor| writable(editor.read(cx), cx)).collect())
+}
+
+fn writable(editor: &Editor, cx: &App) -> Option<PathBuf> {
+    let buffer = editor.buffer().read(cx).as_singleton()?;
+    let buffer = buffer.read(cx);
+    let file = buffer.file()?;
+    let free = !buffer.has_conflict() && !file.disk_state().is_deleted();
+    free.then(|| Some(file.as_local()?.abs_path(cx)))?
+}
+
+fn seen(view: &Entity<PdfView>, cx: &App) -> bool {
+    let Some(workspace) = view.read(cx).workspace().upgrade() else {
+        return true;
+    };
+    let workspace = workspace.read(cx);
+    let Some(pane) = workspace.pane_for(view) else {
+        return true;
+    };
+    let shown = |id: EntityId| id == view.entity_id() || id == pane.entity_id();
+    let zoomed = workspace.zoomed_item().and_then(|zoomed| zoomed.upgrade());
+    let zoomed = zoomed.is_some_and(|zoomed| !shown(zoomed.entity_id()));
+    let active = pane.read(cx).active_item().is_none_or(|item| item.item_id() == view.entity_id());
+    active && !zoomed
 }
 
 pub fn bind_default_keys(cx: &mut App) {
@@ -212,13 +264,10 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                     let folder = root.parent().unwrap_or(&root);
                     if edited {
                         view.update(cx, |view, cx| view.edited(cx));
-                        let pane = workspace.and_then(|workspace| workspace.read(cx).pane_for(view));
-                        let active = pane.and_then(|pane| pane.read(cx).active_item());
-                        let seen = active.is_none_or(|item| item.item_id() == view.entity_id());
-                        if seen && path.starts_with(folder) {
+                        if seen(view, cx) && path.starts_with(folder) {
                             let paper = view.read(cx).paper().clone();
-                            let editor = this.downgrade();
-                            paper.update(cx, |paper, cx| paper.typed(editor, path.clone(), cx));
+                            let (editor, shown) = (this.downgrade(), view.downgrade());
+                            paper.update(cx, |paper, cx| paper.typed(editor, shown, cx));
                         }
                     } else if path.starts_with(folder) {
                         let paper = view.read(cx).paper().clone();

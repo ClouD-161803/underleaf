@@ -269,6 +269,7 @@ impl PdfView {
         this.attach(cx);
         cx.on_release(|this, cx| {
             this.keep(cx).detach();
+            this.drop_ahead(cx);
             this.detach(cx);
         })
         .detach();
@@ -346,10 +347,15 @@ impl PdfView {
         shield::run(|| self.view.viewport().place()).unwrap_or_default()
     }
 
+    pub fn workspace(&self) -> &WeakEntity<Workspace> {
+        &self.workspace
+    }
+
     pub fn set_paper(&mut self, paper: Entity<Paper>, window: &mut Window, cx: &mut Context<Self>) {
         if self.paper == paper {
             return;
         }
+        self.drop_ahead(cx);
         if self.view.viewport().page_count() > 0 {
             let key = self.paper.read(cx).key();
             keep_place(&key, self.place(), cx).detach();
@@ -843,9 +849,8 @@ impl PdfView {
                     .ok();
             }
             PaperEvent::Prepared => self.draw_ahead(cx),
-            PaperEvent::StateChanged
-            | PaperEvent::BarsChanged
-            | PaperEvent::LookChanged => {}
+            PaperEvent::LookChanged => self.drop_ahead(cx),
+            PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
         }
         cx.notify();
     }
@@ -908,7 +913,7 @@ impl PdfView {
         self.ahead = Some(ahead);
     }
 
-    fn drop_ahead(&mut self, cx: &mut Context<Self>) {
+    fn drop_ahead(&mut self, cx: &mut App) {
         let Some(ahead) = self.ahead.take() else {
             return;
         };
@@ -924,9 +929,27 @@ impl PdfView {
         if self.ahead.as_ref().is_some_and(|ahead| ahead.revision != revision) {
             self.drop_ahead(cx);
         }
-        let Some(ahead) = self.ahead.take() else {
+        let Some(mut ahead) = self.ahead.take() else {
             return;
         };
+        let theme = self.theme(cx);
+        let stale: Vec<_> = ahead
+            .images
+            .iter()
+            .filter(|(slot, shown)| {
+                let now = self.shown.get(slot).map(|now| &now.want);
+                let want = &shown.want;
+                !now.is_some_and(|now| now.scale == want.scale && now.clip == want.clip && now.theme == want.theme)
+                    || want.theme != theme
+            })
+            .map(|(slot, _)| *slot)
+            .collect();
+        let mut dropped = Ahead { revision: ahead.revision, images: HashMap::new(), tasks: HashMap::new() };
+        for slot in stale {
+            dropped.images.extend(ahead.images.remove_entry(&slot));
+        }
+        self.ahead = Some(dropped);
+        self.drop_ahead(cx);
         for (slot, shown) in ahead.images {
             self.rendering.remove(&slot);
             self.failed.remove(&slot);
@@ -1068,6 +1091,7 @@ impl PdfView {
     }
 
     fn switch_theme(&mut self, from: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
+        self.drop_ahead(cx);
         let old = match self.flip.take() {
             Some(flip) => std::mem::replace(&mut self.shown, flip.old),
             None => std::mem::take(&mut self.shown),
