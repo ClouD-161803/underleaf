@@ -1101,6 +1101,23 @@ fn a_comment_in_an_argument_does_not_end_the_count() {
 }
 
 #[test]
+fn every_form_of_input_is_counted() {
+    let folder = TempDir::new("forms");
+    let files = [
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input sec\n\\subfile{part}\n\\import{d/}{sub}\n\\end{document}\n"),
+        ("sec.tex", "one two three\n"),
+        ("part.tex", "four five\n"),
+        ("d/sub.tex", "a b c d e f g\n"),
+    ];
+    for (name, text) in files {
+        std::fs::create_dir_all(folder.path().join(name).parent().unwrap()).unwrap();
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
+    let words = count_words(&folder.path().join("main.tex")).unwrap();
+    assert_eq!((words.body, words.files.len()), (12, 4));
+}
+
+#[test]
 fn the_space_of_a_line_break_is_not_a_word() {
     assert_eq!(count_words_str("One two\\\\[3pt] three\\\\*[2pt]\nfour\\\\ five\n").body, 5);
 }
