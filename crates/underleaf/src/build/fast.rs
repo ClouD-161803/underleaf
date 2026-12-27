@@ -98,6 +98,8 @@ struct Edit {
 struct Engine {
     program: PathBuf,
     args: Vec<String>,
+    #[serde(default)]
+    seconds: f32,
 }
 
 struct Process {
@@ -128,14 +130,38 @@ fn exited(pid: u32) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) };
-    result != 0 || info.si_signo != 0
+    result != 0 || [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED].contains(&info.si_code)
 }
 
-fn cpu(pid: u32) -> Option<u64> {
+fn cpu(pid: u32) -> Option<(u64, bool)> {
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
     let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size) };
-    (read == size).then_some(info.pti_total_user + info.pti_total_system)
+    (read == size).then_some((info.pti_total_user + info.pti_total_system, info.pti_numrunning > 0))
+}
+
+fn space(file: &File) -> Option<i64> {
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return None;
+    }
+    let change = libc::kevent { ident: file.as_raw_fd() as usize, filter: libc::EVFILT_WRITE, flags: libc::EV_ADD, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let count = unsafe { libc::kevent(queue, &change, 1, &mut event, 1, &zero) };
+    unsafe { libc::close(queue) };
+    match count {
+        0 => Some(0),
+        1 if event.flags & libc::EV_ERROR == 0 => Some(event.data as i64),
+        _ => None,
+    }
+}
+
+fn end(group: i32) {
+    let engines = engines();
+    if engines.iter().any(|(engine, _)| *engine == group) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
 }
 
 #[derive(Clone)]
@@ -179,6 +205,7 @@ impl Drop for Process {
 
 struct Pipes {
     root: File,
+    room: i64,
     child: Option<File>,
 }
 
@@ -307,7 +334,7 @@ fn engine_of(transcript: &str, source: &str, work: &Path, path: &OsString) -> Op
             continue;
         }
         let program = std::env::split_paths(path).map(|folder| folder.join(program)).find(|path| path.is_file())?;
-        found = Some(Engine { program, args });
+        found = Some(Engine { program, args, seconds: 0.0 });
     }
     found
 }
@@ -327,7 +354,7 @@ fn engine_of_log(log: &str, path: &OsString) -> Option<Engine> {
         }
     }
     let program = std::env::split_paths(path).map(|folder| folder.join("pdflatex")).find(|path| path.is_file())?;
-    Some(Engine { program, args })
+    Some(Engine { program, args, seconds: 0.0 })
 }
 
 fn reads_of(fls: &str, folder: &Path) -> Vec<PathBuf> {
@@ -378,6 +405,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
     let transcript = read(&home.join(format!("{stem}.txt"))).unwrap_or_default();
     let engine = match engine_of(&transcript, &source, &work, &path) {
         Some(engine) => {
+            let engine = Engine { seconds: state.outcome.seconds, ..engine };
             let _ = std::fs::write(&saved, serde_json::to_vec(&engine).ok()?);
             engine
         }
@@ -391,6 +419,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
             return None;
         }
     };
+    let seconds = engine.seconds.max(state.outcome.seconds);
     let mut args = engine.args;
     if !confined() {
         if args.iter().any(|arg| arg == "-shell-escape" || arg == "--shell-escape") {
@@ -412,7 +441,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
         synctex,
         frozen,
         named,
-        patience: Duration::from_secs_f32((2.0 * state.outcome.seconds).max(3.0)).min(LIMIT),
+        patience: Duration::from_secs_f32((2.0 * seconds).max(3.0)).min(LIMIT),
         reads,
         lock: home.join("lock"),
     })
@@ -665,15 +694,17 @@ fn rewritten(line: &[u8], fifo: &Path) -> Vec<u8> {
     format!("\\input{{{}}}{ending}", fifo.display()).into_bytes()
 }
 
-fn open(path: &Path, watch: &Watch) -> Option<File> {
-    let mut last = (cpu(watch.pid), Instant::now());
+fn open(path: &Path, watch: &Watch, root: Option<(&File, i64)>) -> Option<File> {
+    let mut last = (None, Instant::now());
     loop {
         match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => return Some(file),
             Err(error) if error.raw_os_error() == Some(libc::ENXIO) && watch.go() => {
                 let now = cpu(watch.pid);
-                if now != last.0 {
-                    last = (now, Instant::now());
+                let waits = now.is_some_and(|(_, running)| !running) && root.is_some_and(|(root, room)| space(root) == Some(room));
+                let time = now.map(|(time, _)| time);
+                if !waits || time != last.0 {
+                    last = (time, Instant::now());
                 } else if last.1.elapsed() > IDLE {
                     return None;
                 }
@@ -926,7 +957,10 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
         std::thread::Builder::new()
             .name("underleaf-standby".into())
             .spawn(move || {
-                let pipes = prefix(&plan, &fifos, &watch)?;
+                let Some(pipes) = prefix(&plan, &fifos, &watch) else {
+                    end(watch.pid as i32);
+                    return None;
+                };
                 Some(Fed { pipes, pages: if layout { pages_of(&synctex) } else { Pages::new() } })
             })
             .ok()?
@@ -943,16 +977,17 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
 }
 
 fn prefix(plan: &Plan, fifos: &[(PathBuf, PathBuf)], watch: &Watch) -> Option<Pipes> {
-    let mut root = open(&fifos[0].0, watch)?;
+    let mut root = open(&fifos[0].0, watch, None)?;
+    let room = space(&root)?;
     let Some(inner) = &plan.child else {
         write(&mut root, part(&plan.root, 0, plan.point), watch)?;
-        return Some(Pipes { root, child: None });
+        return Some(Pipes { root, room, child: None });
     };
     write(&mut root, part(&plan.root, 0, inner.at), watch)?;
     send(&mut root, &rewritten(&plan.root[inner.at], &fifos[1].0), watch)?;
-    let mut child = open(&fifos[1].0, watch)?;
+    let mut child = open(&fifos[1].0, watch, Some((&root, room)))?;
     write(&mut child, part(&inner.lines, 0, plan.point), watch)?;
-    Some(Pipes { root, child: Some(child) })
+    Some(Pipes { root, room, child: Some(child) })
 }
 
 fn first_change(old: &[Vec<u8>], new: &[Vec<u8>]) -> Option<usize> {
@@ -1119,19 +1154,19 @@ struct Extra {
     lines: Lines,
 }
 
-fn feed_root(root: &mut File, lines: &[Vec<u8>], from: usize, to: usize, extras: &[Extra], running: &mut Running, watch: &Watch) -> Option<()> {
+fn feed_root(pipes: &mut Pipes, lines: &[Vec<u8>], from: usize, to: usize, extras: &[Extra], running: &mut Running, watch: &Watch) -> Option<()> {
     let mut at = from;
     for extra in extras.iter().filter(|extra| extra.at >= from && extra.at < to) {
-        write(root, part(lines, at, extra.at), watch)?;
+        write(&mut pipes.root, part(lines, at, extra.at), watch)?;
         let fifo = running.folder.join("feed").join(format!("extra-{}.tex", extra.at));
         mkfifo(&fifo)?;
         running.fifos.push((fifo.clone(), extra.path.clone()));
-        send(root, &rewritten(&lines[extra.at], &fifo), watch)?;
-        let mut file = open(&fifo, watch)?;
+        send(&mut pipes.root, &rewritten(&lines[extra.at], &fifo), watch)?;
+        let mut file = open(&fifo, watch, Some((&pipes.root, pipes.room)))?;
         write(&mut file, &extra.lines, watch)?;
         at = extra.at + 1;
     }
-    write(root, part(lines, at, to), watch)
+    write(&mut pipes.root, part(lines, at, to), watch)
 }
 
 fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) -> Option<Glimpse> {
@@ -1153,14 +1188,14 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
             } else {
                 write(&mut child, part(lines, plan.point, lines.len()), &watch)?;
                 drop(child);
-                feed_root(&mut pipes.root, &now.root, inner.at + 1, root_end, extras, running, &watch)?;
+                feed_root(&mut pipes, &now.root, inner.at + 1, root_end, extras, running, &watch)?;
                 send(&mut pipes.root, &ending, &watch)?;
                 drop(pipes.root);
                 Some(())
             }
         }
         (None, _, _) => {
-            feed_root(&mut pipes.root, &now.root, plan.point, root_end, extras, running, &watch)?;
+            feed_root(&mut pipes, &now.root, plan.point, root_end, extras, running, &watch)?;
             send(&mut pipes.root, &ending, &watch)?;
             drop(pipes.root);
             Some(())
@@ -1175,7 +1210,8 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
     }
     let pdf = running.folder.join(format!("{}.pdf", setup.stem));
     let log = read(&running.folder.join(format!("{}.log", setup.stem)))?;
-    if log.contains("runsystem(") {
+    let piped = !setup.args.iter().any(|arg| arg.contains("no-shell-escape")) && log.contains("(|");
+    if log.contains("runsystem(") || piped {
         return None;
     }
     let pages = match cut {
@@ -1226,6 +1262,9 @@ impl Standby {
 
     fn glimpse_from(mut self, saved: &[PathBuf], given: &[(PathBuf, &str)], cancel: &Cancel) -> Option<Glimpse> {
         let begun = Instant::now();
+        if self.running.process.ended() {
+            return None;
+        }
         let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
         let now = Now {
             root: read_lines(&real(&self.setup.root), given)?,
@@ -1311,11 +1350,14 @@ impl Standby {
                 }
             },
         };
-        let _ = std::fs::write(self.setup.fast.join("edit.json"), serde_json::to_vec(&edit).unwrap_or_default());
+        let kept = |glimpse| {
+            let _ = std::fs::write(self.setup.fast.join("edit.json"), serde_json::to_vec(&edit).unwrap_or_default());
+            glimpse
+        };
         if warm {
             let cut = cut_after(&self.plan, &now, from, &layout, page, &root);
             let job = Run { setup: &self.setup, plan: &self.plan, now: &now, extras: &extras, cut, least: page, begun };
-            return finish(job, &mut self.running, pipes, cancel);
+            return finish(job, &mut self.running, pipes, cancel).map(kept);
         }
         if first.is_some_and(|first| matches!(first, Spot::Root(line) if line < begin)) {
             return None;
@@ -1338,7 +1380,7 @@ impl Standby {
         let fed = take(&mut running, cancel, begun + self.setup.patience)?;
         let cut = cut_after(&plan, &now, from, &layout, page, &root);
         let job = Run { setup: &self.setup, plan: &plan, now: &now, extras: &extras, cut, least: page, begun };
-        finish(job, &mut running, fed.pipes, cancel)
+        finish(job, &mut running, fed.pipes, cancel).map(kept)
     }
 
     pub fn stale(&self) -> bool {
@@ -1384,6 +1426,11 @@ impl Standby {
     #[cfg(test)]
     pub(super) fn point(&self) -> usize {
         self.plan.point
+    }
+
+    #[cfg(test)]
+    pub(super) fn patience(&self) -> Duration {
+        self.setup.patience
     }
 
     #[cfg(test)]

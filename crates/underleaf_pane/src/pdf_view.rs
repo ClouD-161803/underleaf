@@ -83,6 +83,12 @@ struct Rendering {
     _task: Task<()>,
 }
 
+struct Ahead {
+    revision: usize,
+    images: HashMap<Slot, Shown>,
+    tasks: HashMap<Slot, Task<()>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot {
     page: usize,
@@ -177,6 +183,9 @@ pub struct PdfView {
     bounds: Bounds<Pixels>,
     shown: HashMap<Slot, Shown>,
     rendering: HashMap<Slot, Rendering>,
+    ahead: Option<Ahead>,
+    #[cfg(test)]
+    rendered: Vec<usize>,
     failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
@@ -227,6 +236,9 @@ impl PdfView {
             bounds: Bounds::default(),
             shown: HashMap::new(),
             rendering: HashMap::new(),
+            ahead: None,
+            #[cfg(test)]
+            rendered: Vec::new(),
             failed: HashMap::new(),
             texts: Texts::default(),
             text_tasks: HashMap::new(),
@@ -257,6 +269,7 @@ impl PdfView {
         this.attach(cx);
         cx.on_release(|this, cx| {
             this.keep(cx).detach();
+            this.drop_ahead(cx);
             this.detach(cx);
         })
         .detach();
@@ -314,6 +327,18 @@ impl PdfView {
         result
     }
 
+    #[cfg(test)]
+    pub fn is_drawn_ahead(&self) -> bool {
+        self.ahead
+            .as_ref()
+            .is_some_and(|ahead| ahead.tasks.is_empty() && !ahead.images.is_empty())
+    }
+
+    #[cfg(test)]
+    pub fn rendered(&self) -> &[usize] {
+        &self.rendered
+    }
+
     pub fn paper(&self) -> &Entity<Paper> {
         &self.paper
     }
@@ -322,10 +347,15 @@ impl PdfView {
         shield::run(|| self.view.viewport().place()).unwrap_or_default()
     }
 
+    pub fn workspace(&self) -> &WeakEntity<Workspace> {
+        &self.workspace
+    }
+
     pub fn set_paper(&mut self, paper: Entity<Paper>, window: &mut Window, cx: &mut Context<Self>) {
         if self.paper == paper {
             return;
         }
+        self.drop_ahead(cx);
         if self.view.viewport().page_count() > 0 {
             let key = self.paper.read(cx).key();
             keep_place(&key, self.place(), cx).detach();
@@ -818,7 +848,9 @@ impl PdfView {
                     .update(cx, |workspace, cx| tell(workspace, message.clone(), cx))
                     .ok();
             }
-            PaperEvent::StateChanged | PaperEvent::BarsChanged | PaperEvent::LookChanged => {}
+            PaperEvent::Prepared => self.draw_ahead(cx),
+            PaperEvent::LookChanged => self.drop_ahead(cx),
+            PaperEvent::StateChanged | PaperEvent::BarsChanged => {}
         }
         cx.notify();
     }
@@ -829,6 +861,104 @@ impl PdfView {
             self.request_text(page, cx);
         }
         self.run_search(cx);
+    }
+
+    fn draw_ahead(&mut self, cx: &mut Context<Self>) {
+        self.drop_ahead(cx);
+        let paper = self.paper.read(cx);
+        let (shown, exact) = (paper.pdf().map(|pdf| pdf.revision), paper.exact_revision());
+        let Some(pdf) = paper.prepared().filter(|pdf| Some(pdf.revision) != shown).cloned() else {
+            return;
+        };
+        let (revision, cut) = (pdf.revision, pdf.glimpse_pages().unwrap_or(0));
+        let mut ahead = Ahead {
+            revision,
+            images: HashMap::new(),
+            tasks: HashMap::new(),
+        };
+        for (slot, shown) in &self.shown {
+            let want = Want {
+                revision,
+                ..shown.want.clone()
+            };
+            if slot.page >= cut && Some(shown.want.revision) == exact {
+                let (image, rect) = (shown.image.clone(), shown.rect);
+                ahead.images.insert(*slot, Shown { image, rect, want });
+                continue;
+            }
+            let pending = pdf.document.render(RenderRequest {
+                page: slot.page,
+                scale: want.scale,
+                clip: want.clip,
+                theme: want.theme.clone(),
+            });
+            let slot = *slot;
+            let task = cx.spawn(async move |this, cx| {
+                let bitmap = pending.await;
+                this.update(cx, |this, cx| {
+                    let Some(ahead) = this.ahead.as_mut().filter(|ahead| ahead.revision == revision)
+                    else {
+                        return;
+                    };
+                    ahead.tasks.remove(&slot);
+                    if let Some((image, rect)) = bitmap.log_err().and_then(to_image) {
+                        ahead.images.insert(slot, Shown { image, rect, want });
+                    }
+                    cx.notify();
+                })
+                .ok();
+            });
+            ahead.tasks.insert(slot, task);
+        }
+        self.ahead = Some(ahead);
+    }
+
+    fn drop_ahead(&mut self, cx: &mut App) {
+        let Some(ahead) = self.ahead.take() else {
+            return;
+        };
+        let kept: Vec<_> = self.shown.values().map(|shown| shown.image.clone()).collect();
+        for (_, shown) in ahead.images {
+            if !kept.iter().any(|image| Arc::ptr_eq(image, &shown.image)) {
+                cx.defer(move |cx| cx.drop_image(shown.image, None));
+            }
+        }
+    }
+
+    fn take_ahead(&mut self, revision: usize, cx: &mut Context<Self>) {
+        if self.ahead.as_ref().is_some_and(|ahead| ahead.revision != revision) {
+            self.drop_ahead(cx);
+        }
+        let Some(mut ahead) = self.ahead.take() else {
+            return;
+        };
+        let theme = self.theme(cx);
+        let stale: Vec<_> = ahead
+            .images
+            .iter()
+            .filter(|(slot, shown)| {
+                let now = self.shown.get(slot).map(|now| &now.want);
+                let want = &shown.want;
+                !now.is_some_and(|now| now.scale == want.scale && now.clip == want.clip && now.theme == want.theme)
+                    || want.theme != theme
+            })
+            .map(|(slot, _)| *slot)
+            .collect();
+        let mut dropped = Ahead { revision: ahead.revision, images: HashMap::new(), tasks: HashMap::new() };
+        for slot in stale {
+            dropped.images.extend(ahead.images.remove_entry(&slot));
+        }
+        self.ahead = Some(dropped);
+        self.drop_ahead(cx);
+        for (slot, shown) in ahead.images {
+            self.rendering.remove(&slot);
+            self.failed.remove(&slot);
+            let image = shown.image.clone();
+            let old = self.shown.insert(slot, shown);
+            if let Some(old) = old.filter(|old| !Arc::ptr_eq(&old.image, &image)) {
+                cx.defer(move |cx| cx.drop_image(old.image, None));
+            }
+        }
     }
 
     fn fill(&mut self, cx: &mut Context<Self>) {
@@ -852,6 +982,8 @@ impl PdfView {
         }
         self.texts.pages.resize_with(pages, || None);
         self.texts.revision = pdf.revision;
+        let revision = pdf.revision;
+        self.take_ahead(revision, cx);
     }
 
     fn theme(&self, cx: &App) -> Theme {
@@ -959,6 +1091,7 @@ impl PdfView {
     }
 
     fn switch_theme(&mut self, from: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
+        self.drop_ahead(cx);
         let old = match self.flip.take() {
             Some(flip) => std::mem::replace(&mut self.shown, flip.old),
             None => std::mem::take(&mut self.shown),
@@ -1315,6 +1448,8 @@ impl PdfView {
             }),
             ..want
         };
+        #[cfg(test)]
+        self.rendered.push(want.revision);
         let pending = document.render(RenderRequest {
             page: slot.page,
             scale: want.scale,

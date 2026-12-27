@@ -42,6 +42,10 @@ struct PdfWindow {
     workspace: WeakEntity<Workspace>,
 }
 
+pub fn workspace_of(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    window.root::<PdfWindow>().flatten()?.read(cx).workspace.upgrade()
+}
+
 pub fn shown_view(workspace: &Workspace, cx: &App) -> Option<Entity<PdfView>> {
     workspace.item_of_type::<PdfView>(cx).or_else(|| {
         let all = cx.try_global::<AllDetached>()?;
