@@ -505,7 +505,11 @@ pub fn read_log(text: &str, place: &Place) -> Report {
             }
         }
         let word = if kind == Kind::Citation { "Citation" } else { "Reference" };
-        let found = find_key(&mut cache, place, key, number).unwrap_or_else(|| (place.root.clone(), 1, 0, 0));
+        let Some(found) = find_key(&mut cache, place, key, number)
+            .or_else(|| find_key(&mut cache, place, key, u32::MAX).is_none().then(|| (place.root.clone(), 1, 0, 0)))
+        else {
+            continue;
+        };
         push(&mut report, found, kind, &format!("{word} '{key}' is undefined"));
     }
     report

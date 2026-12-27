@@ -1086,3 +1086,14 @@ fn an_undefined_hyper_reference_is_marked() {
     let found: Vec<_> = report.findings.iter().map(|finding| (finding.line, finding.kind, marked(finding))).collect();
     assert_eq!(found, [(4, Kind::Reference, "sec:x".to_string())]);
 }
+
+#[test]
+fn a_key_read_again_from_a_list_is_not_put_on_the_first_line() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\begin{document}\n\\listoffigures\n\\begin{figure}\n\\caption{See \\cite{x}}\n\\end{figure}\n\\end{document}\n",
+    )]);
+    let log = "LaTeX Warning: Citation `x' on page 1 undefined on input line 3.\nLaTeX Warning: Citation `x' on page 1 undefined on input line 5.\n";
+    let found: Vec<_> = read_log(&folder, log).findings.iter().map(|finding| (finding.line, finding.kind)).collect();
+    assert_eq!(found, [(5, Kind::Citation)]);
+}
