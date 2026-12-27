@@ -478,16 +478,16 @@ pub fn copy_folder(from: &Path, to: &Path, log: &Path, cancel: &Cancel, until: I
     supervise(command, cancel, until, None)
 }
 
-fn works_in_place(job: &Job, cancel: &Cancel) -> Result<Option<bool>, Error> {
+fn works_in_place(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     let copy = job.home.join("copy");
     let result = trial(job, &copy, cancel);
     let _ = std::fs::remove_dir_all(&copy);
     result
 }
 
-fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error> {
+fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<bool, Error> {
     if !copy_folder(&job.folder, copy, &job.transcript, cancel, job.until)? {
-        return Ok(None);
+        return Ok(false);
     }
     let copy = real(copy);
     let trial = Job {
@@ -500,7 +500,7 @@ fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error>
     };
     let passed = run(&trial, cancel);
     let _ = std::fs::remove_file(&trial.transcript);
-    Ok(Some(passed? && copy.join(format!("{}.pdf", job.stem)).is_file()))
+    Ok(passed? && copy.join(format!("{}.pdf", job.stem)).is_file())
 }
 
 fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -579,10 +579,8 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     let hopeful = !result.report.missing.is_empty() || !work.join(format!("{stem}.log")).is_file();
     if !result.ok && !in_place && target.figure.is_none() && hopeful && Instant::now() < job.until {
         let reason = format!("{:?}", result.report.missing);
-        if tried.as_ref() != Some(&reason)
-            && let Some(works) = works_in_place(&job, cancel)?
-        {
-            in_place = works;
+        if tried.as_ref() != Some(&reason) {
+            in_place = works_in_place(&job, cancel)?;
             tried = Some(reason);
         }
         if in_place {

@@ -1120,3 +1120,19 @@ fn a_root_named_copy_keeps_its_transcript() {
     let outcome = run(&folder.target("p/copy.tex"));
     assert!(!outcome.ok && outcome.log.is_file(), "{outcome:?}");
 }
+
+#[test]
+fn a_copy_that_failed_is_not_made_again() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{absent}\n\\end{document}\n"),
+        ("p/closed.tex", "x"),
+    ]);
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
+    std::fs::set_permissions(folder.path("p/closed.tex"), closed).unwrap();
+    let target = folder.target("p/main.tex");
+    let transcript = target.folder().join("main.txt");
+    assert!(!run(&target).ok);
+    assert!(std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
+    assert!(!run(&target).ok);
+    assert!(!std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
+}
