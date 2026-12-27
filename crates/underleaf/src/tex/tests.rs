@@ -957,6 +957,7 @@ fn a_backslash_in_inline_code_does_not_hide_the_line() {
 fn blanks_around_a_tie_and_an_abbreviation() {
     let cases = [
         ("Results, e.g. \tfirst\n", "Results, e.g.\\ first\n"),
+        ("Results, e.g.\tfirst, i.e.\t\tsecond\n", "Results, e.g.\\ first, i.e.\\ second\n"),
         ("\\color{red} \\cite{a}\n", "\\color{red} \\cite{a}\n"),
         ("\\section {Intro} \\cite{a}\n", "\\section {Intro} \\cite{a}\n"),
         ("\\emph {Tide} \\cite{a}\n", "\\emph {Tide}~\\cite{a}\n"),

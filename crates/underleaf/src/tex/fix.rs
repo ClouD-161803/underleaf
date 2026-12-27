@@ -101,7 +101,10 @@ fn takes_tie(before: &str) -> bool {
 
 fn is_abbreviation(line: &str, i: usize) -> bool {
     let bytes = &line.as_bytes()[i..];
-    let known = matches!(bytes, [b'e' | b'E', b'.', b'g', b'.', b' ', ..] | [b'i' | b'I', b'.', b'e', b'.', b' ', ..]);
+    let known = matches!(
+        bytes,
+        [b'e' | b'E', b'.', b'g', b'.', b' ' | b'\t', ..] | [b'i' | b'I', b'.', b'e', b'.', b' ' | b'\t', ..]
+    );
     known && !line[..i].ends_with(|c: char| c.is_alphanumeric() || c == '\\' || c == '.')
 }
 
