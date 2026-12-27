@@ -437,6 +437,28 @@ fn a_line_that_prints_nothing_looks_at_the_lines_after_it() {
 }
 
 #[test]
+fn a_file_made_in_the_cache_is_no_source() {
+    let base = std::env::temp_dir().join(format!("underleaf-synctex-{}-made", std::process::id()));
+    let (folder, home) = (base.join("paper"), base.join("cache/paper"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(home.join("work")).unwrap();
+    let (main, nls) = (folder.join("main.tex"), home.join("work/main.nls"));
+    std::fs::write(&main, "Mud.\n\\printnomenclature\n").unwrap();
+    std::fs::write(&nls, "\\item Reed.\n").unwrap();
+    let sync = format!(
+        "SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n{{1\ng1,1:0,0\ng2,1:0,0\n}}1\nPostamble:\n",
+        main.display(),
+        nls.display()
+    );
+    let file = home.join("main.synctex");
+    std::fs::write(&file, sync).unwrap();
+    let inputs = SyncTex::open(&file).unwrap().inputs();
+    let main = canonical(&main);
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(inputs, [main]);
+}
+
+#[test]
 fn a_page_without_text_has_no_origin() {
     let made = made("empty", TEX, &PRINTED);
     let empty = PageText::default();
