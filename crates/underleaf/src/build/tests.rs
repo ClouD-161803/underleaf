@@ -1182,3 +1182,12 @@ fn no_space_before_the_full_stop_of_a_message() {
     let report = read_log(&folder, "! File ended while scanning use of \\textbf .\n");
     assert_eq!(report.findings[0].message, "File ended while scanning use of \\textbf.");
 }
+
+#[test]
+fn a_label_twice_in_a_run_that_wrote_nothing_is_dropped() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\section{A}\\label{a}\n\\end{document}\n")]);
+    let warning = "LaTeX Warning: Label `a' multiply defined.\n";
+    assert!(read_log(&folder, warning).findings.is_empty());
+    let written = format!("{warning}Output written on main.pdf (1 page, 1000 bytes).\n");
+    assert_eq!(read_log(&folder, &written).findings.len(), 1);
+}

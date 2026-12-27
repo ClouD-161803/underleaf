@@ -467,6 +467,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         let found = settle(&mut cache, place, &raw);
         push(&mut report, found, kind, &raw.message);
     }
+    let written = lines.iter().any(|line| line.starts_with("Output written on "));
     for (index, line) in lines.iter().enumerate() {
         if let Some(rest) = line.strip_prefix("### ") {
             let Some(number) = number_after(rest, "entered at line ") else { continue };
@@ -485,7 +486,7 @@ pub fn read_log(text: &str, place: &Place) -> Report {
         }
         let body = line.split_once("Warning: ").map(|(_, body)| body).unwrap_or("");
         if body.starts_with("Label ") && body.contains("multiply defined") {
-            let Some(key) = quoted(body) else { continue };
+            let Some(key) = quoted(body).filter(|_| written) else { continue };
             for found in labels(&mut cache, place, key) {
                 push(&mut report, found, Kind::Label, &format!("Label '{key}' is defined more than once"));
             }
