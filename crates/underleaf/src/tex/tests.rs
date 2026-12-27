@@ -702,6 +702,17 @@ fn lines_of_a_coauthor_in_an_unfinished_merge_are_left_alone() {
 }
 
 #[test]
+fn a_line_that_lost_its_trailing_blanks_is_left_alone() {
+    let repo = TempDir::new("trimmed");
+    run_git(repo.path(), &["init"]);
+    commit(repo.path(), &[("tide.tex", &format!("One\n{TIDE}Low, e.g. now \t\n"))]);
+    let file = repo.path().join("tide.tex");
+    let buffer = format!("One\n{}\nLow, e.g. now\n", TIDE.trim_end());
+    assert!(changed_lines_since_head(&file, &buffer).is_empty());
+    untouched(&file, &buffer);
+}
+
+#[test]
 fn a_line_that_was_moved_or_copied_is_left_alone() {
     let repo = TempDir::new("move");
     run_git(repo.path(), &["init"]);
