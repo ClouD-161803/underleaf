@@ -9,7 +9,7 @@ use std::{
 use editor::Editor;
 use futures::FutureExt as _;
 use gpui::{
-    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
+    AppContext as _, Entity, Focusable as _, HeadlessAppContext, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, NoopTextSystem, Pixels, PinchEvent, Render, RenderImage,
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window, canvas, point, prelude::*,
     px, size,
@@ -1527,6 +1527,90 @@ async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |view, cx| view.query(cx)), Some("y".into()));
     cx.simulate_keystrokes("escape 2 shift-g");
     wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
+}
+
+async fn read(cx: &mut TestAppContext) -> (Folder, Entity<PdfView>, VisualTestContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+            && view.read_with(cx, |view, _| view.is_sharp() && view.find_word("Harmonic").is_some())
+    })
+    .await;
+    view.update_in(&mut window, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    (folder, view, window)
+}
+
+fn press_at_once(keys: &str, window: &mut Window, cx: &mut gpui::App) {
+    for key in keys.split(' ') {
+        window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    }
+}
+
+fn caret(view: &Entity<PdfView>, cx: &VisualTestContext) -> Option<(usize, usize)> {
+    view.read_with(cx, |view, _| Some((view.caret_page()?, view.caret_text()?.1)))
+}
+
+#[gpui::test]
+async fn keys_after_enter_wait_for_the_end_of_the_search(cx: &mut TestAppContext) {
+    let (_folder, view, mut window) = read(cx).await;
+    let cx = &mut window;
+    let start = caret(&view, cx);
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("tidal");
+    cx.simulate_keystrokes("enter");
+    wait(cx, |cx| caret(&view, cx) != start).await;
+    let first = caret(&view, cx);
+    cx.simulate_keystrokes("n");
+    wait(cx, |cx| caret(&view, cx) != first).await;
+    let second = caret(&view, cx);
+    cx.simulate_keystrokes("j");
+    rest(cx);
+    let below = caret(&view, cx);
+    assert_ne!(below, second);
+    cx.simulate_keystrokes("ctrl-o");
+    assert_eq!(caret(&view, cx), first);
+
+    cx.update(|window, cx| press_at_once("cmd-f enter j", window, cx));
+    assert!(view.read_with(cx, |view, _| view.has_queued()));
+    wait(cx, |cx| view.read_with(cx, |view, _| !view.is_searching())).await;
+    rest(cx);
+    assert_eq!(caret(&view, cx), below);
+
+    cx.update(|window, cx| press_at_once("cmd-f enter /", window, cx));
+    wait(cx, |cx| view.read_with(cx, |view, _| !view.is_searching())).await;
+    rest(cx);
+    assert_eq!(caret(&view, cx), below);
+    assert!(view.read_with(cx, |view, cx| view.query(cx)).is_some());
+}
+
+#[gpui::test]
+async fn a_click_drops_the_keys_that_wait_for_a_page(cx: &mut TestAppContext) {
+    let (_folder, view, mut window) = read(cx).await;
+    let cx = &mut window;
+    let (position, _) = view.read_with(cx, |view, _| view.find_word("Harmonic").unwrap());
+    let clicked = cx.update(|window, cx| {
+        press_at_once("shift-g j", window, cx);
+        assert!(view.read(cx).has_queued());
+        let event = MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(event), cx);
+        let view = view.read(cx);
+        (view.caret_page(), view.caret_text().map(|(_, glyph)| glyph))
+    });
+    assert_eq!(clicked.0, Some(0));
+    for _ in 0..5 {
+        rest(cx);
+    }
+    let caret = caret(&view, cx).unwrap();
+    assert_eq!((Some(caret.0), Some(caret.1)), clicked);
 }
 
 #[gpui::test]
