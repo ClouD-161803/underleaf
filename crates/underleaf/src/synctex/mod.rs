@@ -271,6 +271,21 @@ impl SyncTex {
         self.line_spot(index, position.line)
     }
 
+    pub fn reaches(&self, at: Source<'_>, pages: usize) -> bool {
+        let Some(index) = self.find(at.path) else {
+            return false;
+        };
+        let line = match at.text {
+            Some(text) => edits::follow(text, &self.sources[index].text, at.position).line,
+            None => at.position.line,
+        };
+        let mine = |record: &&Record| {
+            matches!(self.files.get(&record.input), Some(File::Source(other)) if *other == index)
+        };
+        let pages = self.records.pages.iter().take(pages);
+        pages.flatten().filter(mine).any(|record| record.line > line)
+    }
+
     pub fn inverse(
         &self,
         page: usize,

@@ -1,9 +1,11 @@
+mod fast;
 mod kept;
 mod log;
 mod root;
 mod run;
 mod source;
 
+pub use fast::{Glimpse, Standby, halt, resume};
 pub(crate) use kept::Kept;
 pub use root::{figure, find_root};
 pub(crate) use source::{end_of_false, end_of_line, utf16};
@@ -134,6 +136,14 @@ impl Target {
 
     pub fn build(&self, options: &Options, cancel: &Cancel) -> Result<Outcome, Error> {
         run::build(self, options, cancel)
+    }
+
+    pub fn standby(&self, options: &Options) -> Option<Standby> {
+        fast::standby(self, options, &[])
+    }
+
+    pub fn standby_of(&self, options: &Options, texts: &[(PathBuf, String)]) -> Option<Standby> {
+        fast::standby(self, options, texts)
     }
 }
 

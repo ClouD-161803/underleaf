@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -14,7 +14,7 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{Cancel, Finding, Kind, Options, Outcome, Target},
+    build::{self, Cancel, Finding, Glimpse, Kind, Options, Outcome, Standby, Target},
     page::{PageText, Rect},
     pdf::Document,
     shield,
@@ -47,6 +47,32 @@ struct Papers(HashMap<Key, WeakEntity<Paper>>);
 
 impl Global for Papers {}
 
+struct Engine {
+    standby: Standby,
+    options: Options,
+}
+
+fn engine(target: &Target, options: Options) -> Option<Engine> {
+    let standby = shield::run(|| target.standby(&options)).flatten()?;
+    Some(Engine { standby, options })
+}
+
+struct Waking {
+    cancel: Cancel,
+    _task: Task<()>,
+}
+
+impl Drop for Waking {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub fn halt(_: &mut App) -> std::future::Ready<()> {
+    build::halt();
+    std::future::ready(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildState {
     Ready,
@@ -55,13 +81,90 @@ pub enum BuildState {
 }
 
 #[derive(Clone)]
+pub struct Lazy(Arc<(Option<PathBuf>, OnceLock<Option<SyncTex>>)>);
+
+impl Lazy {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(Arc::new((path, OnceLock::new())))
+    }
+
+    pub fn get(&self) -> Option<&SyncTex> {
+        let (path, sync) = &*self.0;
+        let open = || SyncTex::open(path.as_ref()?).log_err();
+        sync.get_or_init(open).as_ref()
+    }
+}
+
+#[derive(Clone)]
 pub struct Pdf {
     pub document: Document,
-    pub sync: Option<Arc<SyncTex>>,
+    pub sync: Lazy,
+    early: Option<(usize, Lazy)>,
     pub text_box: Option<(f32, f32)>,
     pub revision: usize,
     written: Option<SystemTime>,
 }
+
+impl Pdf {
+    pub fn sync_at(&self, page: usize) -> Option<&SyncTex> {
+        self.lazy_at(page).get()
+    }
+
+    fn lazy_at(&self, page: usize) -> &Lazy {
+        match &self.early {
+            Some((pages, early)) if page < *pages => early,
+            _ => &self.sync,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn glimpse_pages(&self) -> Option<usize> {
+        self.early.as_ref().map(|(pages, _)| *pages)
+    }
+
+    pub fn forward(&self, source: Source<'_>, near: Option<usize>) -> Option<Spot> {
+        let pages = self.early.as_ref().map_or(0, |(pages, _)| *pages);
+        let early = self.sync_at(0).filter(|_| pages > 0);
+        let reached = early.is_some_and(|sync| sync.reaches(source, pages));
+        let early = || self.on(early?, source, near, |page| page < pages);
+        let old = || self.on(self.sync.get()?, source, near, |page| page >= pages);
+        if reached { early().or_else(old) } else { old().or_else(early) }
+    }
+
+    fn on(
+        &self,
+        sync: &SyncTex,
+        source: Source<'_>,
+        near: Option<usize>,
+        mine: impl Fn(usize) -> bool,
+    ) -> Option<Spot> {
+        let text = |page: usize| mine(page).then(|| self.document.text(page).wait().ok())?;
+        sync.forward(source, near, text).filter(|spot| mine(spot.page))
+    }
+
+    pub fn inverse(&self, page: usize, at: At, roots: &[PathBuf]) -> Option<Trace> {
+        let text = self.document.text(page).wait().ok()?;
+        let sync = self.lazy_at(page).clone();
+        let origin = sync.get()?.inverse(page, &text, at, roots)?;
+        Some(Trace { origin, sync })
+    }
+}
+
+pub struct Trace {
+    pub origin: Origin,
+    sync: Lazy,
+}
+
+impl Trace {
+    pub fn follow(&self, text: &str) -> Position {
+        match self.sync.get() {
+            Some(sync) => sync.track(&self.origin.path, self.origin.position, text),
+            None => self.origin.position,
+        }
+    }
+}
+
+type Early = (Document, Lazy, usize);
 
 pub enum PaperEvent {
     Loaded,
@@ -82,6 +185,11 @@ pub struct Paper {
     target: Target,
     projects: HashMap<EntityId, Attached>,
     pdf: Option<Pdf>,
+    early: Option<Pdf>,
+    standby: Option<Engine>,
+    waking: Option<Waking>,
+    settling: Option<Task<()>>,
+    edited: Vec<PathBuf>,
     bars: Bars,
     find_bars: Option<Task<()>>,
     stop_bars: Cancel,
@@ -141,8 +249,8 @@ impl Paper {
         let first = guarded(cx, {
             let target = target.clone();
             move || {
-                let outcome = checked(target.last()?);
-                let pdf = shield::run(|| load(&outcome, None)).flatten();
+                let outcome = checked(target.last()?, found(&target.root));
+                let pdf = shield::run(|| load(&outcome, None, None)).flatten();
                 Some((outcome, pdf, target.stale()))
             }
         });
@@ -155,6 +263,8 @@ impl Paper {
                 });
                 if stale {
                     this.build(cx);
+                } else {
+                    this.wake(cx);
                 }
             })
             .ok();
@@ -175,11 +285,13 @@ impl Paper {
         cx.on_release(|this, cx| {
             this.cancel.cancel();
             this.stop_bars.cancel();
+            discard(this.standby.take(), cx);
             this.publish(&[], cx);
         })
         .detach();
         cx.on_app_quit(|this, cx| {
             this.cancel.cancel();
+            this.waking = None;
             cx.background_executor().timer(STOP)
         })
         .detach();
@@ -187,6 +299,11 @@ impl Paper {
             target,
             projects: HashMap::new(),
             pdf: None,
+            early: None,
+            standby: None,
+            waking: None,
+            settling: None,
+            edited: Vec::new(),
             bars: Bars::new(),
             find_bars: None,
             stop_bars: Cancel::default(),
@@ -268,7 +385,22 @@ impl Paper {
     }
 
     pub fn pdf(&self) -> Option<&Pdf> {
-        self.pdf.as_ref()
+        self.early.as_ref().or(self.pdf.as_ref())
+    }
+
+    #[cfg(test)]
+    pub fn shows_glimpse(&self) -> bool {
+        self.early.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn has_standby(&self) -> bool {
+        self.standby.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn standby_options(&self) -> Option<Options> {
+        self.standby.as_ref().map(|engine| engine.options)
     }
 
     pub fn state(&self) -> BuildState {
@@ -289,6 +421,7 @@ impl Paper {
 
     pub fn change_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
         change(&mut self.options);
+        discard(self.standby.take(), cx);
         let options = self.options;
         if let Some(text) = serde_json::to_string(&options).log_err() {
             let key = options_key(self.root());
@@ -297,7 +430,11 @@ impl Paper {
                 .detach_and_log_err(cx);
         }
         for other in self.others(cx) {
-            other.update(cx, |other, _| other.options = options);
+            other.update(cx, |other, cx| {
+                other.options = options;
+                other.waking = None;
+                discard(other.standby.take(), cx);
+            });
         }
         self.build(cx);
     }
@@ -364,7 +501,7 @@ impl Paper {
     }
 
     pub fn figures(&self, page: usize, cx: &App) -> Task<Option<Vec<Switch>>> {
-        let Some(pdf) = self.pdf.clone() else {
+        let Some(pdf) = self.pdf().cloned() else {
             return Task::ready(None);
         };
         let folder = self.root().parent().unwrap_or(self.root());
@@ -382,35 +519,156 @@ impl Paper {
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
+        self.start(Vec::new(), cx);
+    }
+
+    fn start(&mut self, saved: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.started = Some(SystemTime::now());
         self.fault = None;
         self.cancel.cancel();
         self.cancel = Cancel::default();
         self.check = None;
+        self.edited.clear();
         self.set_state(BuildState::Building, cx);
         let target = self.target.clone();
         let cancel = self.cancel.clone();
-        let options = self.options.clone();
+        let options = self.options;
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
-        let build = guarded(cx, move || {
-            Some(target.build(&options, &cancel).map(|outcome| {
-                let outcome = checked(outcome);
-                let pdf = shield::run(|| load(&outcome, seen)).flatten();
+        let text_box = self.pdf.as_ref().map(|pdf| pdf.text_box);
+        self.waking = None;
+        let fast = self.standby.take();
+        let (fast, idle) = if !saved.is_empty() && self.pdf.is_some() {
+            (fast, None)
+        } else {
+            (None, fast)
+        };
+        discard(idle, cx);
+        let glimpse = fast.map(|Engine { standby, .. }| {
+            let (target, cancel) = (target.clone(), cancel.clone());
+            guarded(cx, move || {
+                let glimpse = shield::run(|| standby.glimpse(&saved, &cancel)).flatten();
+                let early = glimpse.filter(|_| !cancel.cancelled());
+                let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
+                let next = (!cancel.cancelled()).then(|| engine(&target, options));
+                Some((early, next.flatten()))
+            })
+        });
+        let build = move || {
+            let root = target.root.clone();
+            let found = std::thread::spawn(move || found(&root));
+            let outcome = target.build(&options, &cancel);
+            let found = found.join().unwrap_or_default();
+            Some(outcome.map(|outcome| {
+                let outcome = checked(outcome, found);
+                let pdf = shield::run(|| load(&outcome, seen, text_box)).flatten();
                 (outcome, pdf)
             }))
-        });
+        };
         self.work = Some(cx.spawn(async move |this, cx| {
+            if let Some(glimpse) = glimpse {
+                let (early, next) = glimpse.await.unwrap_or((None, None));
+                this.update(cx, |this, cx| this.glimpsed(early, next, cx))
+                    .ok();
+            }
+            let build = cx.background_spawn(async move { shield::run(build).flatten() });
             let result = build.await;
             this.update(cx, |this, cx| match result {
-                Some(Ok((outcome, pdf))) => this.finish(outcome, pdf, cx),
+                Some(Ok((outcome, pdf))) => {
+                    this.finish(outcome, pdf, cx);
+                    this.wake(cx);
+                }
                 failed => {
                     let fault = failed
                         .and_then(Result::err)
                         .map_or(text::FAULT.into(), |error| error.to_string());
                     log::error!("{fault}");
                     this.fault = Some(fault.clone());
+                    this.forget_early(false, cx);
                     this.set_state(BuildState::Failed, cx);
                     cx.emit(PaperEvent::Message(fault));
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn glimpsed(&mut self, early: Option<Early>, next: Option<Engine>, cx: &mut Context<Self>) {
+        if self.cancel.cancelled() {
+            discard(next, cx);
+            return;
+        }
+        self.keep(next, cx);
+        self.waking = None;
+        let (Some((document, sync, pages)), Some(pdf)) = (early, &self.pdf) else {
+            return;
+        };
+        let warm = sync.clone();
+        cx.background_spawn(async move { shield::run(|| warm.get().is_some()) })
+            .detach();
+        self.revision += 1;
+        self.early = Some(Pdf {
+            document: document.join(&pdf.document, pages),
+            early: Some((pages, sync)),
+            revision: self.revision,
+            ..pdf.clone()
+        });
+        cx.emit(PaperEvent::Loaded);
+        cx.notify();
+    }
+
+    fn forget_early(&mut self, loaded: bool, cx: &mut Context<Self>) {
+        let shown = self.early.take().is_some();
+        if let Some(pdf) = self.pdf.as_mut().filter(|_| loaded || shown) {
+            self.revision += 1;
+            pdf.revision = self.revision;
+            cx.emit(PaperEvent::Loaded);
+        }
+    }
+
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        let held = self.standby.take();
+        let (target, options, cancel) = (self.target.clone(), self.options, Cancel::default());
+        let stop = cancel.clone();
+        let standby = guarded(cx, move || {
+            let held = held.filter(|held| held.options == options && !held.standby.stale());
+            held.or_else(|| (!stop.cancelled()).then(|| engine(&target, options)).flatten())
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let standby = standby.await;
+            this.update(cx, |this, cx| this.keep(standby, cx)).ok();
+        });
+        self.waking = Some(Waking { cancel, _task: task });
+    }
+
+    fn keep(&mut self, next: Option<Engine>, cx: &mut Context<Self>) {
+        let (next, old) = match next {
+            Some(next) if next.options == self.options => (Some(next), None),
+            other => (None, other),
+        };
+        discard(old, cx);
+        discard(std::mem::replace(&mut self.standby, next), cx);
+    }
+
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf.clone() else {
+            return;
+        };
+        let revision = pdf.revision;
+        let found = guarded(cx, move || {
+            pdf.sync.get();
+            Some(measure(&pdf.document))
+        });
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            let Some(found) = found.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let pdf = this.pdf.as_mut().filter(|pdf| pdf.revision == revision);
+                if let Some(pdf) = pdf.filter(|pdf| pdf.text_box != found) {
+                    pdf.text_box = found;
+                    if this.early.is_none() {
+                        cx.emit(PaperEvent::Loaded);
+                    }
                 }
             })
             .ok();
@@ -420,7 +678,7 @@ impl Paper {
     pub fn build_saved(&mut self, saved: &[PathBuf], cx: &mut Context<Self>) {
         let runs = self.state == BuildState::Building || !saved.is_empty();
         if self.started.is_none() || !runs || self.misses(saved) {
-            self.build(cx);
+            self.start(saved.to_vec(), cx);
         }
     }
 
@@ -445,14 +703,14 @@ impl Paper {
         }
         self.outcome = Some(outcome);
         self.publish_findings(cx);
+        let loaded = pdf.is_some();
         if let Some(pdf) = pdf {
-            self.revision += 1;
-            self.pdf = Some(Pdf {
-                revision: self.revision,
-                ..pdf
-            });
+            self.pdf = Some(pdf);
             self.bars.clear();
-            cx.emit(PaperEvent::Loaded);
+        }
+        self.forget_early(loaded, cx);
+        if loaded {
+            self.settle(cx);
             self.find_bars(cx);
         }
         self.set_state(state, cx);
@@ -500,8 +758,9 @@ impl Paper {
             let stale = stale.await.unwrap_or(false);
             this.update(cx, |this, cx| {
                 this.check = None;
+                let edited = std::mem::take(&mut this.edited);
                 if stale && this.state != BuildState::Building {
-                    this.build(cx);
+                    this.start(edited, cx);
                 }
             })
             .ok();
@@ -528,19 +787,19 @@ impl Paper {
             .map(|(path, _, _)| worktree.absolutize(path))
             .filter(|path| path.starts_with(folder))
             .collect();
-        let edited = paths.iter().any(|path| is_source(path));
-        let sources = paths.iter().filter(|path| is_source(path));
+        let sources: Vec<PathBuf> = paths.iter().filter(|path| is_source(path)).cloned().collect();
         if self.state != BuildState::Building && !paths.is_empty() {
-            if edited || self.fault.is_none() {
+            if !sources.is_empty() || self.fault.is_none() {
+                self.edited.extend(sources);
                 self.check(cx);
             }
-        } else if self.state == BuildState::Building && self.misses(sources) {
-            self.build(cx);
+        } else if self.state == BuildState::Building && self.misses(&sources) {
+            self.start(sources, cx);
         }
     }
 
     pub fn revision(&self) -> Option<usize> {
-        self.pdf.as_ref().map(|pdf| pdf.revision)
+        self.pdf().map(|pdf| pdf.revision)
     }
 
     pub fn forward(
@@ -551,7 +810,7 @@ impl Paper {
         near: Option<usize>,
         cx: &App,
     ) -> Task<Option<(Spot, Arc<PageText>, usize)>> {
-        let Some(pdf) = self.pdf.clone() else {
+        let Some(pdf) = self.pdf().cloned() else {
             return Task::ready(None);
         };
         guarded(cx, move || {
@@ -560,9 +819,7 @@ impl Paper {
                 position,
                 text: text.as_deref(),
             };
-            let spot = pdf
-                .sync?
-                .forward(source, near, |page| pdf.document.text(page).wait().ok())?;
+            let spot = pdf.forward(source, near)?;
             let text = pdf.document.text(spot.page).wait().ok()?;
             Some((spot, text, pdf.revision))
         })
@@ -576,17 +833,8 @@ impl Paper {
         receiver
     }
 
-    pub fn track(&self, origin: Origin, text: String, cx: &App) -> Task<Position> {
-        let sync = self.pdf.as_ref().and_then(|pdf| pdf.sync.clone());
-        let known = origin.position;
-        let tracked = guarded(cx, move || {
-            Some(sync?.track(&origin.path, origin.position, &text))
-        });
-        cx.background_spawn(async move { tracked.await.unwrap_or(known) })
-    }
-
-    pub fn inverse(&self, page: usize, at: At, cx: &App) -> Task<Option<Origin>> {
-        let Some(pdf) = self.pdf.clone() else {
+    pub fn inverse(&self, page: usize, at: At, cx: &App) -> Task<Option<Trace>> {
+        let Some(pdf) = self.pdf().cloned() else {
             return Task::ready(None);
         };
         let mut roots = Vec::new();
@@ -596,22 +844,26 @@ impl Paper {
                 roots.extend(worktrees.map(|worktree| worktree.read(cx).abs_path().to_path_buf()));
             }
         }
-        guarded(cx, move || {
-            let text = pdf.document.text(page).wait().ok()?;
-            pdf.sync?.inverse(page, &text, at, &roots)
-        })
+        guarded(cx, move || pdf.inverse(page, at, &roots))
     }
 }
 
-fn checked(mut outcome: Outcome) -> Outcome {
-    let checks = shield::run(|| checks(&outcome.root, &outcome.findings));
-    outcome.findings.extend(checks.unwrap_or_default());
+fn discard<T: Send + 'static>(held: Option<T>, cx: &App) {
+    if let Some(held) = held {
+        cx.background_spawn(async move { drop(held) }).detach();
+    }
+}
+
+fn checked(mut outcome: Outcome, found: Vec<Finding>) -> Outcome {
+    let checks = unknown(found, &outcome.findings);
+    outcome.findings.extend(checks);
     outcome
 }
 
-pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
-    let found = tex::check_document(root).log_err().unwrap_or_default();
+fn found(root: &Path) -> Vec<Finding> {
+    let found = shield::run(|| tex::check_document(root).log_err()).flatten();
     found
+        .unwrap_or_default()
         .into_iter()
         .map(|found| Finding {
             file: found.file,
@@ -624,6 +876,16 @@ pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
             },
             message: found.message,
         })
+        .collect()
+}
+
+pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
+    unknown(found(root), known)
+}
+
+fn unknown(found: Vec<Finding>, known: &[Finding]) -> Vec<Finding> {
+    found
+        .into_iter()
         .filter(|found| {
             !known.iter().any(|known| {
                 let same = match found.kind {
@@ -636,18 +898,34 @@ pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
         .collect()
 }
 
-fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
+fn open(glimpse: Glimpse) -> Option<Early> {
+    let document = Document::open(&glimpse.pdf).log_err()?;
+    Some((document, Lazy::new(glimpse.synctex), glimpse.pages))
+}
+
+fn load(
+    outcome: &Outcome,
+    seen: Option<SystemTime>,
+    text_box: Option<Option<(f32, f32)>>,
+) -> Option<Pdf> {
     let path = outcome.pdf.as_ref()?;
     let written = path.metadata().and_then(|data| data.modified()).ok();
     if written.is_some() && written == seen {
         return None;
     }
     let document = Document::open(path).log_err()?;
-    let sync = outcome
-        .synctex
-        .as_ref()
-        .and_then(|path| SyncTex::open(path).log_err())
-        .map(Arc::new);
+    let text_box = text_box.unwrap_or_else(|| measure(&document));
+    Some(Pdf {
+        document,
+        sync: Lazy::new(outcome.synctex.clone()),
+        early: None,
+        text_box,
+        revision: 0,
+        written,
+    })
+}
+
+fn measure(document: &Document) -> Option<(f32, f32)> {
     let texts: Vec<_> = (0..document.page_count().min(TEXT_PAGES))
         .map(|page| document.text(page))
         .collect();
@@ -655,14 +933,7 @@ fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
         .into_iter()
         .filter_map(|text| text.wait().ok())
         .collect();
-    let text_box = compute_text_box(texts.iter().map(|text| text.as_ref()));
-    Some(Pdf {
-        document,
-        sync,
-        text_box,
-        revision: 0,
-        written,
-    })
+    compute_text_box(texts.iter().map(|text| text.as_ref()))
 }
 
 pub fn is_source(path: &Path) -> bool {

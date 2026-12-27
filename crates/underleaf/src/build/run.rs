@@ -3,6 +3,7 @@ use super::source::{clean, code, commands, home, read, real};
 use super::{Cancel, Error, Finding, Kind, Options, Outcome, Target, root};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -26,19 +27,19 @@ const GENERATED: &[&str] = &[
     "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
     "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
 ];
-const CPU_SECONDS: libc::rlim_t = 600;
+pub(super) const CPU_SECONDS: libc::rlim_t = 600;
 const LIMIT: Duration = Duration::from_secs(600);
-const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
-const SANDBOX: &str = "/usr/bin/sandbox-exec";
-const OFFLINE: &str = r#"(version 1)(allow default)(deny network*)(deny mach-lookup (global-name "com.apple.nsurlsessiond"))"#;
+pub(super) const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
+pub(super) const SANDBOX: &str = "/usr/bin/sandbox-exec";
+pub(super) const OFFLINE: &str = r#"(version 1)(allow default)(deny network*)(deny mach-lookup (global-name "com.apple.nsurlsessiond"))"#;
 const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
 
-type Stamp = (u64, u64);
+pub(super) type Stamp = (u64, u64);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub outcome: Outcome,
-    options: Options,
+    pub(super) options: Options,
     good: bool,
     published: Stamp,
     sources: Vec<(PathBuf, Stamp)>,
@@ -66,13 +67,13 @@ fn nanos(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(0)
 }
 
-fn stamp(path: &Path) -> Stamp {
+pub(super) fn stamp(path: &Path) -> Stamp {
     std::fs::metadata(path)
         .and_then(|data| Ok((nanos(data.modified()?), data.len())))
         .unwrap_or((0, 0))
 }
 
-fn stem(target: &Target) -> String {
+pub(super) fn stem(target: &Target) -> String {
     let path = target.figure.as_ref().unwrap_or(&target.root);
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -158,7 +159,7 @@ pub fn lock(target: &Target, cancel: &Cancel) -> Result<Lock, Error> {
     }
 }
 
-fn find_latexmk() -> Option<PathBuf> {
+pub(super) fn find_latexmk() -> Option<PathBuf> {
     let home = home().unwrap_or(PathBuf::from("/"));
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
@@ -203,7 +204,7 @@ fn engine(target: &Target, members: &[PathBuf]) -> u8 {
     if lua { 4 } else { 1 }
 }
 
-fn offline() -> bool {
+pub(super) fn offline() -> bool {
     static WORKS: OnceLock<bool> = OnceLock::new();
     *WORKS.get_or_init(|| {
         let mut probe = Command::new(SANDBOX);
@@ -212,13 +213,17 @@ fn offline() -> bool {
     })
 }
 
-fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
-    let bin = job.latexmk.parent().unwrap_or(Path::new("/")).to_path_buf();
+pub(super) fn search_path(latexmk: &Path) -> OsString {
+    let bin = latexmk.parent().unwrap_or(Path::new("/")).to_path_buf();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
     let folders = std::iter::once(bin).chain(std::env::split_paths(&path)).chain(system);
     let mut seen = HashSet::new();
-    let path = std::env::join_paths(folders.filter(|folder| seen.insert(folder.clone()))).unwrap_or(path);
+    std::env::join_paths(folders.filter(|folder| seen.insert(folder.clone()))).unwrap_or(path)
+}
+
+fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
+    let path = search_path(job.latexmk);
     let rc = job.home.join("latexmkrc");
     std::fs::write(&rc, RC)?;
     let transcript = File::create(&job.transcript)?;

@@ -390,6 +390,21 @@ fn links_are_resolved() {
 }
 
 #[test]
+fn a_joined_document_takes_each_page_from_its_part() {
+    let (paper, other) = (paper(), Document::from_bytes(build("joined", SOURCE)).unwrap());
+    let joined = other.join(paper, 1);
+    assert_eq!(joined.page_count(), paper.page_count());
+    assert_eq!(joined.text(0).wait().unwrap(), other.text(0).wait().unwrap());
+    assert_eq!(joined.text(1).wait().unwrap(), paper.text(1).wait().unwrap());
+    let pages = |found: Vec<Match>| found.iter().map(|found| found.page).collect::<Vec<_>>();
+    let mut expected = pages(other.search("the").wait().unwrap());
+    expected.retain(|page| *page < 1);
+    expected.extend(pages(paper.search("the").wait().unwrap()).into_iter().filter(|page| *page >= 1));
+    drop(joined.search("th"));
+    assert_eq!(pages(joined.search("the").wait().unwrap()), expected);
+}
+
+#[test]
 fn search_crosses_lines() {
     let document = sample();
     assert_eq!(document.search("first").wait().unwrap().len(), 1);

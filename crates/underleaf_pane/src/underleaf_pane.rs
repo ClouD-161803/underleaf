@@ -29,7 +29,7 @@ use project::Project;
 use underleaf::{
     build::{self, Target},
     shield,
-    synctex::{Origin, Position},
+    synctex::Position,
     tex::{self, LastFix},
 };
 use util::ResultExt as _;
@@ -42,7 +42,7 @@ use workspace::{
 
 use crate::{
     motion::Motion,
-    paper::{Paper, is_source},
+    paper::{Paper, Trace, is_source},
     pdf_view::PdfView,
     pdf_window::{reveal, shown_view},
 };
@@ -84,6 +84,8 @@ pub fn init(cx: &mut App) {
     register_serializable_item::<PdfView>(cx);
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_cursor).detach();
+    build::resume();
+    cx.on_app_quit(paper::halt).detach();
 }
 
 pub fn bind_default_keys(cx: &mut App) {
@@ -189,6 +191,9 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                     if edited {
                         view.update(cx, |view, cx| view.edited(cx));
                     } else if path.starts_with(folder) {
+                        let paper = view.read(cx).paper().clone();
+                        let saved = [path.clone()];
+                        paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
                         count_fixes(path.clone(), view.downgrade(), cx);
                     }
                 }
@@ -931,20 +936,21 @@ fn open_in(
 fn open_origin(
     workspace: &mut Workspace,
     view: &Entity<PdfView>,
-    origin: Origin,
+    jump: Trace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Task<Result<()>> {
-    let paper = view.read(cx).paper().clone();
-    let path = origin.path.clone();
+    let path = jump.origin.path.clone();
     let editor = open_beside(workspace, view, path.clone(), window, cx);
     let view = view.downgrade();
     cx.spawn_in(window, async move |_, cx| {
         let editor = editor.await?;
         let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-        let position = paper
-            .read_with(cx, |paper, cx| paper.track(origin, text, cx))
-            .await;
+        let known = jump.origin.position;
+        let position = cx
+            .update(|_, cx| guarded(cx, move || Some(jump.follow(&text))))?
+            .await
+            .unwrap_or(known);
         editor.update_in(cx, |editor, window, cx| {
             let point = editor
                 .buffer()

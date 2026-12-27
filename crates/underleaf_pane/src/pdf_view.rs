@@ -1105,6 +1105,7 @@ impl PdfView {
             visible.first().and_then(|page| page.page.checked_sub(1)),
             visible.last().map(|page| page.page + 1),
         ];
+        let drawing = self.rendering.keys().any(|slot| wanted.contains(slot));
         for page in around.into_iter().flatten() {
             if page < self.texts.pages.len() {
                 let slot = Slot {
@@ -1116,6 +1117,9 @@ impl PdfView {
                     ..VisiblePage::default()
                 };
                 wanted.insert(slot);
+                if drawing {
+                    continue;
+                }
                 match self.page_theme(page.page, &theme, cx) {
                     Some(theme) => {
                         let want = self.want(&page, scale_factor, revision, &theme).0;

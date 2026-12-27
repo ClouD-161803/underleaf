@@ -18,9 +18,9 @@ use image::{Frame, Rgba, RgbaImage};
 use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
-    build::{self, Finding, Kind},
+    build::{self, Finding, Kind, Options},
     page::{Glyph, PageText, Rect},
-    synctex::Position,
+    synctex::{At, Position, Source},
     tex::LastFix,
 };
 use workspace::{
@@ -32,7 +32,7 @@ use crate::{
     FitPage, FitText, Jump, Recompile, ShowPaper, ToggleDarkMode, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
     motion::follow,
-    paper::{BuildState, Paper, PaperEvent, is_source},
+    paper::{BuildState, Paper, PaperEvent, Pdf, is_source},
     pdf_view::{PdfView, beside},
     pdf_window::shown_view,
     persistence::last_place,
@@ -237,6 +237,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 const PATIENCE: Duration = Duration::from_secs(120);
+const STOP_AT_QUIT: Duration = Duration::from_millis(500);
 
 #[test]
 fn a_page_is_drawn_in_the_pane() {
@@ -688,8 +689,17 @@ async fn unsaved_changes_are_built_once(cx: &mut TestAppContext) {
     cx.dispatch_action(Recompile);
     end_of_build(&paper, cx).await;
     assert!(std::fs::read_to_string(folder.root()).unwrap().contains("Tides We present"));
-    assert_eq!(paper.read_with(cx, |paper, _| paper.revision()), Some(2));
+    assert!(paper.read_with(cx, |paper, _| paper.revision()) >= Some(2));
     assert_eq!(*builds.borrow(), 1);
+}
+
+async fn rebuilt(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| {
+            paper.state() == BuildState::Ready && !paper.shows_glimpse() && paper.revision() > Some(1)
+        })
+    })
+    .await;
 }
 
 fn count_builds(paper: &Entity<Paper>, cx: &mut VisualTestContext) -> Rc<RefCell<usize>> {
@@ -1326,7 +1336,7 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     let root = folder.root();
     let text = std::fs::read_to_string(&root).unwrap();
     std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
-    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.revision() == Some(2))).await;
+    rebuilt(&paper, cx).await;
     let now = view.read_with(cx, |view, _| view.place());
     assert_eq!(now.page, place.page);
     assert_eq!(now.mode, place.mode);
@@ -1407,7 +1417,8 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     let root = folder.root();
     let text = std::fs::read_to_string(&root).unwrap();
     std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
-    wait(cx, |cx| state(cx) == (BuildState::Ready, 2)).await;
+    rebuilt(&paper, cx).await;
+    let built = state(cx).1;
     assert_eq!(errors(&project, cx), 0);
     let position = Position {
         line: text.lines().position(|line| line == "\\maketitle").unwrap() as u32,
@@ -1424,7 +1435,7 @@ async fn a_save_builds_and_a_failed_build_keeps_the_last_pdf(cx: &mut TestAppCon
     });
     std::fs::write(&root, text.replace("\\maketitle", "\\maketitl")).unwrap();
     wait(cx, |cx| state(cx).0 == BuildState::Failed).await;
-    assert_eq!(state(cx), (BuildState::Failed, 2));
+    assert_eq!(state(cx), (BuildState::Failed, built));
     assert!(errors(&project, cx) > 0);
     let fs = RealFs::new(None, cx.executor());
     let other = Project::test(fs, [root.parent().unwrap()], cx).await;
@@ -1471,7 +1482,7 @@ async fn a_selection_after_a_rebuild_has_the_new_text(cx: &mut TestAppContext) {
     wait(cx, |cx| copied(cx).contains("Sunrise")).await;
     cx.simulate_keystrokes("g g");
     write("Moonrise");
-    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.revision() == Some(2))).await;
+    rebuilt(&paper, cx).await;
     wait(cx, |cx| {
         view.read_with(cx, |view, _| view.caret_text().is_some())
     })
@@ -2019,4 +2030,366 @@ fn only_the_fixes_of_the_last_save_are_counted() {
     assert_eq!(fixes((0, 999_000), 999_000), (0, 999_000));
     assert_eq!(fixes((2, 999_500), 999_000), (2, 999_500));
     assert_eq!(crate::recent_fixes((2, 999_000), None, now), (2, 999_000));
+}
+
+fn words(paper: &Entity<Paper>, page: usize, cx: &VisualTestContext) -> String {
+    let document = paper.read_with(cx, |paper, _| paper.pdf().unwrap().document.clone());
+    let text = document.text(page).wait().unwrap();
+    text.glyphs.iter().map(|glyph| glyph.text.as_str()).collect()
+}
+
+fn edit(folder: &Folder, from: &str, to: &str) -> PathBuf {
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    assert!(text.contains(from));
+    std::fs::write(&root, text.replacen(from, to, 1)).unwrap();
+    root
+}
+
+fn glimpsed(paper: &Entity<Paper>, cx: &mut VisualTestContext) {
+    let start = Instant::now();
+    while paper.read_with(cx, |paper, _| !paper.shows_glimpse() && paper.state() == BuildState::Building) {
+        if !cx.executor().tick() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() < PATIENCE);
+    }
+    assert!(paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+}
+
+async fn standing(cx: &mut TestAppContext) -> (Folder, Entity<Paper>, Entity<PdfView>, VisualTestContext) {
+    let (folder, view, mut window) = read(cx).await;
+    let paper = view.read_with(&window, |view, _| view.paper().clone());
+    wait(&mut window, |cx| paper.read_with(cx, |paper, _| paper.has_standby())).await;
+    (folder, paper, view, window)
+}
+
+#[gpui::test]
+async fn a_save_shows_the_changed_page_before_the_exact_build(cx: &mut TestAppContext) {
+    let (folder, paper, view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        ..Default::default()
+    });
+    rest(cx);
+    let place = view.read_with(cx, |view, _| view.place());
+    let before = caret(&view, cx).unwrap();
+    let outcome = paper.read_with(cx, |paper, _| paper.outcome().cloned());
+    let revision = paper.read_with(cx, |paper, _| paper.revision().unwrap());
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    glimpsed(&paper, cx);
+    paper.read_with(cx, |paper, _| {
+        assert!(paper.shows_glimpse());
+        assert_eq!(paper.state(), BuildState::Building);
+        assert_eq!(paper.outcome().cloned(), outcome);
+        assert!(paper.revision().unwrap() > revision);
+    });
+    let glimpse = paper.read_with(cx, |paper, _| paper.revision().unwrap());
+    assert!(words(&paper, 0, cx).contains("TidesWepresent"));
+    assert_eq!(view.read_with(cx, |view, _| view.place()), place);
+    wait(cx, |cx| caret(&view, cx).is_some()).await;
+    assert_eq!(caret(&view, cx).unwrap().0, before.0);
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)).await;
+    paper.read_with(cx, |paper, _| {
+        assert!(!paper.shows_glimpse());
+        assert!(paper.revision().unwrap() > glimpse);
+        assert_ne!(paper.outcome().cloned(), outcome);
+    });
+    assert!(words(&paper, 0, cx).contains("TidesWepresent"));
+    assert_eq!(view.read_with(cx, |view, _| view.place()), place);
+}
+
+#[gpui::test]
+async fn a_save_without_a_glimpse_changes_nothing_until_the_build(cx: &mut TestAppContext) {
+    let (folder, paper, view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let loads = Rc::new(RefCell::new(0));
+    cx.update(|_, cx| {
+        let loads = loads.clone();
+        cx.subscribe(&paper, move |_, event, _| {
+            if let PaperEvent::Loaded = event {
+                *loads.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+    let place = view.read_with(cx, |view, _| view.place());
+    let revision = paper.read_with(cx, |paper, _| paper.revision());
+    let root = edit(&folder, "We present", "\\nosuchtide We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Failed)).await;
+    assert_eq!(*loads.borrow(), 0);
+    assert_eq!(paper.read_with(cx, |paper, _| paper.revision()), revision);
+    assert!(!paper.read_with(cx, |paper, _| paper.shows_glimpse()));
+    assert_eq!(view.read_with(cx, |view, _| view.place()), place);
+}
+
+#[gpui::test]
+async fn a_preamble_edit_shows_only_the_exact_build(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let shown = shown.clone();
+        cx.subscribe(&paper, move |paper, event, cx| {
+            if let PaperEvent::Loaded = event {
+                shown.borrow_mut().push(paper.read(cx).shows_glimpse());
+            }
+        })
+        .detach();
+    });
+    let revision = paper.read_with(cx, |paper, _| paper.revision().unwrap());
+    let root = edit(&folder, "\\date{December 2026}", "\\date{Spring Tide}");
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)).await;
+    assert!(words(&paper, 0, cx).contains("SpringTide"));
+    assert!(paper.read_with(cx, |paper, _| paper.revision().unwrap()) > revision);
+    assert!(!shown.borrow().is_empty());
+    assert!(shown.borrow().iter().all(|glimpse| !glimpse));
+}
+
+#[gpui::test]
+async fn two_quick_saves_never_show_the_first(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let shown = shown.clone();
+        cx.subscribe(&paper, move |paper, event, cx| {
+            if let PaperEvent::Loaded = event {
+                let document = paper.read(cx).pdf().unwrap().document.clone();
+                shown.borrow_mut().push(document);
+            }
+        })
+        .detach();
+    });
+    let steps = [
+        ("We present", "Tides We present", "Tides We present", "Tides Waves We present", "TidesWepresent", "TidesWavesWe"),
+        ("Waves We", "Waves Swell We", "Swell We", "Swell Surge We", "SwellWepresent", "SwellSurgeWe"),
+    ];
+    for (shown_first, (from, to, again, then, stale, last)) in [true, false].into_iter().zip(steps) {
+        let root = edit(&folder, from, to);
+        paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+        if shown_first {
+            glimpsed(&paper, cx);
+        } else {
+            cx.executor().tick();
+        }
+        let root = edit(&folder, again, then);
+        paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+        shown.borrow_mut().clear();
+        wait(cx, |cx| {
+            paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+        })
+        .await;
+        assert!(words(&paper, 0, cx).contains(last));
+        assert!(!shown.borrow().is_empty());
+        for document in shown.borrow().iter() {
+            let text = document.text(0).wait().unwrap();
+            let words: String = text.glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+            assert!(!words.contains(stale), "{words}");
+        }
+        let start = Instant::now();
+        while engines(&folder) != 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", engines(&folder));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[gpui::test]
+async fn a_jump_past_the_cut_lands_on_the_old_page(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = folder.root();
+    let at = |text: &str| {
+        let line = text.lines().position(|line| line.starts_with("\\bibliography{")).unwrap();
+        Position { line: line as u32, column: 1 }
+    };
+    let text = std::fs::read_to_string(&root).unwrap();
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    let source = Source { path: &root, position: at(&text), text: Some(&text) };
+    let old = pdf.forward(source, None).unwrap().page;
+    let edited = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[edited], cx));
+    glimpsed(&paper, cx);
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    assert!(old >= pdf.glimpse_pages().unwrap());
+    let text = std::fs::read_to_string(&root).unwrap();
+    let source = Source { path: &root, position: at(&text), text: Some(&text) };
+    assert_eq!(pdf.forward(source, None).map(|spot| spot.page), Some(old));
+}
+
+#[gpui::test]
+async fn a_jump_from_an_old_page_follows_the_editor(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let edited = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[edited], cx));
+    glimpsed(&paper, cx);
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    let page = pdf.document.page_count() - 1;
+    assert!(page >= pdf.glimpse_pages().unwrap());
+    let glyphs = pdf.document.text(page).wait().unwrap().glyphs.len();
+    let jump = (glyphs / 2..glyphs)
+        .find_map(|glyph| pdf.inverse(page, At::Glyph(glyph), &[]))
+        .unwrap();
+    assert_ne!(jump.origin.path, folder.root());
+    let text = std::fs::read_to_string(&jump.origin.path).unwrap();
+    let moved = jump.follow(&format!("%\n{text}"));
+    assert_eq!(moved.line, jump.origin.position.line + 1);
+}
+
+fn engines(folder: &Folder) -> usize {
+    let found = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg(folder.cache.path().file_name().unwrap())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&found.stdout).lines().count()
+}
+
+fn engines_after_quit(folder: &Folder) -> usize {
+    let start = Instant::now();
+    while engines(folder) > 0 && start.elapsed() < STOP_AT_QUIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engines(folder)
+}
+
+async fn no_engine(folder: &Folder, cx: &mut TestAppContext) {
+    let start = Instant::now();
+    while engines(folder) > 0 {
+        cx.run_until_parked();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui::test]
+async fn no_engine_stays_after_the_pane_or_zed_is_closed(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    for (quit, saving) in [(false, false), (false, true), (true, true)] {
+        let (paper, view, mut window) = show(&folder, &project, cx);
+        wait(&mut window, |cx| {
+            paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+        })
+        .await;
+        assert!(engines(&folder) > 0);
+        if saving {
+            let root = edit(&folder, "We present", "Tides We present");
+            paper.update(&mut window, |paper, cx| paper.build_saved(&[root], cx));
+        }
+        if quit {
+            cx.update(|cx| cx.shutdown());
+        } else {
+            drop(view);
+            drop(paper);
+            window.update(|window, _| window.remove_window());
+        }
+        no_engine(&folder, cx).await;
+    }
+}
+
+#[gpui::test]
+async fn no_engine_stays_after_a_close_and_a_quit_at_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+    })
+    .await;
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(&mut window, |paper, cx| paper.build_saved(&[root], cx));
+    drop(view);
+    drop(paper);
+    window.update(|window, _| window.remove_window());
+    cx.update(|cx| cx.shutdown());
+    let left = engines_after_quit(&folder);
+    no_engine(&folder, cx).await;
+    assert_eq!(left, 0);
+}
+
+#[gpui::test]
+async fn no_engine_stays_after_a_quit_while_a_stale_standby_wakes(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, _view, mut window) = show(&folder, &project, cx);
+    wait(&mut window, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready && paper.has_standby())
+    })
+    .await;
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(&mut window, |paper, cx| paper.build_saved(&[root], cx));
+    glimpsed(&paper, &mut window);
+    std::fs::write(folder.paper.path().join("extra.tex"), "").unwrap();
+    let start = Instant::now();
+    while paper.read_with(&window, |paper, _| paper.state() == BuildState::Building) {
+        if !window.executor().tick() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() < PATIENCE);
+    }
+    cx.update(|cx| cx.shutdown());
+    let left = engines_after_quit(&folder);
+    no_engine(&folder, cx).await;
+    assert_eq!(left, 0);
+}
+
+#[gpui::test]
+async fn a_jump_from_after_the_last_record_of_a_file_finds_its_page(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = folder.root();
+    let bib = root.with_file_name("refs.bib");
+    let spots = |pdf: &Pdf| {
+        [&root, &bib].map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let line = if *path == root { text.lines().count() - 1 } else { 1 };
+            let position = Position { line: line as u32, column: 0 };
+            let source = Source { path, position, text: Some(&text) };
+            pdf.forward(source, None).map(|spot| spot.page)
+        })
+    };
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    let before = spots(&pdf);
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    let section = root.with_file_name("sections").join("observations.tex");
+    let text = std::fs::read_to_string(&section).unwrap();
+    std::fs::write(&section, text.replacen("A fuller account", "Tides A fuller account", 1)).unwrap();
+    paper.update(cx, |paper, cx| paper.build_saved(&[section], cx));
+    glimpsed(&paper, cx);
+    let pdf = paper.read_with(cx, |paper, _| paper.pdf().cloned().unwrap());
+    assert_eq!(spots(&pdf), before, "{:?}", pdf.glimpse_pages());
+}
+
+#[gpui::test]
+async fn a_glimpse_in_flight_keeps_no_standby_of_old_options(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = folder.root();
+    let diagram = root.with_file_name("figures").join("diagram.tex");
+    let target = build::figure(&diagram, &root).unwrap();
+    let figure = cx.update(|_, cx| Paper::open(target, cx));
+    wait(cx, |cx| figure.read_with(cx, |figure, _| figure.state() == BuildState::Ready)).await;
+    let edited = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[edited], cx));
+    let change = |options: &mut Options| options.stop_at_first_error = !options.stop_at_first_error;
+    figure.update(cx, |figure, cx| figure.change_options(change, cx));
+    glimpsed(&paper, cx);
+    let options = paper.read_with(cx, |paper, _| (paper.standby_options(), *paper.options()));
+    assert!(options.0.is_none_or(|held| held == options.1), "{options:?}");
+    wait(cx, |cx| {
+        let ready = |paper: &Entity<Paper>| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready);
+        ready(&figure) && ready(&paper) && paper.read_with(cx, |paper, _| paper.has_standby())
+    })
+    .await;
+    let options = paper.read_with(cx, |paper, _| (paper.standby_options(), *paper.options()));
+    assert_eq!(options.0, Some(options.1));
 }
