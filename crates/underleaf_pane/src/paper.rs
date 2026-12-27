@@ -132,6 +132,12 @@ impl Paper {
             .flatten()
             .and_then(|switches| serde_json::from_str(&switches).ok())
             .unwrap_or_default();
+        let options = KeyValueStore::global(cx)
+            .read_kvp(&options_key(&target.root))
+            .log_err()
+            .flatten()
+            .and_then(|options| serde_json::from_str(&options).ok())
+            .unwrap_or_default();
         let first = guarded(cx, {
             let target = target.clone();
             move || {
@@ -187,7 +193,7 @@ impl Paper {
             outcome: None,
             fault: None,
             state: BuildState::Building,
-            options: Options::default(),
+            options,
             dark,
             switches,
             started: None,
@@ -283,6 +289,16 @@ impl Paper {
 
     pub fn change_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
         change(&mut self.options);
+        let options = self.options;
+        if let Some(text) = serde_json::to_string(&options).log_err() {
+            let key = options_key(self.root());
+            let store = KeyValueStore::global(cx);
+            cx.background_spawn(async move { store.write_kvp(key, text).await })
+                .detach_and_log_err(cx);
+        }
+        for other in self.others(cx) {
+            other.update(cx, |other, _| other.options = options);
+        }
         self.build(cx);
     }
 
@@ -324,15 +340,18 @@ impl Paper {
         self.share_look(cx);
     }
 
-    fn share_look(&mut self, cx: &mut Context<Self>) {
+    fn others(&self, cx: &mut Context<Self>) -> Vec<Entity<Self>> {
         let own = cx.entity_id();
         let papers = cx.default_global::<Papers>().0.iter();
-        let others: Vec<_> = papers
+        papers
             .filter(|(key, _)| key.0 == self.target.root)
             .filter_map(|(_, paper)| paper.upgrade())
             .filter(|paper| paper.entity_id() != own)
-            .collect();
-        for other in others {
+            .collect()
+    }
+
+    fn share_look(&mut self, cx: &mut Context<Self>) {
+        for other in self.others(cx) {
             let (dark, switches) = (self.dark, self.switches.clone());
             other.update(cx, |other, cx| {
                 other.dark = dark;
@@ -668,6 +687,10 @@ pub fn set_follows(follows: bool, cx: &App) {
 
 fn switches_key(root: &Path) -> String {
     format!("underleaf-figures:{}", root.display())
+}
+
+fn options_key(root: &Path) -> String {
+    format!("underleaf-options:{}", root.display())
 }
 
 fn dark_key(root: &Path) -> String {

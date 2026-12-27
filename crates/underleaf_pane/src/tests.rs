@@ -1598,6 +1598,31 @@ async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+async fn draft_mode_is_kept_for_the_paper(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let _project = real_project(&folder, cx).await;
+    let open = |cx: &mut TestAppContext| {
+        cx.update(|cx| Paper::open(build::paper(&folder.root()), cx))
+    };
+    let paper = open(cx);
+    paper.update(cx, |paper, cx| {
+        paper.change_options(|options| options.draft = true, cx)
+    });
+    drop(paper);
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let paper = open(cx);
+        if paper.read_with(cx, |paper, _| paper.options().draft) {
+            break;
+        }
+        drop(paper);
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn the_source_is_checked_without_a_line_twice() {
     let home = tempfile::tempdir().unwrap();
