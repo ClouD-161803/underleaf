@@ -1681,7 +1681,7 @@ impl PdfView {
                     ),
             )
             .child(
-                IconButton::new("fit-page", IconName::Maximize)
+                IconButton::new("fit-page", IconName::MaximizeAlt)
                     .icon_size(IconSize::Small)
                     .toggle_state(mode == Mode::FitPage)
                     .tooltip(|_, cx| Tooltip::for_action(text::FIT_PAGE, &FitPage, cx))
