@@ -233,6 +233,15 @@ impl View {
         }
     }
 
+    pub fn settle_caret(&mut self, source: &impl PageSource) -> Result<Option<Caret>, usize> {
+        let caret = motion::ensure_caret(self.caret, &self.viewport, source)?;
+        if caret != self.caret {
+            self.caret = caret;
+            self.desired_x = None;
+        }
+        Ok(caret)
+    }
+
     pub fn caret_rects(&self, source: &impl PageSource) -> Option<CaretRects> {
         let caret = self.caret?;
         motion::caret_rects_for(caret, source)
@@ -633,15 +642,6 @@ impl View {
                 self.desired_x = None;
             }
         }
-    }
-
-    fn settle_caret(&mut self, source: &impl PageSource) -> Result<Option<Caret>, usize> {
-        let caret = motion::ensure_caret(self.caret, &self.viewport, source)?;
-        if caret != self.caret {
-            self.caret = caret;
-            self.desired_x = None;
-        }
-        Ok(caret)
     }
 
     fn search_origin(&self) -> (Caret, bool) {

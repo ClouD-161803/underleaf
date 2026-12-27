@@ -1400,6 +1400,42 @@ fn a_jump_to_a_page_without_text_moves_the_caret_there() {
 }
 
 #[test]
+fn settle_caret_gives_the_caret_where_a_motion_starts() {
+    let doc = twenty_page_doc();
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    let inside = Caret { page: 0, glyph: 30 };
+    view.set_caret(inside, &doc);
+    assert_eq!(view.settle_caret(&doc), Ok(Some(inside)));
+    assert_eq!(view.caret(), Some(inside));
+
+    view.viewport_mut().scroll_by(0.0, 8000.0);
+    let settled = view.settle_caret(&doc).unwrap().unwrap();
+    assert!(settled.page >= view.viewport().place().page);
+    assert_eq!(view.caret(), Some(settled));
+    let rects = view.caret_rects(&doc).unwrap();
+    let win = view
+        .viewport()
+        .rect_to_window(rects.page, rects.caret)
+        .unwrap();
+    assert!(win.y1 > 0.0 && win.y0 < 600.0);
+
+    let mut partial: Vec<Option<PageText>> = doc.iter().cloned().map(Some).collect();
+    partial[5] = None;
+    let mut view = View::new(sizes_of(&doc));
+    view.viewport_mut().set_window(800.0, 600.0);
+    view.viewport_mut().scroll_to_page(5);
+    assert_eq!(view.settle_caret(&partial), Err(5));
+    assert_eq!(view.caret(), None);
+    partial[5] = Some(doc[5].clone());
+    assert_eq!(
+        view.settle_caret(&partial),
+        Ok(Some(Caret { page: 5, glyph: 0 }))
+    );
+    assert_eq!(view.caret(), Some(Caret { page: 5, glyph: 0 }));
+}
+
+#[test]
 fn fit_text_reveal_does_not_shift_sideways_on_line_ends() {
     let mut lines = Vec::new();
     for i in 0..10 {
