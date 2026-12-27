@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-const KEEP: u64 = 2;
+const KEEP: u64 = 4;
 const LIMIT: Duration = Duration::from_secs(120);
+const IDLE: Duration = Duration::from_millis(300);
+const REFERENCES: &[&str] = &["\\input", "\\InputIfFileExists", "\\include"];
 const MARK: &str = "underleaf-shipped=";
 const DROPPED: &[&str] = &[
     "output-directory", "aux-directory", "jobname", "synctex", "recorder", "interaction", "halt-on-error",
@@ -34,7 +36,7 @@ const END: &str = "\\immediate\\write-1{underleaf-cut=\\the\\pdfelapsedtime}\\Ad
 const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "global", "csname", "newcommand", "renewcommand", "providecommand"];
 const NAMED: &[&str] = &["currfile.sty", "import.sty", "standalone.sty", "standalone.cls", "subfiles.sty", "subfiles.cls"];
 const UNSAFE: &[char] = &['%', '"', '{', '}', '\\', '#'];
-const NOISE: &[&str] = &["synctex.gz", "synctex", "fls", "fdb_latexmk", "blg", "log"];
+const NOISE: &[&str] = &["synctex", "fls", "fdb_latexmk", "blg", "log"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Glimpse {
@@ -61,6 +63,7 @@ struct Setup {
     synctex: PathBuf,
     frozen: bool,
     named: bool,
+    patience: Duration,
     reads: Vec<PathBuf>,
     lock: PathBuf,
 }
@@ -102,17 +105,17 @@ struct Process {
     reaped: bool,
 }
 
-static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static LIVE: Mutex<Vec<(i32, PathBuf)>> = Mutex::new(Vec::new());
 static HALTED: AtomicBool = AtomicBool::new(false);
 
-fn engines() -> MutexGuard<'static, Vec<i32>> {
+fn engines() -> MutexGuard<'static, Vec<(i32, PathBuf)>> {
     LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn halt() {
     let engines = engines();
     HALTED.store(true, Ordering::SeqCst);
-    for group in engines.iter() {
+    for (group, _) in engines.iter() {
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
 }
@@ -126,6 +129,13 @@ fn exited(pid: u32) -> bool {
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     let result = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) };
     result != 0 || info.si_signo != 0
+}
+
+fn cpu(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size) };
+    (read == size).then_some(info.pti_total_user + info.pti_total_system)
 }
 
 #[derive(Clone)]
@@ -154,7 +164,7 @@ impl Process {
         let group = self.child.id() as i32;
         let mut engines = engines();
         unsafe { libc::kill(-group, libc::SIGKILL) };
-        engines.retain(|engine| *engine != group);
+        engines.retain(|(engine, _)| *engine != group);
         drop(engines);
         self.reaped = true;
         self.child.wait().is_ok_and(|status| status.success())
@@ -203,6 +213,7 @@ impl Drop for Running {
 #[cfg(test)]
 thread_local! {
     pub(super) static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static PHASES: std::cell::RefCell<Vec<(&'static str, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -342,7 +353,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
     }
     let stem = run::stem(target);
     let home = clean(&target.folder());
-    if home.to_string_lossy().contains(UNSAFE) || target.root.to_string_lossy().contains(UNSAFE) {
+    if [&home, &real(&home), &target.root, &real(&target.root)].iter().any(|path| path.to_string_lossy().contains(UNSAFE)) {
         return None;
     }
     let synctex = home.join(format!("{stem}.synctex.gz"));
@@ -353,7 +364,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
     }
     let folder = target.root.parent()?.to_path_buf();
     for name in ["latexmkrc", ".latexmkrc"] {
-        if read(&folder.join(name)).is_some_and(|rc| rc.contains("ENV")) {
+        if read(&folder.join(name)).is_some_and(|rc| rc.contains("ENV") || rc.contains("ensure_path")) {
             return None;
         }
     }
@@ -401,6 +412,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
         synctex,
         frozen,
         named,
+        patience: Duration::from_secs_f32((2.0 * state.outcome.seconds).max(3.0)).min(LIMIT),
         reads,
         lock: home.join("lock"),
     })
@@ -437,9 +449,8 @@ fn resolve(folder: &Path, name: &str) -> Option<PathBuf> {
 
 fn input_of(root: &[Vec<u8>], folder: &Path, file: &Path, from: usize) -> Option<usize> {
     let file = real(file);
-    let text = text(root);
-    let live = live(&text);
-    let depth = depths(&text, 0);
+    let live = live(&text(root));
+    let depth = root_depths(root);
     let lines: Vec<&str> = live.split_inclusive('\n').collect();
     (from..root.len()).find(|at| {
         depth.get(*at) == Some(&0) && lines.get(*at).and_then(|line| input_name(line.as_bytes())).and_then(|name| resolve(folder, &name)).is_some_and(|path| path == file)
@@ -522,6 +533,94 @@ pub(super) fn depths(text: &str, start: i32) -> Vec<i32> {
     out
 }
 
+pub(super) fn root_depths(root: &[Vec<u8>]) -> Vec<i32> {
+    let begin = body(root).unwrap_or(0);
+    let mut out = vec![0; begin];
+    out.extend(depths(&text(&root[begin..]), 0));
+    out
+}
+
+fn references(lines: &[Vec<u8>], folder: &Path) -> Vec<(usize, PathBuf)> {
+    let live = live(&text(lines));
+    let mut out = Vec::new();
+    for (at, line) in live.split_inclusive('\n').enumerate() {
+        for word in REFERENCES {
+            let mut rest = line;
+            while let Some(found) = rest.find(word) {
+                rest = rest[found + word.len()..].trim_start();
+                let name = match rest.strip_prefix('{') {
+                    Some(inner) => inner.split('}').next(),
+                    None => rest.split(|c: char| c.is_whitespace() || c == '\\').next(),
+                };
+                if let Some(path) = name.and_then(|name| resolve(folder, name.trim())) {
+                    out.push((at, path));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sites(lines: &[Vec<u8>], folder: &Path, file: &Path) -> Vec<usize> {
+    references(lines, folder).into_iter().filter(|(_, path)| path == file).map(|(at, _)| at).collect()
+}
+
+fn nested(lines: &[Vec<u8>], folder: &Path, file: &Path, given: &[(PathBuf, &str)], seen: &mut Vec<PathBuf>) -> bool {
+    for (_, path) in references(lines, folder) {
+        if path == file || seen.contains(&path) || seen.len() > 64 {
+            continue;
+        }
+        seen.push(path.clone());
+        let Some(inner) = read_lines(&path, given) else { continue };
+        if !sites(&inner, folder, file).is_empty() || nested(&inner, folder, file, given, seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unsaved<'a>(given: &'a [(PathBuf, &'a str)], root: &'a Path) -> impl Iterator<Item = &'a (PathBuf, &'a str)> {
+    given.iter().filter(move |(path, text)| path != root && std::fs::read(path).ok().as_deref() != Some(text.as_bytes()))
+}
+
+fn extras_for(setup: &Setup, plan: &Plan, root: &[Vec<u8>], given: &[(PathBuf, &str)]) -> Option<Result<Vec<Extra>, PathBuf>> {
+    let begin = body(root)?;
+    let start = plan.child.as_ref().map_or(plan.point, |inner| inner.at + 1);
+    let mut extras = Vec::new();
+    let mut earlier: Option<(usize, PathBuf)> = None;
+    for (path, text) in unsaved(given, &real(&setup.root)) {
+        if nested(root, &setup.folder, path, given, &mut Vec::new()) {
+            return None;
+        }
+        let found = sites(root, &setup.folder, path);
+        if let Some(inner) = plan.child.as_ref().filter(|inner| inner.path == *path) {
+            if found != [inner.at] {
+                return None;
+            }
+            continue;
+        }
+        if setup.named {
+            return None;
+        }
+        let at = input_of(root, &setup.folder, path, begin)?;
+        if found != [at] {
+            return None;
+        }
+        if at < start {
+            if earlier.as_ref().is_none_or(|(first, _)| at < *first) {
+                earlier = Some((at, path.clone()));
+            }
+            continue;
+        }
+        extras.push(Extra { at, path: path.clone(), lines: lines(text.as_bytes()) });
+    }
+    if let Some((_, path)) = earlier {
+        return Some(Err(path));
+    }
+    extras.sort_by_key(|extra| extra.at);
+    Some(Ok(extras))
+}
+
 fn quiet(depths: &[i32], lines: &[Vec<u8>], at: usize) -> bool {
     depths.get(at) == Some(&0) && depths.get(at + 1) == Some(&0) && lines.get(at).is_some_and(|line| blank(line))
 }
@@ -546,7 +645,7 @@ fn read_lines(path: &Path, given: &[(PathBuf, &str)]) -> Option<Lines> {
 
 fn plan_for(setup: &Setup, root: Lines, edit: Option<&Edit>, given: &[(PathBuf, &str)]) -> Option<Plan> {
     let begin = body(&root)?;
-    let depth = depths(&text(&root), 0);
+    let depth = root_depths(&root);
     let point = Plan { root: root.clone(), child: None, point: begin };
     let Some(edit) = edit else { return Some(point) };
     if real(&edit.file) == real(&setup.root) {
@@ -567,10 +666,17 @@ fn rewritten(line: &[u8], fifo: &Path) -> Vec<u8> {
 }
 
 fn open(path: &Path, watch: &Watch) -> Option<File> {
+    let mut last = (cpu(watch.pid), Instant::now());
     loop {
         match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => return Some(file),
             Err(error) if error.raw_os_error() == Some(libc::ENXIO) && watch.go() => {
+                let now = cpu(watch.pid);
+                if now != last.0 {
+                    last = (now, Instant::now());
+                } else if last.1.elapsed() > IDLE {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_micros(500));
             }
             Err(_) => return None,
@@ -672,7 +778,10 @@ fn digest(bytes: &[u8]) -> u64 {
 }
 
 fn skipped(name: &str, folder: &Path) -> bool {
-    let Some((stem, kind)) = name.split_once('.') else { return false };
+    if name.ends_with(".synctex.gz") {
+        return true;
+    }
+    let Some((stem, kind)) = name.rsplit_once('.') else { return false };
     NOISE.contains(&kind) || kind == "pdf" && folder.join(format!("{stem}.tex")).is_file()
 }
 
@@ -705,8 +814,12 @@ fn number(entry: &std::fs::DirEntry) -> Option<u64> {
 fn fresh_folder(fast: &Path) -> Option<PathBuf> {
     let numbers: Vec<u64> = std::fs::read_dir(fast).ok()?.flatten().filter_map(|entry| number(&entry)).collect();
     let mut next = numbers.iter().max().map_or(1, |max| max + 1);
+    let live: Vec<PathBuf> = engines().iter().map(|(_, folder)| folder.clone()).collect();
     for old in numbers.iter().filter(|old| **old + KEEP < next) {
-        let _ = std::fs::remove_dir_all(fast.join(old.to_string()));
+        let folder = fast.join(old.to_string());
+        if !live.contains(&folder) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
     loop {
         let folder = fast.join(next.to_string());
@@ -728,6 +841,10 @@ fn only(folder: &Path) -> String {
 }
 
 pub(super) fn confined() -> bool {
+    #[cfg(test)]
+    if OPEN.with(|open| open.get()) {
+        return false;
+    }
     static WORKS: OnceLock<bool> = OnceLock::new();
     *WORKS.get_or_init(|| {
         let mut probe = Command::new(SANDBOX);
@@ -749,6 +866,8 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
     drop(lock);
     let feed = folder.join("feed");
     std::fs::create_dir(&feed).ok()?;
+    let temp = folder.join("temp");
+    std::fs::create_dir(&temp).ok()?;
     let root_fifo = feed.join("root.tex");
     mkfifo(&root_fifo)?;
     let mut fifos = vec![(root_fifo.clone(), setup.root.clone())];
@@ -769,6 +888,7 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
     command
         .current_dir(&setup.folder)
         .env("PATH", &setup.path)
+        .env("TMPDIR", &temp)
         .env_remove("UNDERLEAF_DEPTH")
         .envs(WIDE.iter().copied())
         .args(&setup.args)
@@ -794,7 +914,7 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
         return None;
     }
     let child = command.spawn().ok()?;
-    engines.push(child.id() as i32);
+    engines.push((child.id() as i32, folder.clone()));
     drop(engines);
     let process = Process { child, reaped: false };
     let stop = Arc::new(AtomicBool::new(false));
@@ -909,7 +1029,7 @@ struct Now {
 
 fn cut(plan: &Plan, now: &Now, from: Spot, layout: &Layout, last: u32, root: &Path) -> Option<Spot> {
     let begin = body(&now.root)?;
-    let depth = depths(&text(&now.root), 0);
+    let depth = root_depths(&now.root);
     let live = live(&text(&now.root));
     let end = live.split_inclusive('\n').position(|line| line.contains("\\end{document}"))?;
     let child = plan.child.as_ref().zip(now.child.as_ref());
@@ -1016,7 +1136,7 @@ fn feed_root(root: &mut File, lines: &[Vec<u8>], from: usize, to: usize, extras:
 
 fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) -> Option<Glimpse> {
     let Run { setup, plan, now, extras, cut, least, begun } = job;
-    let watch = Watch { stop: running.stop.clone(), cancel: Some(cancel.clone()), until: begun + LIMIT, pid: running.process.child.id() };
+    let watch = Watch { stop: running.stop.clone(), cancel: Some(cancel.clone()), until: begun + setup.patience, pid: running.process.child.id() };
     let ending: Vec<u8> = if cut.is_some() { END.as_bytes().to_vec() } else { Vec::new() };
     let root_end = match cut {
         Some(Spot::Root(at)) => at,
@@ -1050,11 +1170,14 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
     fed?;
     #[cfg(test)]
     PHASES.with(|phases| phases.borrow_mut().push(("fed", begun.elapsed().as_secs_f32())));
-    if !wait(&mut running.process, cancel, begun + LIMIT)? {
+    if !wait(&mut running.process, cancel, begun + setup.patience)? {
         return None;
     }
     let pdf = running.folder.join(format!("{}.pdf", setup.stem));
     let log = read(&running.folder.join(format!("{}.log", setup.stem)))?;
+    if log.contains("runsystem(") {
+        return None;
+    }
     let pages = match cut {
         Some(_) => shipped(&log)?,
         None => written(&log)?,
@@ -1103,7 +1226,7 @@ impl Standby {
 
     fn glimpse_from(mut self, saved: &[PathBuf], given: &[(PathBuf, &str)], cancel: &Cancel) -> Option<Glimpse> {
         let begun = Instant::now();
-        let Fed { pipes, pages } = take(&mut self.running, cancel, begun + LIMIT)?;
+        let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
         let now = Now {
             root: read_lines(&real(&self.setup.root), given)?,
             child: match &self.plan.child {
@@ -1122,20 +1245,11 @@ impl Standby {
         if !changed.iter().all(|path| body_child(path).is_some()) {
             return None;
         }
-        let forced = changed.iter().min_by_key(|path| body_child(path)).cloned();
-        let start = self.plan.child.as_ref().map_or(self.plan.point, |inner| inner.at + 1);
-        let mut extras = Vec::new();
-        for (path, text) in given {
-            if fed(path) || std::fs::read(path).ok().as_deref() == Some(text.as_bytes()) {
-                continue;
-            }
-            if self.setup.named {
-                return None;
-            }
-            let at = input_of(&now.root, &self.setup.folder, path, start)?;
-            extras.push(Extra { at, path: path.clone(), lines: lines(text.as_bytes()) });
-        }
-        extras.sort_by_key(|extra| extra.at);
+        let (extras, earlier) = match extras_for(&self.setup, &self.plan, &now.root, given)? {
+            Ok(extras) => (extras, None),
+            Err(path) => (Vec::new(), Some(path)),
+        };
+        let forced = changed.iter().chain(earlier.iter()).min_by_key(|path| body_child(path)).cloned();
         let changed_root = first_change(&self.plan.root, &now.root);
         let changed_child = match (&self.plan.child, &now.child) {
             (Some(inner), Some(lines)) => first_change(&inner.lines, lines),
@@ -1163,7 +1277,7 @@ impl Standby {
                 (spot, _) => order(spot) >= order(point),
             });
         let mut layout = Layout { pages: &pages, kept: Kept::of(&self.setup.synctex), folder: &self.setup.folder, shifts: HashMap::new() };
-        layout.shift(&self.setup.root, &now.root);
+        layout.shift(&root, &now.root);
         if let (Some(inner), Some(lines)) = (&self.plan.child, &now.child) {
             layout.shift(&inner.path, lines);
         }
@@ -1174,7 +1288,7 @@ impl Standby {
         });
         let (edit, page, from) = match first.filter(|_| forced.is_none()) {
             Some(Spot::Root(line)) => {
-                (Edit { file: self.setup.root.clone(), line }, layout.near(&self.setup.root, line, now.root.len()), Spot::Root(line))
+                (Edit { file: self.setup.root.clone(), line }, layout.near(&root, line, now.root.len()), Spot::Root(line))
             }
             Some(Spot::Child(line)) => {
                 let inner = self.plan.child.as_ref()?;
@@ -1199,7 +1313,7 @@ impl Standby {
         };
         let _ = std::fs::write(self.setup.fast.join("edit.json"), serde_json::to_vec(&edit).unwrap_or_default());
         if warm {
-            let cut = cut_after(&self.plan, &now, from, &layout, page, &self.setup.root);
+            let cut = cut_after(&self.plan, &now, from, &layout, page, &root);
             let job = Run { setup: &self.setup, plan: &self.plan, now: &now, extras: &extras, cut, least: page, begun };
             return finish(job, &mut self.running, pipes, cancel);
         }
@@ -1212,9 +1326,7 @@ impl Standby {
         #[cfg(test)]
         COLD.with(|cold| cold.set(true));
         let plan = Plan { point: 0, ..plan_for(&self.setup, now.root.clone(), Some(&edit), given)? };
-        if extras.iter().any(|extra| plan.child.as_ref().is_some_and(|inner| extra.at <= inner.at)) {
-            return None;
-        }
+        let Ok(extras) = extras_for(&self.setup, &plan, &plan.root, given)? else { return None };
         let now = Now { root: plan.root.clone(), child: plan.child.as_ref().map(|inner| inner.lines.clone()) };
         let from = match (&plan.child, &edit) {
             (Some(_), edit) => Spot::Child(edit.line),
@@ -1223,8 +1335,8 @@ impl Standby {
         };
         let mut seeds = Vec::new();
         let mut running = launch(&self.setup, &plan, &mut seeds, false)?;
-        let fed = take(&mut running, cancel, begun + LIMIT)?;
-        let cut = cut_after(&plan, &now, from, &layout, page, &self.setup.root);
+        let fed = take(&mut running, cancel, begun + self.setup.patience)?;
+        let cut = cut_after(&plan, &now, from, &layout, page, &root);
         let job = Run { setup: &self.setup, plan: &plan, now: &now, extras: &extras, cut, least: page, begun };
         finish(job, &mut running, fed.pipes, cancel)
     }
@@ -1352,20 +1464,16 @@ pub fn standby(target: &Target, options: &Options, texts: &[(PathBuf, String)]) 
     let begin = body(&root)?;
     let edit: Option<Edit> = std::fs::read(setup.fast.join("edit.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let mut plan = plan_for(&setup, root, edit.as_ref(), &given)?;
-    let mut first = None;
-    for (path, text) in &given {
-        let fed = *path == real(&setup.root) || plan.child.as_ref().is_some_and(|inner| *path == inner.path);
-        if fed || std::fs::read(path).ok().as_deref() == Some(text.as_bytes()) {
-            continue;
-        }
-        if setup.named {
-            return None;
-        }
-        let at = input_of(&plan.root, &setup.folder, path, begin)?;
-        first = Some(first.map_or(at, |first: usize| first.min(at)));
+    let whole = Plan { root: plan.root.clone(), child: None, point: begin };
+    let first = match extras_for(&setup, &whole, &plan.root, &given)? {
+        Ok(extras) => extras.iter().map(|extra| extra.at).filter(|at| plan.child.as_ref().is_none_or(|inner| *at != inner.at)).min(),
+        Err(_) => return None,
+    };
+    if plan.child.as_ref().is_some_and(|inner| unsaved(&given, &real(&setup.root)).any(|(path, _)| *path == inner.path) && sites(&plan.root, &setup.folder, &inner.path) != [inner.at]) {
+        return None;
     }
     if let Some(at) = first {
-        let depth = depths(&text(&plan.root), 0);
+        let depth = root_depths(&plan.root);
         let point = paragraph(&plan.root, &depth, at, begin);
         plan = match &plan.child {
             Some(inner) if inner.at < at => plan,
