@@ -314,6 +314,51 @@ fn nearest_visible_glyph_in_line(pt: &PageText, line: &Range<usize>, vis: Rect) 
     best.map(|(i, _)| i)
 }
 
+pub(crate) fn page_in_window(page: usize, viewport: &Viewport) -> bool {
+    let win_size = viewport.window_size();
+    win_size.width <= 0.0
+        || win_size.height <= 0.0
+        || viewport.visible().iter().any(|vp| vp.page == page)
+}
+
+fn caret_in_window(caret: Caret, viewport: &Viewport, source: &impl PageSource) -> bool {
+    if !page_in_window(caret.page, viewport) {
+        return false;
+    }
+    match source.page_text(caret.page) {
+        Some(pt) if !pt.glyphs.is_empty() => caret_is_visible(caret, viewport, source),
+        _ => true,
+    }
+}
+
+fn caret_near(
+    page: usize,
+    glyph: usize,
+    source: &impl PageSource,
+) -> Result<Option<Caret>, usize> {
+    let pt = source.page_text(page).ok_or(page)?;
+    if !pt.glyphs.is_empty() {
+        return Ok(Some(Caret {
+            page,
+            glyph: glyph.min(pt.glyphs.len() - 1),
+        }));
+    }
+    if let Some(next) = next_text_page(page, source)? {
+        return Ok(Some(Caret {
+            page: next,
+            glyph: 0,
+        }));
+    }
+    if let Some(prev) = prev_text_page(page, source)? {
+        let prev_pt = source.page_text(prev).ok_or(prev)?;
+        return Ok(Some(Caret {
+            page: prev,
+            glyph: prev_pt.glyphs.len() - 1,
+        }));
+    }
+    Ok(None)
+}
+
 pub(crate) fn ensure_caret(
     current: Option<Caret>,
     viewport: &Viewport,
@@ -321,28 +366,9 @@ pub(crate) fn ensure_caret(
 ) -> Result<Option<Caret>, usize> {
     if let Some(c) = current
         && c.page < source.page_count()
+        && caret_in_window(c, viewport, source)
     {
-        let pt = source.page_text(c.page).ok_or(c.page)?;
-        if !pt.glyphs.is_empty() {
-            return Ok(Some(Caret {
-                page: c.page,
-                glyph: c.glyph.min(pt.glyphs.len() - 1),
-            }));
-        }
-        if let Some(next) = next_text_page(c.page, source)? {
-            return Ok(Some(Caret {
-                page: next,
-                glyph: 0,
-            }));
-        }
-        if let Some(prev) = prev_text_page(c.page, source)? {
-            let prev_pt = source.page_text(prev).ok_or(prev)?;
-            return Ok(Some(Caret {
-                page: prev,
-                glyph: prev_pt.glyphs.len() - 1,
-            }));
-        }
-        return Ok(None);
+        return caret_near(c.page, c.glyph, source);
     }
     if let Some(vis) = visible_caret(viewport, source)? {
         return Ok(Some(vis));
