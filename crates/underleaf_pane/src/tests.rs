@@ -1026,6 +1026,34 @@ async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_click_that_shakes_does_not_select(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    let word = "Ha";
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.find_word(word).is_some())
+    })
+    .await;
+    let (first, second) = view.read_with(cx, |view, _| view.find_word(word).unwrap());
+    let edge = point((first.x + second.x) / 2.0, first.y);
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: edge - point(px(1.5), px(0.0)),
+            click_count,
+            ..Default::default()
+        });
+        let after = edge + point(px(1.5), px(0.0));
+        cx.simulate_mouse_move(after, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(after, MouseButton::Left, Default::default());
+        let selecting = view.read_with(cx, |view, _| view.is_selecting());
+        assert!(!selecting, "{click_count}");
+    }
+}
+
+#[gpui::test]
 async fn a_zoom_stays_at_the_pointer_and_renders_at_its_end(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;

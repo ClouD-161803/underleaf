@@ -62,6 +62,7 @@ const WHEEL_ZOOM: f32 = 0.004;
 const FLIP: Duration = Duration::from_millis(400);
 const GESTURE: Duration = Duration::from_millis(150);
 const LOOKED: Duration = Duration::from_secs(2);
+const DRAG: Pixels = px(4.0);
 const SCHEMES: &[&str] = &["http://", "https://", "mailto:"];
 
 #[derive(Clone, PartialEq)]
@@ -191,7 +192,7 @@ pub struct PdfView {
     gesture: Option<(Gesture, Instant)>,
     scrolled: bool,
     followed: Option<(PathBuf, u32)>,
-    pressed: bool,
+    pressed: Option<Point<Pixels>>,
     follows: bool,
     sent: Option<(PathBuf, Position)>,
     flip: Option<Flip>,
@@ -238,7 +239,7 @@ impl PdfView {
             gesture: None,
             scrolled: false,
             followed: None,
-            pressed: false,
+            pressed: None,
             follows: follows(cx),
             sent: None,
             flip: None,
@@ -319,7 +320,7 @@ impl PdfView {
         self.search = None;
         self.waiting = None;
         self.queued.clear();
-        self.pressed = false;
+        self.pressed = None;
         self.settle = None;
         self.fixes = (0, 0);
         self.unseen = None;
@@ -675,6 +676,11 @@ impl PdfView {
     pub fn query(&self, cx: &App) -> Option<String> {
         let search = self.search.as_ref().filter(|search| search.open)?;
         Some(search.input.read(cx).text(cx))
+    }
+
+    #[cfg(test)]
+    pub fn is_selecting(&self) -> bool {
+        self.view.is_selecting()
     }
 
     #[cfg(test)]
@@ -1386,7 +1392,8 @@ impl PdfView {
         let Some((clicked, hit)) = clicked else {
             return;
         };
-        self.pressed = matches!(clicked, Ok(Some(_)));
+        self.pressed = (matches!(clicked, Ok(Some(_))) && event.click_count == 1)
+            .then_some(event.position);
         if let Err(page) = clicked {
             self.request_text(page, cx);
         }
@@ -1399,12 +1406,18 @@ impl PdfView {
     }
 
     fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.pressed = false;
+        self.pressed = None;
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pressed &= event.dragging();
-        if !self.pressed {
+        if !event.dragging() {
+            self.pressed = None;
+        }
+        let Some(pressed) = self.pressed else {
+            return;
+        };
+        let moved = event.position - pressed;
+        if !self.view.is_selecting() && moved.x.abs().max(moved.y.abs()) < DRAG {
             return;
         }
         let (x, y) = self.local(event.position);
