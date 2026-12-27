@@ -516,6 +516,24 @@ fn outlined_text_is_read_once() {
 }
 
 #[test]
+fn text_that_a_clip_hides_is_not_read() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>";
+    let content = stream(
+        "q 0 100 200 100 re W n BT /F 12 Tf 20 150 Td (seen) Tj 0 -100 Td (hidden) Tj ET Q \
+         q 100 0 100 100 re W n BT /F 12 Tf 95 20 Td (edge) Tj ET Q",
+    );
+    let bytes = assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        PAGES,
+        page,
+        &content,
+        FONT,
+    ]);
+    let text = Document::from_bytes(bytes).unwrap().text(0).wait().unwrap();
+    assert_eq!(joined(&text.glyphs), "seenedge");
+}
+
+#[test]
 fn a_file_that_is_still_written_is_an_error() {
     let bytes = build("cut", SOURCE);
     assert!(Document::from_bytes(bytes.clone()).is_ok());

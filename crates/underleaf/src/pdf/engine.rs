@@ -15,7 +15,7 @@ use hayro::hayro_interpret::{
 };
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
-use hayro::kurbo::{self, Affine, BezPath, Point, Shape};
+use hayro::kurbo::{self, Affine, BezPath, Point, Shape, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
@@ -306,7 +306,14 @@ fn drawing<'a>(
     Ok(found)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BROKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sketch<'a>(page: &'a Page<'a>, cache: &InterpreterCache<'a>, alone: bool) -> Drawing {
+    #[cfg(test)]
+    assert!(!BROKEN.get());
     let (width, height) = page.render_dimensions();
     let mut sketch = Sketch::new(width, height, alone);
     walk(page, cache, &mut sketch);
@@ -412,9 +419,8 @@ fn render<'a>(
             y1: point(y + height),
         },
     };
-    if let Theme::Dark(palette) = &request.theme
-        && let Ok(drawing) = drawing(pdf, walks, pages, request.page)
-    {
+    if let Theme::Dark(palette) = &request.theme {
+        let drawing = drawing(pdf, walks, pages, request.page)?;
         let (wide, tall) = page.render_dimensions();
         darken(
             &mut bitmap,
@@ -444,6 +450,7 @@ fn text<'a>(_: &'a Pdf, reader: &mut Reader<'a>, page: &'a Page<'a>) -> PageText
         raws: Vec::new(),
         order: 0,
         filled: None,
+        clips: Vec::new(),
     };
     walk(page, &reader.cache, &mut collector);
     layout(width, height, &collector.raws)
@@ -456,6 +463,7 @@ struct Collector<'r> {
     raws: Vec<Raw>,
     order: u32,
     filled: Option<(usize, [f64; 6])>,
+    clips: Vec<kurbo::Rect>,
 }
 
 impl Collector<'_> {
@@ -476,6 +484,27 @@ impl Collector<'_> {
                 (top > bottom && (top > 1.05 || bottom < -0.45)).then_some((top, bottom))
             })
     }
+
+    fn hidden(
+        &self,
+        origin: Point,
+        along: Vec2,
+        up: Vec2,
+        reach: f64,
+        ink: Option<(f32, f32)>,
+    ) -> bool {
+        let Some(clip) = self.clips.last() else {
+            return false;
+        };
+        let (top, bottom) =
+            ink.map_or((1.5, -0.5), |(top, bottom)| (top.max(1.5), bottom.min(-0.5)));
+        let seen = [(0.0, bottom), (0.0, top), (reach, bottom), (reach, top)]
+            .iter()
+            .fold(kurbo::Rect::from_points(origin, origin), |seen, &(a, b)| {
+                seen.union_pt(origin + along * a + up * f64::from(b))
+            });
+        !seen.overlaps(clip.inflate(1.0, 1.0))
+    }
 }
 
 fn unicode(glyph: &Glyph<'_>) -> String {
@@ -490,7 +519,11 @@ fn unicode(glyph: &Glyph<'_>) -> String {
 
 impl<'a> Device<'a> for Collector<'_> {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        let rect = clip.path.bounding_box();
+        let rect = self.clips.last().map_or(rect, |outer| rect.intersect(*outer));
+        self.clips.push(rect);
+    }
     fn push_transparency_group(
         &mut self,
         _: f32,
@@ -501,7 +534,9 @@ impl<'a> Device<'a> for Collector<'_> {
     ) {
     }
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
     fn pop_transparency_group(&mut self) {}
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
@@ -538,10 +573,13 @@ impl<'a> Device<'a> for Collector<'_> {
                 continue;
             }
             let size = size as f32;
-            let width = advance.filter(|a| a.is_finite()).unwrap_or(0.0).abs() * em as f32 / 1000.0;
-            let ink = self
-                .ink(glyph)
-                .map(|(top, bottom)| (top * size, bottom * size));
+            let advance = advance.filter(|a| a.is_finite()).unwrap_or(0.0).abs();
+            let width = advance * em as f32 / 1000.0;
+            let ink = self.ink(glyph);
+            if self.hidden(origin, along, up, f64::from(advance) / 1000.0, ink) {
+                continue;
+            }
+            let ink = ink.map(|(top, bottom)| (top * size, bottom * size));
             self.raws.push(Raw {
                 text: unicode(glyph),
                 x,
@@ -588,6 +626,36 @@ mod tests {
             walk(&pdf.pages()[0], &InterpreterCache::new(), &mut sketch);
             assert_eq!(std::mem::take(&mut sketch.images).finish().is_full(), full);
         }
+    }
+
+    #[test]
+    fn a_dark_page_whose_sketch_fails_is_an_error() {
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            PAGES,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            &stream("0 0 1 rg 20 20 100 100 re f"),
+        ]);
+        let pdf = Pdf::new(bytes).unwrap();
+        let pages = Pages {
+            texts: slots(1),
+            links: slots(1),
+            figures: slots(1),
+            recent: Recent::default(),
+        };
+        let (cache, mut walks) = (RenderCache::new(), InterpreterCache::new());
+        let ask = |theme: Theme| RenderRequest {
+            theme,
+            ..Default::default()
+        };
+        let dark = || Theme::Dark(Default::default());
+        BROKEN.set(true);
+        let light = render(&pdf, &cache, &pages, &mut walks, &ask(Theme::Light));
+        let failed = render(&pdf, &cache, &pages, &mut walks, &ask(dark()));
+        BROKEN.set(false);
+        assert!(light.is_ok());
+        assert!(matches!(failed, Err(Error::Invalid)), "{failed:?}");
+        assert!(render(&pdf, &cache, &pages, &mut walks, &ask(dark())).is_ok());
     }
 
     #[test]

@@ -69,6 +69,7 @@ struct Segment {
     top: f32,
     bottom: f32,
     tall: bool,
+    number: bool,
 }
 
 impl Segment {
@@ -141,7 +142,8 @@ impl Line {
         let left = self.u0 - segment.u1;
         if self.level(segment) {
             let reach = if last { 8.0 } else { 3.0 } * em;
-            return (right > -0.5 * em && right < reach) || (left > -0.5 * em && left < reach);
+            return (right > -0.5 * em && (right < reach || (last && segment.number)))
+                || (left > -0.5 * em && left < reach);
         }
         if segment.u0 < self.u0 - 0.5 * em || right > 1.5 * em {
             return self.limit(segment);
@@ -235,8 +237,15 @@ fn segments(raws: &[Raw]) -> Vec<((f32, f32), Segment)> {
                 top,
                 bottom,
                 tall,
+                number: false,
             },
         ));
+    }
+    for (_, segment) in &mut out {
+        let glyphs = &raws[segment.glyphs.clone()];
+        segment.number = (3..=8).contains(&glyphs.len())
+            && glyphs[0].text == "("
+            && glyphs[glyphs.len() - 1].text == ")";
     }
     out
 }
@@ -564,6 +573,22 @@ mod tests {
         let page = layout(600.0, 800.0, &raws);
         sound(&page);
         assert_eq!(strings(&page, &page.lines), ["x=bc+d", "a"]);
+    }
+
+    #[test]
+    fn the_number_of_a_short_display_is_on_its_line() {
+        let mut n = 0;
+        let mut raws = run("words before the display", 70.0, 100.0, 10.0, &mut n);
+        raws.extend(run("x = y", 180.0, 130.0, 10.0, &mut n));
+        raws.extend(run("(1)", 400.0, 130.0, 10.0, &mut n));
+        raws.extend(run("words after the display", 70.0, 160.0, 10.0, &mut n));
+        let page = layout(600.0, 800.0, &raws);
+        sound(&page);
+        assert_eq!(
+            strings(&page, &page.lines),
+            ["wordsbeforethedisplay", "x=y(1)", "wordsafterthedisplay"]
+        );
+        assert_eq!(strings(&page, &page.paragraphs).len(), 3);
     }
 
     #[test]
