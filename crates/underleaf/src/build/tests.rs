@@ -1064,26 +1064,33 @@ fn a_build_of_a_killed_process_is_stopped() {
         let _ = run(&paper(&base.join("p/main.tex")).within(&base.join("cache")));
         return;
     }
-    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
-    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300';"));
+    let folder = Folder::with(&[("p/main.tex", PLAIN), ("p/latexmkrc", "$pdflatex = 'sleep 300; true %O %S';\n")]);
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "build::tests::a_build_of_a_killed_process_is_stopped", "--nocapture"])
         .env("UNDERLEAF_APART", "1")
         .env("UNDERLEAF_BASE", folder.path(""))
         .spawn()
         .unwrap();
-    let begun = Instant::now();
-    while !folder.path("group").exists() && begun.elapsed() < Duration::from_secs(60) {
+    let (target, pid) = (folder.target("p/main.tex"), child.id() as i32);
+    let spawned = || -> Option<i32> {
+        let text = std::fs::read_to_string(target.folder().join("lock")).ok()?;
+        let ids: Vec<i32> = text.split_whitespace().filter_map(|id| id.parse().ok()).collect();
+        let &[parent, group] = ids.as_slice() else { return None };
+        (parent == pid).then_some(group)
+    };
+    let group = loop {
+        if let Some(group) = spawned() {
+            break group;
+        }
+        assert!(child.try_wait().unwrap().is_none(), "the build ended before latexmk was started");
         std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(300));
+    };
     child.kill().unwrap();
     child.wait().unwrap();
-    let target = folder.target("p/main.tex");
     assert!(target.building());
     folder.write("p/latexmkrc", "");
     assert!(run(&target).ok);
-    assert!(is_gone(group(&folder)));
+    assert!(is_gone(group));
 }
 
 #[test]
