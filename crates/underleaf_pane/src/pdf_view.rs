@@ -1808,6 +1808,24 @@ fn paint(bounds: Bounds<Pixels>, frames: Frames, window: &mut Window, _: &mut Ap
             window.paint_quad(mark);
         }
     });
+    frame_log();
+}
+
+fn frame_log() {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let Some(file) = LOG.get_or_init(|| {
+        std::env::var_os("UNDERLEAF_FRAMES")
+            .and_then(|path| std::fs::File::create(path).ok())
+            .map(std::sync::Mutex::new)
+    }) else {
+        return;
+    };
+    let micros = START.get_or_init(Instant::now).elapsed().as_micros();
+    if let Ok(mut file) = file.lock() {
+        std::io::Write::write_all(&mut *file, format!("{micros}\n").as_bytes()).ok();
+    }
 }
 
 impl Render for PdfView {
