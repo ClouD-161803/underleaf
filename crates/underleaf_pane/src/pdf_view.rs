@@ -168,6 +168,7 @@ pub enum PdfViewEvent {
 
 pub struct PdfView {
     paper: Entity<Paper>,
+    whole: Option<Entity<Paper>>,
     project: WeakEntity<Project>,
     workspace: WeakEntity<Workspace>,
     main: AnyWindowHandle,
@@ -216,6 +217,7 @@ impl PdfView {
         load_follows(cx);
         let mut this = Self {
             paper,
+            whole: None,
             project,
             workspace,
             main: window.window_handle(),
@@ -322,6 +324,12 @@ impl PdfView {
             keep_place(&key, self.place(), cx).detach();
             self.places.insert(key, self.place());
         }
+        let leaving = self.paper.read(cx).target().figure.is_none();
+        let leaving = leaving.then(|| self.paper.clone());
+        self.whole = match paper.read(cx).target().figure {
+            Some(_) => leaving.or_else(|| self.whole.take()),
+            None => None,
+        };
         self._paper = cx.subscribe(&paper, Self::paper_changed);
         self.detach(cx);
         self.paper = paper;
