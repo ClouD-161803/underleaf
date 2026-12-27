@@ -22,37 +22,37 @@ absent() {
   (( found == 1 )) || fail $message
 }
 
-step "tests, without network"
+step "tests without network"
 offline /usr/bin/perl -MIO::Socket::INET -MIO::Socket::UNIX -e \
   'IO::Socket::INET->new(PeerAddr => "127.0.0.1:1") || !$!{EPERM} and exit 1; IO::Socket::UNIX->new(Peer => "/var/run/mDNSResponder") || !$!{EPERM} and exit 1' ||
-  fail "the network is not denied"
+  fail "The sandbox did not block network access."
 cargo fetch --locked
 offline cargo test --workspace --locked --offline
 
-step "test document, without network"
+step "test document without network"
 document=testdocs/paper/main.tex
-[[ -e $document ]] || fail "no $document"
+[[ -e $document ]] || fail "$document was not found."
 offline latexmk -norc -cd -pdf -synctex=1 -interaction=nonstopmode -halt-on-error \
-  -outdir=$work/tex $document > $work/latexmk.log 2>&1 || { tail -40 $work/latexmk.log; fail $document }
-[[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "no PDF of $document"
+  -outdir=$work/tex $document > $work/latexmk.log 2>&1 || { tail -40 $work/latexmk.log; fail "Could not compile $document." }
+[[ -s $work/tex/main.pdf && -s $work/tex/main.synctex.gz ]] || fail "$document did not produce a PDF and SyncTeX file."
 
-step "no HTTP client"
+step "network dependencies"
 clients='(reqwest([-_]client)?|http[-_]client|http[-_]req|hyper([-_]util)?|h2|h3|quinn|ureq|curl([-_]sys)?|isahc|attohttpc|minreq|tinyget|nyquest|cyper|wreq|rquest|oxhttp|async[-_]h1|surf|awc|((tokio|async)[-_])?tungstenite)'
 quote="[\"']"
 cargo tree --workspace --locked --offline --target all --all-features -e all --prefix none > $work/tree
-[[ -s $work/tree ]] || fail "no dependency tree"
-absent "an HTTP client is a dependency" -E "^$clients v" $work/tree
-absent "an HTTP client is a dependency" -nE \
+[[ -s $work/tree ]] || fail "Could not read the cargo dependency tree."
+absent "Found an HTTP client dependency." -E "^$clients v" $work/tree
+absent "Found an HTTP client in Cargo.toml." -nE \
   "^ *$quote?$clients$quote?(\.| *=)|package *= *$quote$clients$quote|^ *\[.*dependencies\.$quote?$clients$quote?\]" Cargo.toml crates/*/Cargo.toml
-absent "a network API is used" -rnE \
+absent "Found a network API call in crates/." -rnE \
   'http_client|(std|tokio|smol|async_std)::net|std::\{([^}]*[^[:alnum:]_])?net[^[:alnum:]_]|(^|[^[:alnum:]_])net::|async_net|socket2|SocketAddr|(Tcp|Udp)(Stream|Socket|Listener)|libc::(socket|connect)' \
   crates --include='*.rs'
 
 step "patches"
 if [[ ! -e $zed/.git ]]; then
-  print "skipped: no $zed"
+  print "skipped: $zed was not found"
 else
-  tree=$(bin/zed tree $zed) || fail "the patches do not apply"
+  tree=$(bin/zed tree $zed) || fail "The patches in patches/zed/ do not apply to v1.33.0."
   if tip=$(git -C $zed rev-parse -q --verify 'refs/heads/underleaf^{tree}') && [[ $tree != $tip ]]; then
     base=$(git merge-base origin/main HEAD 2>/dev/null) || base=
     changed=1
@@ -61,8 +61,8 @@ else
     trees=($(git -C $zed log --first-parent --format=%T v1.33.0..underleaf))
     patches=(patches/zed/*.patch(N))
     (( $#patches )) || trees+=($tree)
-    (( ! changed && $trees[(Ie)$tree] )) || fail "the patches do not reproduce the branch underleaf of $zed"
-    print "the patches are older than the branch underleaf of $zed"
+    (( ! changed && $trees[(Ie)$tree] )) || fail "The patches in patches/zed/ do not match the underleaf branch of $zed."
+    print "The patches in patches/zed/ are older than the underleaf branch of $zed."
   fi
 fi
 
