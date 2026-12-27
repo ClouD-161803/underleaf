@@ -306,7 +306,14 @@ fn drawing<'a>(
     Ok(found)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BROKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sketch<'a>(page: &'a Page<'a>, cache: &InterpreterCache<'a>, alone: bool) -> Drawing {
+    #[cfg(test)]
+    assert!(!BROKEN.get());
     let (width, height) = page.render_dimensions();
     let mut sketch = Sketch::new(width, height, alone);
     walk(page, cache, &mut sketch);
@@ -412,9 +419,8 @@ fn render<'a>(
             y1: point(y + height),
         },
     };
-    if let Theme::Dark(palette) = &request.theme
-        && let Ok(drawing) = drawing(pdf, walks, pages, request.page)
-    {
+    if let Theme::Dark(palette) = &request.theme {
+        let drawing = drawing(pdf, walks, pages, request.page)?;
         let (wide, tall) = page.render_dimensions();
         darken(
             &mut bitmap,
@@ -588,6 +594,36 @@ mod tests {
             walk(&pdf.pages()[0], &InterpreterCache::new(), &mut sketch);
             assert_eq!(std::mem::take(&mut sketch.images).finish().is_full(), full);
         }
+    }
+
+    #[test]
+    fn a_dark_page_whose_sketch_fails_is_an_error() {
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            PAGES,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            &stream("0 0 1 rg 20 20 100 100 re f"),
+        ]);
+        let pdf = Pdf::new(bytes).unwrap();
+        let pages = Pages {
+            texts: slots(1),
+            links: slots(1),
+            figures: slots(1),
+            recent: Recent::default(),
+        };
+        let (cache, mut walks) = (RenderCache::new(), InterpreterCache::new());
+        let ask = |theme: Theme| RenderRequest {
+            theme,
+            ..Default::default()
+        };
+        let dark = || Theme::Dark(Default::default());
+        BROKEN.set(true);
+        let light = render(&pdf, &cache, &pages, &mut walks, &ask(Theme::Light));
+        let failed = render(&pdf, &cache, &pages, &mut walks, &ask(dark()));
+        BROKEN.set(false);
+        assert!(light.is_ok());
+        assert!(matches!(failed, Err(Error::Invalid)), "{failed:?}");
+        assert!(render(&pdf, &cache, &pages, &mut walks, &ask(dark())).is_ok());
     }
 
     #[test]
