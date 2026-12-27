@@ -986,6 +986,28 @@ fn show(
 }
 
 #[gpui::test]
+async fn the_pdf_gets_a_caret_with_the_focus(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+    })
+    .await;
+    cx.update(|window, _| window.refresh());
+    rest(cx);
+    assert!(view.read_with(cx, |view, _| view.caret_text().is_none()));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+}
+
+#[gpui::test]
 async fn a_slow_scroll_passes_the_end_of_a_page(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;

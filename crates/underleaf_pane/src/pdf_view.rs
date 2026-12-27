@@ -258,6 +258,17 @@ impl PdfView {
         })
         .detach();
         cx.on_app_quit(|this, cx| this.keep(cx)).detach();
+        cx.on_focus(&this.focus_handle, window, |this, _, cx| {
+            if this.view.caret().is_some() {
+                return;
+            }
+            let settled = this.guard(cx, |this, _| this.view.settle_caret(&this.texts));
+            if let Some(Err(page)) = settled {
+                this.request_text(page, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         this.load(cx);
         let place = last_place(&this.paper.read(cx).key(), cx).or(place);
         if let Some(place) = place {
