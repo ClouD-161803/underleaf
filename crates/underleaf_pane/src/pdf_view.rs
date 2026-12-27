@@ -1265,6 +1265,12 @@ impl PdfView {
                             cx.defer(move |cx| cx.drop_image(old.image, None));
                         }
                     } else {
+                        let stale = this.shown.get(&slot).is_some_and(|shown| {
+                            shown.want.revision != want.revision || shown.want.theme != want.theme
+                        });
+                        if stale && let Some(old) = this.shown.remove(&slot) {
+                            cx.defer(move |cx| cx.drop_image(old.image, None));
+                        }
                         this.failed.insert(slot, want);
                     }
                     cx.notify();
