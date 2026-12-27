@@ -2607,3 +2607,25 @@ async fn a_hidden_pane_prepares_nothing(cx: &mut TestAppContext) {
     assert!(!paper.read_with(cx, |paper, _| paper.has_prepared()));
     assert_eq!(paper.read_with(cx, |paper, _| paper.glimpses()), glimpses);
 }
+
+#[gpui::test]
+async fn a_save_during_a_prepare_shows_its_page_when_it_lands(cx: &mut TestAppContext) {
+    for formatted in [false, true] {
+        let folder = Folder::new();
+        let (_, editor, _, paper, cx) = editing(&folder, cx).await;
+        type_in(&editor, "Tides ", cx);
+        let shown = loads(&paper, cx);
+        paper.update(cx, |paper, cx| paper.save_key(cx));
+        assert!(paper.read_with(cx, |paper, _| paper.is_preparing()));
+        let root = folder.root();
+        let text = editor.read_with(cx, |editor, cx| editor.text(cx));
+        let text = if formatted { text.replacen("Tides We", "Tides  We", 1) } else { text };
+        std::fs::write(&root, text).unwrap();
+        paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+        rebuilt(&paper, cx).await;
+        let shown = shown.borrow();
+        let (glimpse, _, words) = &shown[0];
+        assert!(glimpse, "{formatted} {shown:?}");
+        assert!(words.contains("TidesWepresent"), "{formatted} {words}");
+    }
+}

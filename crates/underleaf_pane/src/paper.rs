@@ -249,7 +249,7 @@ pub struct Paper {
     pause: Option<Task<()>>,
     preparing: Option<(Texts, Task<()>)>,
     keyed: Option<Keyed>,
-    deferred: Option<Vec<PathBuf>>,
+    deferred: Option<(Vec<PathBuf>, bool)>,
     #[cfg(test)]
     glimpses: usize,
     bars: Bars,
@@ -469,6 +469,11 @@ impl Paper {
     }
 
     #[cfg(test)]
+    pub fn is_preparing(&self) -> bool {
+        self.preparing.is_some()
+    }
+
+    #[cfg(test)]
     pub fn glimpses(&self) -> usize {
         self.glimpses
     }
@@ -602,11 +607,13 @@ impl Paper {
         let flying = keyed.as_ref().is_some_and(|keyed| {
             !keyed.shown && self.preparing.as_ref().is_some_and(|(made, _)| *made == keyed.texts)
         });
-        let served = keyed.filter(|keyed| keyed.shown || flying);
+        let served = keyed.as_ref().filter(|keyed| keyed.shown || flying);
         let matched = !saved.is_empty() && served.is_some_and(|keyed| written(&keyed.texts));
-        if matched && flying {
+        if flying && !saved.is_empty() {
+            let waiting = |keyed: Keyed| Keyed { _expire: Task::ready(()), ..keyed };
+            self.keyed = keyed.filter(|_| matched).map(waiting);
             self.started = Some(SystemTime::now());
-            self.deferred = Some(saved);
+            self.deferred = Some((saved, matched));
             self.set_state(BuildState::Building, cx);
             return;
         }
@@ -618,6 +625,7 @@ impl Paper {
         self.preparing = None;
         self.pause = None;
         self.deferred = None;
+        self.keyed = None;
         discard(self.prepared.take(), cx);
         self.fault = None;
         self.cancel.cancel();
@@ -864,7 +872,7 @@ impl Paper {
             }
         }
         match self.deferred.take() {
-            Some(saved) => self.run(saved, true, cx),
+            Some((saved, matched)) => self.run(saved, matched, cx),
             None => self.resume(cx),
         }
     }
