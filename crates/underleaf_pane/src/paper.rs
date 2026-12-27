@@ -14,11 +14,12 @@ use gpui::{
 use project::Project;
 use theme::ActiveTheme as _;
 use underleaf::{
-    build::{Cancel, Finding, Options, Outcome, Target},
+    build::{Cancel, Finding, Kind, Options, Outcome, Target},
     page::{PageText, Rect},
     pdf::Document,
     shield,
     synctex::{At, Origin, Position, Source, Spot, SyncTex},
+    tex::{self, FindingKind},
     view::compute_text_box,
 };
 use util::ResultExt as _;
@@ -27,7 +28,9 @@ use worktree::PathChange;
 use crate::{
     changes::{self, Bars},
     diagnostics::Panel,
-    guarded, text,
+    guarded,
+    switches::{self, Switch},
+    text,
 };
 
 const TEXT_PAGES: usize = 8;
@@ -64,6 +67,7 @@ pub enum PaperEvent {
     Loaded,
     StateChanged,
     BarsChanged,
+    LookChanged,
     Message(String),
 }
 
@@ -86,6 +90,7 @@ pub struct Paper {
     state: BuildState,
     options: Options,
     dark: Option<bool>,
+    switches: Vec<Switch>,
     started: Option<SystemTime>,
     told_in_place: bool,
     revision: usize,
@@ -121,10 +126,22 @@ impl Paper {
             .log_err()
             .flatten()
             .and_then(|dark| dark.parse().ok());
+        let switches = KeyValueStore::global(cx)
+            .read_kvp(&switches_key(&target.root))
+            .log_err()
+            .flatten()
+            .and_then(|switches| serde_json::from_str(&switches).ok())
+            .unwrap_or_default();
+        let options = KeyValueStore::global(cx)
+            .read_kvp(&options_key(&target.root))
+            .log_err()
+            .flatten()
+            .and_then(|options| serde_json::from_str(&options).ok())
+            .unwrap_or_default();
         let first = guarded(cx, {
             let target = target.clone();
             move || {
-                let outcome = target.last()?;
+                let outcome = checked(target.last()?);
                 let pdf = shield::run(|| load(&outcome, None)).flatten();
                 Some((outcome, pdf, target.stale()))
             }
@@ -176,8 +193,9 @@ impl Paper {
             outcome: None,
             fault: None,
             state: BuildState::Building,
-            options: Options::default(),
+            options,
             dark,
+            switches,
             started: None,
             told_in_place: false,
             revision: 0,
@@ -271,6 +289,16 @@ impl Paper {
 
     pub fn change_options(&mut self, change: impl FnOnce(&mut Options), cx: &mut Context<Self>) {
         change(&mut self.options);
+        let options = self.options;
+        if let Some(text) = serde_json::to_string(&options).log_err() {
+            let key = options_key(self.root());
+            let store = KeyValueStore::global(cx);
+            cx.background_spawn(async move { store.write_kvp(key, text).await })
+                .detach_and_log_err(cx);
+        }
+        for other in self.others(cx) {
+            other.update(cx, |other, _| other.options = options);
+        }
         self.build(cx);
     }
 
@@ -293,7 +321,64 @@ impl Paper {
             }
         })
         .detach_and_log_err(cx);
+        self.share_look(cx);
+    }
+
+    pub fn switches(&self) -> &[Switch] {
+        &self.switches
+    }
+
+    pub fn switch_figure(&mut self, figure: Switch, cx: &mut Context<Self>) {
+        switches::toggle(&mut self.switches, figure);
+        let Some(switches) = serde_json::to_string(&self.switches).log_err() else {
+            return;
+        };
+        let key = switches_key(self.root());
+        let store = KeyValueStore::global(cx);
+        cx.background_spawn(async move { store.write_kvp(key, switches).await })
+            .detach_and_log_err(cx);
+        self.share_look(cx);
+    }
+
+    fn others(&self, cx: &mut Context<Self>) -> Vec<Entity<Self>> {
+        let own = cx.entity_id();
+        let papers = cx.default_global::<Papers>().0.iter();
+        papers
+            .filter(|(key, _)| key.0 == self.target.root)
+            .filter_map(|(_, paper)| paper.upgrade())
+            .filter(|paper| paper.entity_id() != own)
+            .collect()
+    }
+
+    fn share_look(&mut self, cx: &mut Context<Self>) {
+        for other in self.others(cx) {
+            let (dark, switches) = (self.dark, self.switches.clone());
+            other.update(cx, |other, cx| {
+                other.dark = dark;
+                other.switches = switches;
+                cx.emit(PaperEvent::LookChanged);
+            });
+        }
+        cx.emit(PaperEvent::LookChanged);
         cx.notify();
+    }
+
+    pub fn figures(&self, page: usize, cx: &App) -> Task<Option<Vec<Switch>>> {
+        let Some(pdf) = self.pdf.clone() else {
+            return Task::ready(None);
+        };
+        let folder = self.root().parent().unwrap_or(self.root());
+        let file = self.target.figure.as_ref().map(|file| {
+            file.strip_prefix(folder).unwrap_or(file).to_path_buf()
+        });
+        let figures = pdf.document.figures(page);
+        let text = pdf.document.text(page);
+        cx.background_spawn(async move {
+            let figures = figures.await.ok()?;
+            let text = text.await.ok();
+            let text = text.as_deref();
+            shield::run(|| switches::on_page(&pdf, file.as_deref(), page, &figures, text))
+        })
     }
 
     pub fn build(&mut self, cx: &mut Context<Self>) {
@@ -309,6 +394,7 @@ impl Paper {
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
         let build = guarded(cx, move || {
             Some(target.build(&options, &cancel).map(|outcome| {
+                let outcome = checked(outcome);
                 let pdf = shield::run(|| load(&outcome, seen)).flatten();
                 (outcome, pdf)
             }))
@@ -365,6 +451,7 @@ impl Paper {
                 revision: self.revision,
                 ..pdf
             });
+            self.bars.clear();
             cx.emit(PaperEvent::Loaded);
             self.find_bars(cx);
         }
@@ -516,6 +603,39 @@ impl Paper {
     }
 }
 
+fn checked(mut outcome: Outcome) -> Outcome {
+    let checks = shield::run(|| checks(&outcome.root, &outcome.findings));
+    outcome.findings.extend(checks.unwrap_or_default());
+    outcome
+}
+
+pub fn checks(root: &Path, known: &[Finding]) -> Vec<Finding> {
+    let found = tex::check_document(root).log_err().unwrap_or_default();
+    found
+        .into_iter()
+        .map(|found| Finding {
+            file: found.file,
+            line: found.line,
+            start: found.start,
+            end: found.end,
+            kind: match found.kind {
+                FindingKind::Unbalanced => Kind::Unbalanced,
+                FindingKind::DuplicateLabel => Kind::Label,
+            },
+            message: found.message,
+        })
+        .filter(|found| {
+            !known.iter().any(|known| {
+                let same = match found.kind {
+                    Kind::Unbalanced => matches!(known.kind, Kind::Error | Kind::Unbalanced),
+                    kind => known.kind == kind,
+                };
+                same && known.file == found.file && known.line == found.line
+            })
+        })
+        .collect()
+}
+
 fn load(outcome: &Outcome, seen: Option<SystemTime>) -> Option<Pdf> {
     let path = outcome.pdf.as_ref()?;
     let written = path.metadata().and_then(|data| data.modified()).ok();
@@ -553,15 +673,32 @@ pub fn is_source(path: &Path) -> bool {
         && !GENERATED.iter().any(|ending| name.ends_with(ending))
 }
 
+struct Follows(bool);
+
+impl Global for Follows {}
+
 pub fn follows(cx: &App) -> bool {
-    KeyValueStore::global(cx)
-        .read_kvp(FOLLOW)
-        .log_err()
-        .flatten()
-        .is_none()
+    cx.try_global::<Follows>().map_or_else(
+        || {
+            KeyValueStore::global(cx)
+                .read_kvp(FOLLOW)
+                .log_err()
+                .flatten()
+                .is_none()
+        },
+        |follows| follows.0,
+    )
 }
 
-pub fn set_follows(follows: bool, cx: &App) {
+pub fn load_follows(cx: &mut App) {
+    if !cx.has_global::<Follows>() {
+        let follows = follows(cx);
+        cx.set_global(Follows(follows));
+    }
+}
+
+pub fn set_follows(follows: bool, cx: &mut App) {
+    cx.set_global(Follows(follows));
     let store = KeyValueStore::global(cx);
     cx.background_spawn(async move {
         if follows {
@@ -571,6 +708,14 @@ pub fn set_follows(follows: bool, cx: &App) {
         }
     })
     .detach_and_log_err(cx);
+}
+
+fn switches_key(root: &Path) -> String {
+    format!("underleaf-figures:{}", root.display())
+}
+
+fn options_key(root: &Path) -> String {
+    format!("underleaf-options:{}", root.display())
 }
 
 fn dark_key(root: &Path) -> String {

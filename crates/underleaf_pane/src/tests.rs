@@ -7,6 +7,7 @@ use std::{
 };
 
 use editor::Editor;
+use futures::FutureExt as _;
 use gpui::{
     AppContext as _, Entity, Focusable as _, HeadlessAppContext, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, NoopTextSystem, Pixels, PinchEvent, Render, RenderImage,
@@ -18,8 +19,9 @@ use language::Point;
 use project::{FakeFs, Project, RealFs};
 use underleaf::{
     build::{self, Finding, Kind},
-    page::{Glyph, PageText},
+    page::{Glyph, PageText, Rect},
     synctex::Position,
+    tex::LastFix,
 };
 use workspace::{
     AppState, MultiWorkspace, Workspace,
@@ -27,12 +29,14 @@ use workspace::{
 };
 
 use crate::{
-    FitPage, FitText, Jump, Recompile, ShowPaper, ToggleFollow, ToggleWindow,
+    FitPage, FitText, Jump, Recompile, ShowPaper, ToggleDarkMode, ToggleFollow, ToggleWindow,
     diagnostics::Panel,
     motion::follow,
     paper::{BuildState, Paper, PaperEvent, is_source},
-    pdf_view::PdfView,
+    pdf_view::{PdfView, beside},
     pdf_window::shown_view,
+    persistence::last_place,
+    switches::{self, Switch},
 };
 
 fn init(cx: &mut TestAppContext) {
@@ -262,36 +266,152 @@ fn a_page_is_drawn_in_the_pane() {
             })
         })
         .unwrap();
-    let start = Instant::now();
-    loop {
-        cx.run_until_parked();
-        cx.update(|cx| cx.refresh_windows());
-        cx.run_until_parked();
-        let state = cx.update(|cx| paper.read(cx).state());
-        let drawn = cx
-            .update(|cx| window.read_with(cx, |view, _| view.is_sharp()))
-            .unwrap();
-        if state == BuildState::Ready && drawn {
-            break;
+    let settle = |cx: &mut HeadlessAppContext| {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            let state = cx.update(|cx| paper.read(cx).state());
+            let drawn = cx
+                .update(|cx| window.read_with(cx, |view, _| view.is_sharp()))
+                .unwrap();
+            if state == BuildState::Ready && drawn {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{state:?} {drawn}");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(start.elapsed() < PATIENCE, "{state:?} {drawn}");
-        std::thread::sleep(Duration::from_millis(20));
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let share = |shot: &RgbaImage, test: fn(u8) -> bool| {
+        let found = shot
+            .pixels()
+            .filter(|pixel| pixel.0[..3].iter().all(|channel| test(*channel)));
+        found.count() as f32 / shot.pixels().len() as f32
+    };
+    let save = |shot: &RgbaImage, name: &str| {
+        if let Some(folder) = std::env::var_os("UNDERLEAF_SHOTS") {
+            shot.save(Path::new(&folder).join(name)).unwrap();
+        }
+    };
+    let shot = settle(&mut cx);
+    save(&shot, "dark.png");
+    assert!(share(&shot, |channel| channel < 90) > 0.5);
+    assert!(share(&shot, |channel| channel > 250) < 0.05);
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx)
+        })
+    })
+    .unwrap();
+    let shot = settle(&mut cx);
+    save(&shot, "light.png");
+    assert!(share(&shot, |channel| channel > 250) > 0.5);
+    assert!(share(&shot, |channel| channel < 90) > 0.005);
+    let drawn = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| window.read_with(cx, |view, _| view.drawn_pages()))
+            .unwrap()
+    };
+    let before = drawn(&mut cx);
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx);
+            view.toggle_dark(&ToggleDarkMode, window, cx);
+        })
+    })
+    .unwrap();
+    assert_eq!(drawn(&mut cx), before);
+    let shot = settle(&mut cx);
+    assert!(share(&shot, |channel| channel > 250) > 0.5);
+
+    let pages = cx.update(|cx| paper.read(cx).pdf().unwrap().document.page_count());
+    let mut names = Vec::new();
+    for page in 0..pages {
+        let figures = cx.update(|cx| paper.read(cx).figures(page, cx));
+        let start = Instant::now();
+        while !figures.is_ready() {
+            cx.run_until_parked();
+            assert!(start.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let figures = figures.now_or_never().flatten().unwrap();
+        names.extend(figures.into_iter().filter_map(|figure| figure.name));
     }
-    let shot = cx.capture_screenshot(window.into()).unwrap();
-    if let Some(path) = std::env::var_os("UNDERLEAF_SHOT") {
-        shot.save(path).unwrap();
+    assert!(names.contains(&"figures/photo".to_string()), "{names:?}");
+    assert!(names.contains(&"fig:diagram".to_string()), "{names:?}");
+}
+
+fn figure(name: Option<&str>, part: usize, page: usize, rect: [f32; 4]) -> Switch {
+    Switch {
+        name: name.map(str::to_string),
+        part,
+        page,
+        rect,
     }
-    let dark = shot
-        .pixels()
-        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel < 90))
-        .count();
-    let white = shot
-        .pixels()
-        .filter(|pixel| pixel.0[..3].iter().all(|channel| *channel > 250))
-        .count();
-    let all = shot.pixels().len();
-    assert!(white > all / 2, "{white} of {all}");
-    assert!(dark > all / 200, "{dark} of {all}");
+}
+
+#[test]
+fn a_switched_figure_is_found_after_one_is_added_above() {
+    let photo = figure(Some("photo"), 0, 2, [10.0, 10.0, 50.0, 50.0]);
+    let mut switches = Vec::new();
+    switches::toggle(&mut switches, photo);
+    let after = [
+        figure(Some("new"), 0, 3, [10.0, 10.0, 50.0, 50.0]),
+        figure(Some("photo"), 0, 3, [10.0, 80.0, 50.0, 120.0]),
+        figure(Some("photo"), 1, 3, [60.0, 80.0, 90.0, 120.0]),
+    ];
+    assert_eq!(switches::indices(&after, &switches), [1]);
+    switches::toggle(&mut switches, after[1].clone());
+    assert!(switches.is_empty());
+}
+
+#[test]
+fn a_figure_without_a_name_is_found_by_its_place() {
+    let switches = [figure(None, 0, 1, [10.0, 10.0, 50.0, 50.0])];
+    let after = [
+        figure(None, 0, 1, [0.0, 0.0, 15.0, 15.0]),
+        figure(None, 1, 1, [12.0, 12.0, 52.0, 52.0]),
+    ];
+    assert_eq!(switches::indices(&after, &switches), [1]);
+    let other = [figure(None, 0, 2, [10.0, 10.0, 50.0, 50.0])];
+    assert!(switches::indices(&other, &switches).is_empty());
+}
+
+#[test]
+fn a_change_bar_stays_in_the_margin_of_the_fit() {
+    let line = Rect {
+        x0: 72.0,
+        y0: 100.0,
+        x1: 540.0,
+        y1: 110.0,
+    };
+    for scale in [0.5, 1.0, 1.66, 4.0] {
+        let bar = beside(line, scale);
+        assert!((line.x0 - bar.x0) * scale <= 8.0, "{scale}");
+        assert!(bar.x1 < line.x0, "{scale}");
+    }
+}
+
+#[test]
+fn a_figure_is_named_by_its_file_or_its_label() {
+    let source = "\\begin{figure}[t]\n\\includegraphics[width=1cm]{plots/wind.pdf}\n\
+        \\caption{Wind.}\n\\end{figure}\ntext\n\\begin{figure}\n\\includegraphics{a}\n\
+        \\includegraphics{b}\n\\caption{Two.}\n\\label{fig:two}\n\\end{figure}\n\
+        \\includegraphics*{c.png}\n";
+    let name = |line| switches::name(source, line);
+    assert_eq!(name(2).as_deref(), Some("plots/wind"));
+    assert_eq!(name(4), None);
+    assert_eq!(name(8).as_deref(), Some("fig:two"));
+    assert_eq!(name(11).as_deref(), Some("c"));
+    assert_eq!(name(40), None);
+    let two = "\\includegraphics{results/loss.pdf}\n\\includegraphics{./ablation/loss.pdf}\n";
+    assert_eq!(switches::name(two, 0).as_deref(), Some("results/loss"));
+    assert_eq!(switches::name(two, 1).as_deref(), Some("ablation/loss"));
+    let half = "\\begin{figure}\n\\setlength{\\labelsep}{1em}\n\\includegraphics{a}\n\
+        \\includegraphics{b}\n\\caption{Half, 50\\% of it.}\\label{fig:half}\n\\end{figure}\n";
+    assert_eq!(switches::name(half, 4).as_deref(), Some("fig:half"));
 }
 
 async fn wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
@@ -386,7 +506,9 @@ async fn late_jump(
     act(&editor, &view, cx);
     end_of_build(&paper, cx).await;
     let focused = cx.update(|window, cx| editor.focus_handle(cx).is_focused(window));
-    let moved = view.read_with(cx, |view, _| view.caret_text().is_some());
+    let moved = view.read_with(cx, |view, _| {
+        view.caret_text().is_some_and(|(_, glyph)| glyph > 0)
+    });
     (focused, moved)
 }
 
@@ -497,6 +619,59 @@ async fn the_log_is_opened_beside_the_pdf(cx: &mut TestAppContext) {
         })
     })
     .await;
+}
+
+#[gpui::test]
+async fn the_log_opens_at_the_first_error(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor.insert("\\nosuchtide ", window, cx)
+    });
+    cx.dispatch_action(Recompile);
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Failed)
+    })
+    .await;
+    let log = paper.read_with(cx, |paper, _| paper.outcome().unwrap().log.clone());
+    let row = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .position(|line| line.contains("Undefined control sequence"))
+        .unwrap() as u32;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("g l");
+    wait(cx, |cx| {
+        let log = workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx));
+        log.is_some_and(|log| {
+            log.update(cx, |log, cx| {
+                let snapshot = log.display_snapshot(cx);
+                log.selections.newest::<Point>(&snapshot).head().row == row
+            })
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn cmd_s_in_the_pdf_builds_the_paper(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let builds = count_builds(&paper, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("cmd-s");
+    end_of_build(&paper, cx).await;
+    assert_eq!(*builds.borrow(), 1);
 }
 
 #[gpui::test]
@@ -814,6 +989,29 @@ fn show(
 }
 
 #[gpui::test]
+async fn the_pdf_gets_a_caret_with_the_focus(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| {
+        paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)
+    })
+    .await;
+    cx.update(|window, _| window.refresh());
+    rest(cx);
+    assert!(view.read_with(cx, |view, _| view.caret_text().is_none()));
+    view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        view.focus_handle(cx).focus(window, cx)
+    });
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+}
+
+#[gpui::test]
 async fn a_slow_scroll_passes_the_end_of_a_page(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
@@ -853,6 +1051,31 @@ async fn a_slow_scroll_passes_the_end_of_a_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_scroll_by_hand_is_not_undone_by_the_cursor(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    let find = |line: u32, cx: &mut VisualTestContext| {
+        view.update(cx, |view, cx| {
+            let position = Position { line, column: 0 };
+            view.find(root.clone(), position, || text.clone(), cx)
+                .is_some()
+        })
+    };
+    assert!(find(22, cx));
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+        ..Default::default()
+    });
+    assert!(!find(30, cx));
+}
+
+#[gpui::test]
 async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
@@ -879,6 +1102,67 @@ async fn a_drag_selects_and_a_yank_copies(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
     cx.simulate_keystrokes("v l l cmd-c");
     assert_eq!(copied(cx), &word[..3]);
+}
+
+#[gpui::test]
+async fn a_click_that_shakes_does_not_select(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    let word = "Ha";
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.find_word(word).is_some())
+    })
+    .await;
+    let (first, second) = view.read_with(cx, |view, _| view.find_word(word).unwrap());
+    let edge = point((first.x + second.x) / 2.0, first.y);
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: edge - point(px(1.5), px(0.0)),
+            click_count,
+            ..Default::default()
+        });
+        let after = edge + point(px(1.5), px(0.0));
+        cx.simulate_mouse_move(after, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(after, MouseButton::Left, Default::default());
+        let selecting = view.read_with(cx, |view, _| view.is_selecting());
+        assert!(!selecting, "{click_count}");
+    }
+}
+
+#[gpui::test]
+async fn enter_starts_from_the_caret_in_the_window(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (_paper, view, mut cx) = show(&folder, &project, cx);
+    let cx = &mut cx;
+    wait(cx, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx)
+    });
+    cx.simulate_keystrokes("g g");
+    wait(cx, |cx| {
+        view.read_with(cx, |view, _| view.caret_text().is_some())
+    })
+    .await;
+    let height = view.read_with(cx, |view, _| {
+        let page = view.viewport().page_rect(0).unwrap();
+        page.y1 - page.y0
+    });
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-height - 100.0))),
+        ..Default::default()
+    });
+    let page = view.read_with(cx, |view, _| view.place().page);
+    assert!(page > 0);
+    wait(cx, |cx| {
+        cx.dispatch_action(Jump);
+        view.read_with(cx, |view, _| view.current_page()) == Some(page)
+    })
+    .await;
 }
 
 #[gpui::test]
@@ -961,6 +1245,13 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     assert!((scale(cx) - last).abs() < 0.001);
     cx.simulate_event(PinchEvent {
         position: point(px(300.0), px(400.0)),
+        delta: 0.0,
+        ..Default::default()
+    });
+    let mode = view.read_with(cx, |view, _| view.viewport().mode());
+    assert_eq!(mode, underleaf::view::Mode::FitText);
+    cx.simulate_event(PinchEvent {
+        position: point(px(300.0), px(400.0)),
         delta: 0.2,
         ..Default::default()
     });
@@ -984,6 +1275,60 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     assert_eq!(now.page, place.page);
     assert_eq!(now.mode, place.mode);
     assert!((now.y - place.y).abs() < 0.5, "{} {}", now.y, place.y);
+
+    let key = paper.read_with(cx, |paper, _| paper.key());
+    wait(cx, |cx| cx.update(|_, cx| last_place(&key, cx)).is_some()).await;
+    let again = cx.update(|window, cx| {
+        cx.new(|cx| {
+            PdfView::new(
+                paper.clone(),
+                None,
+                gpui::WeakEntity::new_invalid(),
+                gpui::WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(again.read_with(cx, |view, _| view.place()).page, place.page);
+}
+
+#[gpui::test]
+async fn a_place_is_kept_when_the_pane_is_closed_at_once(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (paper, view, mut apart) = show(&folder, &project, cx);
+    wait(&mut apart, |cx| view.read_with(cx, |view, _| view.is_sharp())).await;
+    apart.simulate_event(ScrollEvent {
+        position: point(px(200.0), px(200.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
+        ..Default::default()
+    });
+    let page = view.read_with(&apart, |view, _| view.place().page);
+    assert!(page > 0);
+    let key = paper.read_with(cx, |paper, _| paper.key());
+    drop(view);
+    apart.update(|window, _| window.remove_window());
+    let start = Instant::now();
+    while cx.update(|cx| last_place(&key, cx)).is_none() {
+        cx.run_until_parked();
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(cx.update(|cx| last_place(&key, cx)).unwrap().page, page);
+    let old = Some(underleaf::view::Place::default());
+    let window = cx.add_window(|window, cx| {
+        PdfView::new(
+            paper.clone(),
+            old,
+            project.downgrade(),
+            gpui::WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    let again = window.root(cx).unwrap();
+    assert_eq!(again.read_with(cx, |view, _| view.place().page), page);
 }
 
 #[gpui::test]
@@ -1125,6 +1470,9 @@ async fn a_search_and_a_link_are_left_with_ctrl_o(cx: &mut TestAppContext) {
     assert_eq!(at(cx), Some(entry));
     cx.simulate_keystrokes("/");
     cx.simulate_input("x");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("y");
+    assert_eq!(view.read_with(cx, |view, cx| view.query(cx)), Some("y".into()));
     cx.simulate_keystrokes("escape 2 shift-g");
     wait(cx, |cx| at(cx).is_some_and(|at| at.0 == 1)).await;
 }
@@ -1314,10 +1662,11 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
 #[gpui::test]
 async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
     let (_, workspace, cx) = open_folder(serde_json::json!({"a.txt": "one"}), cx).await;
-    let actions: [Box<dyn gpui::Action>; 3] = [
+    let actions: [Box<dyn gpui::Action>; 4] = [
         Box::new(crate::OpenPdf),
         Box::new(crate::SaveCopy),
         Box::new(crate::OpenLog),
+        Box::new(crate::CountWords),
     ];
     workspace.update_in(cx, |workspace, window, cx| {
         window.focus(&workspace.active_pane().focus_handle(cx), cx)
@@ -1333,4 +1682,107 @@ async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
         assert_eq!(told(cx), 1);
         cx.executor().advance_clock(Duration::from_secs(6));
     }
+}
+
+#[gpui::test]
+async fn draft_mode_is_kept_for_the_paper(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let _project = real_project(&folder, cx).await;
+    let open = |cx: &mut TestAppContext| {
+        cx.update(|cx| Paper::open(build::paper(&folder.root()), cx))
+    };
+    let paper = open(cx);
+    paper.update(cx, |paper, cx| {
+        paper.change_options(|options| options.draft = true, cx)
+    });
+    drop(paper);
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let paper = open(cx);
+        if paper.read_with(cx, |paper, _| paper.options().draft) {
+            break;
+        }
+        drop(paper);
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui::test]
+async fn enter_in_a_file_without_a_root_tells_why(cx: &mut TestAppContext) {
+    let (_, workspace, cx) = open_folder(serde_json::json!({"a.tex": "one"}), cx).await;
+    cx.executor().allow_parking();
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path("/dir/a.tex".into(), Default::default(), window, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    cx.dispatch_action(Jump);
+    cx.run_until_parked();
+    let told = workspace.read_with(cx, |workspace, _| workspace.notification_ids().len());
+    assert_eq!(told, 1);
+}
+
+#[test]
+fn a_zoom_by_hand_is_not_restored_in_a_new_session() {
+    use crate::persistence::{read_place, write_place};
+    use underleaf::view::{Mode, Place};
+    let place = Place {
+        page: 3,
+        x: 0.4,
+        y: 0.25,
+        zoom: 2.5,
+        mode: Mode::Free,
+    };
+    let read = read_place(&write_place(place).unwrap()).unwrap();
+    assert_eq!((read.page, read.y, read.mode), (3, 0.25, Mode::FitText));
+    let page = Place {
+        mode: Mode::FitPage,
+        ..place
+    };
+    assert_eq!(read_place(&write_place(page).unwrap()).unwrap().mode, Mode::FitPage);
+}
+
+#[test]
+fn the_source_is_checked_without_a_line_twice() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap().join("main.tex");
+    let text = [
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "\\label{tide}",
+        "\\label{tide}",
+        "\\begin{center}",
+        "\\end{document}",
+        "",
+    ];
+    std::fs::write(&root, text.join("\n")).unwrap();
+    let found = crate::paper::checks(&root, &[]);
+    assert!(found.iter().any(|found| found.kind == Kind::Label));
+    assert!(found.iter().any(|found| found.kind == Kind::Unbalanced));
+    assert_eq!(crate::paper::checks(&root, &found), []);
+    let references: Vec<Finding> = found
+        .iter()
+        .map(|found| Finding {
+            kind: Kind::Reference,
+            ..found.clone()
+        })
+        .collect();
+    assert_eq!(crate::paper::checks(&root, &references), found);
+}
+
+#[test]
+fn only_the_fixes_of_the_last_save_are_counted() {
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+    let fixes = |shown, unix_ms| {
+        crate::recent_fixes(shown, Some(LastFix { count: 3, unix_ms }), now)
+    };
+    assert_eq!(fixes((0, 0), 999_000), (3, 999_000));
+    assert_eq!(fixes((0, 0), 900_000), (0, 0));
+    assert_eq!(fixes((0, 999_000), 999_000), (0, 999_000));
+    assert_eq!(fixes((2, 999_500), 999_000), (2, 999_500));
+    assert_eq!(crate::recent_fixes((2, 999_000), None, now), (2, 999_000));
 }

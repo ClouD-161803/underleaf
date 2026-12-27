@@ -5,13 +5,14 @@ mod paper;
 mod pdf_view;
 mod pdf_window;
 mod persistence;
+mod switches;
 #[cfg(test)]
 mod tests;
 mod text;
 
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -21,7 +22,7 @@ use editor::{
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, KeyBinding,
-    Task, TaskExt as _, Window, actions,
+    Task, TaskExt as _, WeakEntity, Window, actions,
 };
 use language::{Bias, OffsetUtf16, Point};
 use project::Project;
@@ -29,6 +30,7 @@ use underleaf::{
     build::{self, Target},
     shield,
     synctex::{Origin, Position},
+    tex::{self, LastFix},
 };
 use util::ResultExt as _;
 use workspace::{
@@ -60,6 +62,7 @@ actions!(
         ToggleWindow,
         OpenLog,
         SaveCopy,
+        CountWords,
         ShowPaper,
         Find,
         AcceptFind,
@@ -70,6 +73,7 @@ actions!(
 const SETTLE: Duration = Duration::from_millis(100);
 const FOLLOW: Duration = Duration::from_millis(80);
 const SOURCE: &str = "Editor && vim_mode == normal && extension == tex && !menu";
+const RECENT: Duration = Duration::from_secs(10);
 const PAPERS: &str = "git/overleaf";
 const PDF: &str = "UnderleafPdf";
 const PDF_WINDOW: &str = "UnderleafPdfWindow";
@@ -87,10 +91,12 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("enter", Jump, Some(SOURCE)),
         KeyBinding::new("enter", Jump, Some(PDF)),
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
-        KeyBinding::new("cmd-s", SaveCopy, Some(PDF)),
+        KeyBinding::new("cmd-s", Recompile, Some(PDF)),
+        KeyBinding::new("cmd-shift-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
         KeyBinding::new("/", Find, Some(PDF)),
         KeyBinding::new("cmd-f", Find, Some(PDF)),
+        KeyBinding::new("cmd-f", Find, Some(FIND)),
         KeyBinding::new("enter", AcceptFind, Some(FIND)),
         KeyBinding::new("escape", CancelFind, Some(FIND)),
         KeyBinding::new("cmd-w", ToggleWindow, Some(PDF_WINDOW)),
@@ -118,6 +124,7 @@ fn watch_workspace(
     workspace.register_action(recompile);
     workspace.register_action(open_log);
     workspace.register_action(save_copy);
+    workspace.register_action(count_words);
     workspace.register_action(whole_paper);
     workspace.register_action(toggle_draft);
     workspace.register_action(toggle_stop_at_first_error);
@@ -176,6 +183,15 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
             if edited || saved {
                 let workspace = editor.workspace();
                 let view = workspace.and_then(|workspace| shown_view(workspace.read(cx), cx));
+                if let Some(view) = &view {
+                    let root = view.read(cx).paper().read(cx).root().to_path_buf();
+                    let folder = root.parent().unwrap_or(&root);
+                    if edited {
+                        view.update(cx, |view, cx| view.edited(cx));
+                    } else if path.starts_with(folder) {
+                        count_fixes(path.clone(), view.downgrade(), cx);
+                    }
+                }
                 let first = view.is_some_and(|view| {
                     view.update(cx, |view, _| {
                         if saved {
@@ -232,6 +248,25 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
         },
     )
     .detach();
+}
+
+fn count_fixes(path: PathBuf, view: WeakEntity<PdfView>, cx: &mut Context<Editor>) {
+    let fix = guarded(cx, move || tex::read_last_fix(&path));
+    cx.spawn(async move |_, cx| {
+        let fix = fix.await;
+        view.update(cx, |view, cx| view.set_fixes(fix, SystemTime::now(), cx))
+            .ok();
+    })
+    .detach();
+}
+
+fn recent_fixes(shown: (usize, u64), fix: Option<LastFix>, now: SystemTime) -> (usize, u64) {
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let fresh = fix.filter(|fix| {
+        let age = now.saturating_sub(Duration::from_millis(fix.unix_ms));
+        age < RECENT && fix.unix_ms > shown.1
+    });
+    fresh.map_or(shown, |fix| (fix.count, fix.unix_ms))
 }
 
 fn follow_cursor(path: PathBuf, window: &mut Window, cx: &mut Context<Editor>) -> Task<()> {
@@ -512,14 +547,7 @@ fn open_pdf(
         reveal(workspace, &view, window, cx);
         return;
     }
-    let path = active_tex(workspace, cx).or_else(|| {
-        if !workspace.project().read(cx).is_local() {
-            return None;
-        }
-        let worktree = workspace.visible_worktrees(cx).next()?;
-        Some(worktree.read(cx).abs_path().to_path_buf())
-    });
-    let Some(path) = path else {
+    let Some(path) = source_or_folder(workspace, cx) else {
         tell(workspace, text::NO_ROOT.into(), cx);
         return;
     };
@@ -536,6 +564,16 @@ fn open_pdf(
         })
     })
     .detach_and_log_err(cx);
+}
+
+fn source_or_folder(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    active_tex(workspace, cx).or_else(|| {
+        if !workspace.project().read(cx).is_local() {
+            return None;
+        }
+        let worktree = workspace.visible_worktrees(cx).next()?;
+        Some(worktree.read(cx).abs_path().to_path_buf())
+    })
 }
 
 fn recompile(
@@ -593,7 +631,9 @@ fn save_and_build(
 }
 
 fn jump(workspace: &mut Workspace, _: &Jump, window: &mut Window, cx: &mut Context<Workspace>) {
-    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+    let editor = workspace.active_item_as::<Editor>(cx);
+    let Some(editor) = editor.filter(|editor| tex_path(editor.read(cx), cx).is_some()) else {
+        cx.propagate();
         return;
     };
     let cursor = cursor(&editor, cx);
@@ -631,7 +671,9 @@ fn jump_to_pdf(
     let target = find_target(workspace, path.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(target) = target.await else {
-            return anyhow::Ok(());
+            return workspace.update(cx, |workspace, cx| {
+                tell(workspace, text::NO_ROOT.into(), cx)
+            });
         };
         let view = workspace.update_in(cx, |workspace, window, cx| {
             show_paper(workspace, target, window, cx)
@@ -723,7 +765,20 @@ fn tell(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>)
     );
 }
 
-fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut Context<Workspace>) {
+fn to_front(workspace: &Workspace, window: &mut Window, cx: &App) {
+    let apart = shown_view(workspace, cx).is_some_and(|view| workspace.pane_for(&view).is_none());
+    if apart {
+        window.activate_window();
+    }
+}
+
+fn save_copy(
+    workspace: &mut Workspace,
+    _: &SaveCopy,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    to_front(workspace, window, cx);
     let shown = shown_paper(workspace, cx).and_then(|paper| {
         let paper = paper.read(cx);
         let pdf = paper.outcome()?.pdf.clone()?;
@@ -741,6 +796,35 @@ fn save_copy(workspace: &mut Workspace, _: &SaveCopy, _: &mut Window, cx: &mut C
             }
             Some(Err(error)) => text::copy_failed(&error),
             None => return Ok(()),
+        };
+        workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn count_words(
+    workspace: &mut Workspace,
+    _: &CountWords,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    to_front(workspace, window, cx);
+    let shown = shown_target(workspace, cx).map(|shown| shown.root);
+    let Some(path) = shown.clone().or_else(|| source_or_folder(workspace, cx)) else {
+        tell(workspace, text::NO_ROOT.into(), cx);
+        return;
+    };
+    let count = guarded(cx, move || {
+        let root = match shown {
+            Some(root) => root,
+            None => build::find_root(&path, None)?,
+        };
+        tex::count_words(&root).log_err()
+    });
+    cx.spawn(async move |workspace, cx| {
+        let message = match count.await {
+            Some(count) => text::words(&count),
+            None => text::NO_ROOT.into(),
         };
         workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
     })
@@ -767,10 +851,29 @@ fn open_log(
         tell(workspace, text::NO_LOG.into(), cx);
         return;
     };
-    if workspace.pane_for(&view).is_none() {
-        window.activate_window();
-    }
-    open_beside(workspace, &view, log, window, cx).detach_and_log_err(cx);
+    to_front(workspace, window, cx);
+    let editor = open_beside(workspace, &view, log, window, cx);
+    cx.spawn_in(window, async move |_, cx| {
+        let editor = editor.await?;
+        editor.update_in(cx, |editor, window, cx| {
+            if let Some(row) = first_error(&editor.text(cx)) {
+                editor.go_to_singleton_buffer_point(Point::new(row, 0), window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn first_error(log: &str) -> Option<u32> {
+    let row = log.lines().position(|line| {
+        let mut parts = line.splitn(3, ':');
+        let file = parts.next().is_some_and(|file| !file.is_empty());
+        let number = parts
+            .next()
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+        line.starts_with('!') || file && number && parts.next().is_some()
+    })?;
+    u32::try_from(row).ok()
 }
 
 fn open_beside(

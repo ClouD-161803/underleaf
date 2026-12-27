@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use db::{
+    kvp::KeyValueStore,
     query,
     sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
     sqlez_macros::sql,
@@ -12,12 +13,13 @@ use underleaf::{
     build,
     view::{Mode, Place},
 };
+use util::ResultExt as _;
 use workspace::{
     ItemId, Workspace, WorkspaceDb, WorkspaceId, delete_unloaded_items, item::SerializableItem,
 };
 
 use crate::{
-    paper::Paper,
+    paper::{Key, Paper},
     pdf_view::{PdfView, PdfViewEvent},
 };
 
@@ -58,6 +60,47 @@ impl PdfViewDb {
     }
 }
 
+pub fn read_place(text: &str) -> Option<Place> {
+    let (page, x, y, zoom, mode) = serde_json::from_str(text).ok()?;
+    let mode = match Mode::from_u8(mode) {
+        Mode::Free => Mode::FitText,
+        mode => mode,
+    };
+    Some(Place {
+        page,
+        x,
+        y,
+        zoom,
+        mode,
+    })
+}
+
+pub fn write_place(place: Place) -> Option<String> {
+    let place = (place.page, place.x, place.y, place.zoom, place.mode.to_u8());
+    serde_json::to_string(&place).ok()
+}
+
+fn place_key((root, figure): &Key) -> String {
+    let path = figure.as_ref().unwrap_or(root);
+    format!("underleaf-place:{}", path.display())
+}
+
+pub fn last_place(key: &Key, cx: &App) -> Option<Place> {
+    let place = KeyValueStore::global(cx).read_kvp(&place_key(key));
+    read_place(&place.log_err().flatten()?)
+}
+
+pub fn keep_place(key: &Key, place: Place, cx: &App) -> Task<()> {
+    let Some(place) = write_place(place) else {
+        return Task::ready(());
+    };
+    let key = place_key(key);
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        store.write_kvp(key, place).await.log_err();
+    })
+}
+
 impl SerializableItem for PdfView {
     fn serialized_item_kind() -> &'static str {
         "UnderleafPdf"
@@ -86,15 +129,7 @@ impl SerializableItem for PdfView {
             let (root, place) = db
                 .find(item_id, workspace_id)?
                 .context("the PDF is not in the database")?;
-            let place = serde_json::from_str(&place)
-                .ok()
-                .map(|(page, x, y, zoom, mode)| Place {
-                    page,
-                    x,
-                    y,
-                    zoom,
-                    mode: Mode::from_u8(mode),
-                });
+            let place = read_place(&place);
             cx.update(|window, cx| {
                 let paper = Paper::open(build::paper(&root), cx);
                 let project = project.downgrade();
@@ -112,9 +147,7 @@ impl SerializableItem for PdfView {
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let root = self.paper().read(cx).root().to_path_buf();
-        let place = self.place();
-        let place = (place.page, place.x, place.y, place.zoom, place.mode.to_u8());
-        let place = serde_json::to_string(&place).ok()?;
+        let place = write_place(self.place())?;
         let db = PdfViewDb::global(cx);
         Some(cx.background_spawn(async move { db.save(item_id, workspace_id, root, place).await }))
     }

@@ -792,17 +792,17 @@ index e9ae583..92a5ad4 100644
          settings_ui::init(cx);
          keymap_editor::init(cx);
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 944a11c..805eea9 100644
+index 944a11c..bcd6184 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
-@@ -2404,6 +2404,7 @@ pub fn load_default_keymap(cx: &mut App) {
-         )
-         .unwrap(),
-     );
+@@ -2355,6 +2355,7 @@ fn reload_menus(cx: &mut App) {
+ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
+     cx.clear_key_bindings();
+     load_default_keymap(cx);
 +    underleaf_pane::bind_default_keys(cx);
- }
  
- /// Namespaces of actions that are part of an AI feature. When the user opts out
+     for key_binding in &mut user_key_bindings {
+         key_binding.set_meta(KeybindSource::User.meta());
 @@ -6404,6 +6405,7 @@ mod tests {
                  "theme_selector",
                  "toast",
