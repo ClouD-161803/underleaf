@@ -180,6 +180,7 @@ pub struct PdfView {
     failed: HashMap<Slot, Want>,
     texts: Texts,
     text_tasks: HashMap<usize, Task<()>>,
+    no_text: HashSet<(usize, usize)>,
     links: Option<Task<()>>,
     search: Option<Search>,
     waiting: Option<(usize, Waiting)>,
@@ -227,6 +228,7 @@ impl PdfView {
             failed: HashMap::new(),
             texts: Texts::default(),
             text_tasks: HashMap::new(),
+            no_text: HashSet::new(),
             links: None,
             search: None,
             waiting: None,
@@ -764,6 +766,7 @@ impl PdfView {
 
     fn fill(&mut self, cx: &mut Context<Self>) {
         self.text_tasks.clear();
+        self.no_text.clear();
         self.links = None;
         self.figure_tasks.clear();
         let Some(pdf) = self.paper.read(cx).pdf() else {
@@ -1288,6 +1291,7 @@ impl PdfView {
         let known = self.texts.pages.get(page).and_then(Option::as_ref);
         if known.is_some_and(|text| text.revision == pdf.revision)
             || self.text_tasks.contains_key(&page)
+            || self.no_text.contains(&(page, pdf.revision))
         {
             return;
         }
@@ -1297,6 +1301,7 @@ impl PdfView {
             this.update(cx, |this, cx| {
                 this.text_tasks.remove(&page);
                 let Some(text) = text else {
+                    this.no_text.insert((page, pdf.revision));
                     this.waiting.take_if(|(waiting, _)| *waiting == page);
                     if this.waiting.is_none() {
                         this.queued.clear();
