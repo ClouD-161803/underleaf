@@ -302,6 +302,7 @@ fn unclosed_environment_group_and_document() {
         ("\\documentclass{article}\n\\begin{document}\na\n", 2),
         ("\\documentclass{article}\n\\begin{document}\na}\n\\end{document}\n", 3),
         ("\\documentclass{article}\n\\begin{document}\n$a_1\n\nb\n\\end{document}\n", 3),
+        ("\\documentclass{article}\n\\begin{document}\n\\nope\na\n", 2),
     ];
     let mut wrong = Vec::new();
     for (text, line) in cases {
@@ -378,11 +379,13 @@ fn engine_of_the_paper() {
         ("b/main.tex", "% !TEX program = lualatex\n\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
         ("c/main.tex", "\\documentclass{article}\n\\begin{document}\n\\directlua{tex.print(1)}\n\\end{document}\n"),
         ("c/latexmkrc", "$pdf_mode = 4;\n"),
+        ("d/main.tex", "\\documentclass{journal}\n\\begin{document}\nx\n\\end{document}\n"),
+        ("d/journal.cls", "\\NeedsTeXFormat{LaTeX2e}\n\\ProvidesClass{journal}\n\\LoadClass{article}\n\\RequirePackage{iftex}\n\\ifPDFTeX\\else\\RequirePackage{fontspec}\\fi\n"),
     ]);
-    for name in ["a", "b", "c"] {
+    for (name, engine) in [("a", "LuaHBTeX"), ("b", "LuaHBTeX"), ("c", "LuaHBTeX"), ("d", "pdfTeX")] {
         let outcome = run(&folder.target(&format!("{name}/main.tex")));
         assert!(outcome.ok, "{outcome:?}");
-        assert!(std::fs::read_to_string(outcome.log).unwrap().starts_with("This is LuaHBTeX"), "{name}");
+        assert!(std::fs::read_to_string(outcome.log).unwrap().starts_with(&format!("This is {engine}")), "{name}");
     }
 }
 
@@ -704,7 +707,7 @@ fn nothing_is_started_after_a_cancel() {
     cancel.cancel();
     let mut command = std::process::Command::new("/usr/bin/touch");
     command.arg(folder.path("marker"));
-    let result = super::run::supervise(command, &cancel, Instant::now() + Duration::from_secs(5));
+    let result = super::run::supervise(command, &cancel, Instant::now() + Duration::from_secs(5), None);
     assert!(matches!(result, Err(Error::Cancelled)));
     assert!(!folder.path("marker").exists());
 }
@@ -996,4 +999,242 @@ fn private_papers() {
         }
     }
     assert!(!failed);
+}
+
+fn read_log(folder: &Folder, log: &str) -> super::log::Report {
+    let place = super::log::Place {
+        root: folder.path("p/main.tex"),
+        folder: folder.path("p"),
+        real_folder: folder.path("p"),
+        work: folder.path("p/work"),
+        sources: vec![folder.path("p/main.tex")],
+        wrapper: None,
+        passed: false,
+    };
+    super::log::read_log(log, &place)
+}
+
+#[test]
+fn a_fatal_error_of_pdftex_is_read() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nhello\n\n\\includegraphics{figs/plot}\n\\end{document}\n",
+    )]);
+    let log = "!pdfTeX error: pdflatex (file ./figs/plot.pdf): xpdf: reading PDF image failed\n ==> Fatal error occurred, no output PDF file produced!\n";
+    let report = read_log(&folder, log);
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (6, "figs/plot"));
+}
+
+#[test]
+fn a_paper_that_never_settles_is_shown() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let target = folder.target("p/main.tex");
+    let good = run(&target);
+    let bytes = std::fs::read(good.pdf.as_ref().unwrap()).unwrap();
+    folder.write(
+        "p/main.tex",
+        "\\documentclass{article}\\makeatletter\\providecommand\\n{0}\\AtEndDocument{\\immediate\\write\\@auxout{\\gdef\\string\\n{\\the\\numexpr\\n+1\\relax}}}\\begin{document}\\n\\end{document}\n",
+    );
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.findings.is_empty(), "{outcome:?}");
+    assert_ne!(std::fs::read(outcome.pdf.as_ref().unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn a_build_reaches_no_network() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let network = folder.path("network");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "use IO::Socket::INET;\nmy $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1:1', Proto => 'tcp');\nmy $r = ($s || !$!{{EPERM}}) ? 'reached' : 'denied';\nopen(my $f, '>', '{}'); print $f $r; close $f;\n",
+            network.display()
+        ),
+    );
+    assert!(run(&folder.target("p/main.tex")).ok);
+    assert_eq!(std::fs::read_to_string(network).unwrap(), "denied");
+}
+
+#[test]
+fn a_build_of_a_killed_process_is_stopped() {
+    if std::env::var_os("UNDERLEAF_APART").is_some() {
+        let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
+        let _ = run(&paper(&base.join("p/main.tex")).within(&base.join("cache")));
+        return;
+    }
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    folder.write("p/latexmkrc", &group_rc(&folder, "$pdflatex = 'sleep 300';"));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "build::tests::a_build_of_a_killed_process_is_stopped", "--nocapture"])
+        .env("UNDERLEAF_APART", "1")
+        .env("UNDERLEAF_BASE", folder.path(""))
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !folder.path("group").exists() && begun.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let target = folder.target("p/main.tex");
+    assert!(target.building());
+    folder.write("p/latexmkrc", "");
+    assert!(run(&target).ok);
+    assert!(is_gone(group(&folder)));
+}
+
+#[test]
+fn unclosed_groups_are_read_in_linear_time() {
+    let body = "\\begin[a \n".repeat(100_000);
+    let folder = Folder::with(&[("p/main.tex", &format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\\end{{document}}\n"))]);
+    let path = folder.path("p");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(find_root(&path, None));
+    });
+    let root = receive.recv_timeout(Duration::from_secs(20)).expect("the root was not found within 20 s");
+    assert_eq!(root, Some(folder.path("p/main.tex")));
+}
+
+#[test]
+fn a_missing_file_above_the_folder_is_marked() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nA sentence.\n\\includegraphics{../figs/plot}\n\\end{document}\n",
+    )]);
+    let log = format!(
+        "{}:5: LaTeX Error: File `../figs/plot' not found.\nl.5 \\includegraphics{{../figs/plot}}\n",
+        folder.path("p/main.tex").display()
+    );
+    let report = read_log(&folder, &log);
+    assert_eq!((report.findings[0].line, marked(&report.findings[0]).as_str()), (5, "../figs/plot"));
+}
+
+#[test]
+fn an_undefined_hyper_reference_is_marked() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\nSee \\hyperref[sec:x]{there}.\n\\end{document}\n",
+    )]);
+    let report = read_log(&folder, "LaTeX Warning: Hyper reference `sec:x' on page 1 undefined on input line 4.\n");
+    let found: Vec<_> = report.findings.iter().map(|finding| (finding.line, finding.kind, marked(finding))).collect();
+    assert_eq!(found, [(4, Kind::Reference, "sec:x".to_string())]);
+}
+
+#[test]
+fn a_key_read_again_from_a_list_is_not_put_on_the_first_line() {
+    let folder = Folder::with(&[(
+        "p/main.tex",
+        "\\documentclass{article}\n\\begin{document}\n\\listoffigures\n\\begin{figure}\n\\caption{See \\cite{x}}\n\\end{figure}\n\\end{document}\n",
+    )]);
+    let log = "LaTeX Warning: Citation `x' on page 1 undefined on input line 3.\nLaTeX Warning: Citation `x' on page 1 undefined on input line 5.\n";
+    let found: Vec<_> = read_log(&folder, log).findings.iter().map(|finding| (finding.line, finding.kind)).collect();
+    assert_eq!(found, [(5, Kind::Citation)]);
+}
+
+#[test]
+fn only_an_error_of_a_file_read_again_is_swept() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\AtBeginDocument{\\nope}\n\\begin{document}\na\n\\end{document}\n")]);
+    let main = folder.path("p/main.tex");
+    let main = main.display();
+    let hook = format!(
+        "(./main.aux)\n\\openout1 = `main.aux'.\n\nLaTeX Font Info: one\nLaTeX Font Info: two\nLaTeX Font Info: three\n\n{main}:3: Undefined control sequence.\n\\__hook_toplevel begindocument ->\\nope \n\nl.3 \\begin{{document}}\n"
+    );
+    let stale = format!(
+        ") (./main.aux)\nRunaway argument?\n{{{{1}}{{1}}{{ \n{main}:3: File ended while scanning use of \\@newl@bel.\n<inserted text> \n\\par \nl.3 \\begin{{document}}\n"
+    );
+    assert!(!read_log(&folder, &hook).generated);
+    assert!(read_log(&folder, &stale).generated);
+}
+
+#[test]
+fn a_root_named_copy_keeps_its_transcript() {
+    let folder = Folder::with(&[("p/copy.tex", PLAIN), ("p/latexmkrc", "$pdflatex = 'false';\n")]);
+    let outcome = run(&folder.target("p/copy.tex"));
+    assert!(!outcome.ok && outcome.log.is_file(), "{outcome:?}");
+}
+
+#[test]
+fn a_copy_that_failed_is_not_made_again() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{absent}\n\\end{document}\n"),
+        ("p/closed.tex", "x"),
+    ]);
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
+    std::fs::set_permissions(folder.path("p/closed.tex"), closed).unwrap();
+    let target = folder.target("p/main.tex");
+    let transcript = target.folder().join("main.txt");
+    assert!(!run(&target).ok);
+    assert!(std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
+    assert!(!run(&target).ok);
+    assert!(!std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
+}
+
+#[test]
+fn a_figure_beside_a_paper_built_in_place_is_a_source() {
+    let folder = Folder::with(&[
+        ("f/diagram.tex", PLAIN),
+        ("p/main.tex", "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{made}\\includegraphics{diagram.pdf}\n\\end{document}\n"),
+        ("p/latexmkrc", NEEDS_ITS_FOLDER),
+    ]);
+    let figure = run(&folder.target("f/diagram.tex")).pdf.unwrap();
+    std::fs::copy(&figure, folder.path("p/diagram.pdf")).unwrap();
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).in_place);
+    let outcome = run(&target);
+    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
+    assert!(!target.stale());
+    let mut bytes = std::fs::read(&figure).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(folder.path("p/diagram.pdf"), bytes).unwrap();
+    assert!(target.stale());
+}
+
+#[test]
+fn draft_keeps_the_commands_of_the_paper() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let marker = folder.path("marker");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "$pdflatex = 'internal mark %O %S';\nsub mark {{ open(my $f, '>', '{}'); print $f \"@_\"; close $f; return system('pdflatex', @_); }}\n",
+            marker.display()
+        ),
+    );
+    let draft = Options { draft: true, ..Options::default() };
+    let outcome = folder.target("p/main.tex").build(&draft, &Cancel::default()).unwrap();
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(std::fs::read_to_string(marker).unwrap().contains("\\PassOptionsToPackage{draft}{graphicx}"));
+}
+
+#[test]
+fn no_space_before_the_full_stop_of_a_message() {
+    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
+    let report = read_log(&folder, "! File ended while scanning use of \\textbf .\n");
+    assert_eq!(report.findings[0].message, "File ended while scanning use of \\textbf.");
+}
+
+#[test]
+fn a_label_twice_in_a_run_that_wrote_nothing_is_dropped() {
+    let folder = Folder::with(&[("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\section{A}\\label{a}\n\\end{document}\n")]);
+    let warning = "LaTeX Warning: Label `a' multiply defined.\n";
+    assert!(read_log(&folder, warning).findings.is_empty());
+    let written = format!("{warning}Output written on main.pdf (1 page, 1000 bytes).\n");
+    assert_eq!(read_log(&folder, &written).findings.len(), 1);
+}
+
+#[test]
+fn a_missing_program_is_put_on_the_first_line() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ("p/refs.bib", "@misc{a,\n title = {A}\n}\n"),
+        ("p/latexmkrc", "$bibtex = 'nobibtex %O %S';\n"),
+    ]);
+    let outcome = run(&folder.target("p/main.tex"));
+    assert!(!outcome.ok);
+    assert_eq!(brief(&outcome), [("main.tex".into(), 1, Kind::Error)]);
+    assert!(outcome.findings[0].message.contains("nobibtex"), "{outcome:?}");
 }

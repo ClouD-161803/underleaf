@@ -1,12 +1,14 @@
 use super::log::{Place, REREAD, Report, Wrapper, read_blg, read_log};
 use super::source::{clean, code, commands, home, read, real};
-use super::{Cancel, Error, Options, Outcome, Target, root};
+use super::{Cancel, Error, Finding, Kind, Options, Outcome, Target, root};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RC: &str = r#"if ( ( $ENV{UNDERLEAF_DEPTH} // 0 ) > 1 ) { exit 0; }
@@ -19,6 +21,7 @@ unshift @ARGV, "-outdir=$ENV{UNDERLEAF_OUT}", "-auxdir=$ENV{UNDERLEAF_OUT}";
 push @ARGV, '-pvc-', '-pv-', '-p-';
 "#;
 const DRAFT: &str = r"\PassOptionsToPackage{draft}{graphicx}\PassOptionsToPackage{draft}{graphics}";
+const PRETEX: &str = "s/%S/%P/g for $pdflatex, $lualatex, $xelatex;";
 const GENERATED: &[&str] = &[
     "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
     "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
@@ -26,6 +29,8 @@ const GENERATED: &[&str] = &[
 const CPU_SECONDS: libc::rlim_t = 600;
 const LIMIT: Duration = Duration::from_secs(600);
 const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
+const SANDBOX: &str = "/usr/bin/sandbox-exec";
+const OFFLINE: &str = "(version 1)(allow default)(deny network*)";
 const PROBES: &[&str] = &["", ".tex", ".sty", ".cls", ".bib", ".pdf", ".png", ".jpg", ".jpeg", ".eps"];
 
 type Stamp = (u64, u64);
@@ -54,6 +59,7 @@ struct Job<'a> {
     transcript: PathBuf,
     rc: Option<PathBuf>,
     until: Instant,
+    held: RawFd,
 }
 
 fn nanos(time: SystemTime) -> u64 {
@@ -122,13 +128,31 @@ impl Drop for Lock {
     }
 }
 
+fn stray(path: &Path) {
+    let ids: Vec<i32> = read(path).unwrap_or_default().split_whitespace().filter_map(|id| id.parse().ok()).collect();
+    let &[parent, group] = ids.as_slice() else { return };
+    if parent <= 0 || group <= 1 || unsafe { libc::kill(parent, 0) } == 0 {
+        return;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
 pub fn lock(target: &Target, cancel: &Cancel) -> Result<Lock, Error> {
-    let file = File::options().create(true).truncate(false).write(true).open(lock_path(target))?;
+    let path = lock_path(target);
+    let file = File::options().create(true).truncate(false).write(true).open(&path)?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Lock(file)),
+            Ok(()) => {
+                std::fs::write(&path, std::process::id().to_string())?;
+                return Ok(Lock(file));
+            }
             Err(TryLockError::WouldBlock) if cancel.cancelled() => return Err(Error::Cancelled),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => {
+                stray(&path);
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
@@ -164,11 +188,7 @@ fn engine(target: &Target, members: &[PathBuf]) -> u8 {
         }
     }
     let mut lua = false;
-    for path in members {
-        let extension = path.extension().unwrap_or_default();
-        if extension != "tex" && extension != "sty" && extension != "cls" {
-            continue;
-        }
+    for path in members.iter().filter(|path| path.extension().is_some_and(|extension| extension == "tex")) {
         let text = code(&read(path).unwrap_or_default());
         for command in commands(&text, &["usepackage", "RequirePackage", "documentclass"]) {
             for name in command.args.first().map(String::as_str).unwrap_or("").split(',') {
@@ -183,6 +203,15 @@ fn engine(target: &Target, members: &[PathBuf]) -> u8 {
     if lua { 4 } else { 1 }
 }
 
+fn offline() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        let mut probe = Command::new(SANDBOX);
+        probe.args(["-p", OFFLINE, "/usr/bin/true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        probe.status().is_ok_and(|status| status.success())
+    })
+}
+
 fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     let bin = job.latexmk.parent().unwrap_or(Path::new("/")).to_path_buf();
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -194,7 +223,13 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     std::fs::write(&rc, RC)?;
     let transcript = File::create(&job.transcript)?;
 
-    let mut command = Command::new(job.latexmk);
+    let mut command = if offline() {
+        let mut command = Command::new(SANDBOX);
+        command.args(["-p", OFFLINE]).arg(job.latexmk);
+        command
+    } else {
+        Command::new(job.latexmk)
+    };
     if let Some(rc) = &job.rc {
         command.arg("-r").arg(rc);
     }
@@ -216,20 +251,25 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
         command.arg("-halt-on-error");
     }
     if job.options.draft {
-        command.arg(format!("-usepretex={DRAFT}"));
+        command.arg(format!("-pretex={DRAFT}")).args(["-e", PRETEX]);
     }
     if job.force {
         command.arg("-g");
     }
     command.arg(&job.source);
+    let held = job.held;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             let limit = libc::rlimit { rlim_cur: CPU_SECONDS, rlim_max: CPU_SECONDS };
             libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            libc::fcntl(held, libc::F_SETFD, 0);
             Ok(())
         });
     }
-    supervise(command, cancel, job.until)
+    let mark = job.home.join("lock");
+    let result = supervise(command, cancel, job.until, Some(&mark));
+    let _ = std::fs::write(&mark, std::process::id().to_string());
+    result
 }
 
 struct Running {
@@ -268,11 +308,14 @@ impl Drop for Running {
     }
 }
 
-pub fn supervise(mut command: Command, cancel: &Cancel, until: Instant) -> Result<bool, Error> {
+pub fn supervise(mut command: Command, cancel: &Cancel, until: Instant, mark: Option<&Path>) -> Result<bool, Error> {
     if cancel.cancelled() {
         return Err(Error::Cancelled);
     }
     let child = command.process_group(0).spawn()?;
+    if let Some(mark) = mark {
+        let _ = std::fs::write(mark, format!("{} {}", std::process::id(), child.id()));
+    }
     let mut running = Running { group: -(child.id() as i32), child, stopped: false };
     while !running.ended() {
         if cancel.cancelled() {
@@ -346,9 +389,9 @@ fn listed(place: &Place, stem: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_output(path: &Path, folder: &Path) -> bool {
+fn is_output(path: &Path, folder: &Path, stem: &str) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.parent() == Some(folder) && GENERATED.iter().any(|extension| name.ends_with(&format!(".{extension}")))
+    path.parent() == Some(folder) && GENERATED.iter().any(|extension| *name == format!("{stem}.{extension}"))
         || path.starts_with(folder) && name.ends_with(".aux")
         || path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("_minted"))
 }
@@ -374,8 +417,8 @@ struct Attempt {
 
 fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Error> {
     let passed = run(job, cancel)?;
+    let unsettled = !passed && read(&job.transcript).is_some_and(|text| text.contains("needed too many passes"));
     let pdf = job.out.join(format!("{}.pdf", job.stem));
-    let ok = passed && pdf.is_file();
     let mut sources = place.sources.clone();
     for path in listed(place, &job.stem) {
         if !sources.contains(&path) {
@@ -383,9 +426,11 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
         }
     }
     place.sources = sources.clone();
-    place.passed = ok;
+    place.passed = (passed || unsettled) && pdf.is_file();
     let log = job.out.join(format!("{}.log", job.stem));
     let mut report = read(&log).map(|text| read_log(&text, place)).unwrap_or_default();
+    let ok = place.passed && (passed || report.errors == 0);
+    place.passed = ok;
     let blg = job.out.join(format!("{}.blg", job.stem));
     let mut bibliography = false;
     let mut shown = log;
@@ -394,6 +439,11 @@ fn attempt(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Err
             let mut found = read_blg(&text, place);
             bibliography = found.errors > 0;
             report.findings.append(&mut found.findings);
+        }
+        let transcript = read(&job.transcript).unwrap_or_default();
+        if !bibliography && let Some(missing) = transcript.lines().find(|line| line.contains("command not found")) {
+            let message = missing.trim().to_string();
+            report.findings.push(Finding { file: place.root.clone(), line: 1, start: 0, end: 0, kind: Kind::Error, message });
         }
         if report.errors == 0 {
             shown = if bibliography { blg } else { job.transcript.clone() };
@@ -427,19 +477,19 @@ pub fn copy_folder(from: &Path, to: &Path, log: &Path, cancel: &Cancel, until: I
         }
     }
     command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-    supervise(command, cancel, until)
+    supervise(command, cancel, until, None)
 }
 
-fn works_in_place(job: &Job, cancel: &Cancel) -> Result<Option<bool>, Error> {
+fn works_in_place(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     let copy = job.home.join("copy");
     let result = trial(job, &copy, cancel);
     let _ = std::fs::remove_dir_all(&copy);
     result
 }
 
-fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error> {
+fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<bool, Error> {
     if !copy_folder(&job.folder, copy, &job.transcript, cancel, job.until)? {
-        return Ok(None);
+        return Ok(false);
     }
     let copy = real(copy);
     let trial = Job {
@@ -447,12 +497,12 @@ fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<Option<bool>, Error>
         folder: copy.clone(),
         out: copy.clone(),
         force: false,
-        transcript: job.home.join("copy.txt"),
+        transcript: job.home.join("trial"),
         ..job.clone()
     };
     let passed = run(&trial, cancel);
     let _ = std::fs::remove_file(&trial.transcript);
-    Ok(Some(passed? && copy.join(format!("{}.pdf", job.stem)).is_file()))
+    Ok(passed? && copy.join(format!("{}.pdf", job.stem)).is_file())
 }
 
 fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -479,7 +529,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     }
     let work = home.join("work");
     std::fs::create_dir_all(&work)?;
-    let _lock = lock(target, cancel)?;
+    let held = lock(target, cancel)?;
     if cancel.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -515,6 +565,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         transcript: home.join(format!("{stem}.txt")),
         rc: if root::latexmkrc(&folder).is_none() { above() } else { None },
         until: begun + limit,
+        held: held.0.as_raw_fd(),
     };
     let mut place = Place {
         root: target.root.clone(),
@@ -530,10 +581,8 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     let hopeful = !result.report.missing.is_empty() || !work.join(format!("{stem}.log")).is_file();
     if !result.ok && !in_place && target.figure.is_none() && hopeful && Instant::now() < job.until {
         let reason = format!("{:?}", result.report.missing);
-        if tried.as_ref() != Some(&reason)
-            && let Some(works) = works_in_place(&job, cancel)?
-        {
-            in_place = works;
+        if tried.as_ref() != Some(&reason) {
+            in_place = works_in_place(&job, cancel)?;
             tried = Some(reason);
         }
         if in_place {
@@ -573,7 +622,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         .sources
         .iter()
         .chain(root::latexmkrc(&folder).iter())
-        .filter(|path| !(in_place && is_output(path, &folder)))
+        .filter(|path| !(in_place && is_output(path, &folder, &stem)))
         .map(|path| {
             let now = stamp(path);
             let raced = now.0 >= began && !before.contains(path);
