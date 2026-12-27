@@ -748,6 +748,14 @@ fn a_tie_is_put_only_in_place_of_a_space() {
 }
 
 #[test]
+fn a_tie_is_not_put_after_the_end_of_a_sentence() {
+    let text = "It ends. \\cite{a} showed it! \\cite{b} Why? \\cite{c} By NASA. \\ref{d}\n";
+    assert_eq!(fix_all(text).text, text);
+    let text = "See Fig. \\ref{a}, Eqs. \\eqref{b}, and Sec. \\ref{c}.\n";
+    assert_eq!(fix_all(text).text, "See Fig.~\\ref{a}, Eqs.~\\eqref{b}, and Sec.~\\ref{c}.\n");
+}
+
+#[test]
 fn a_tie_is_not_put_where_it_prints_a_space() {
     let text = concat!(
         "\\item[(a)] \\ref{a} rises\\\\[2pt] \\ref{b}\n",

@@ -93,10 +93,20 @@ fn takes_tie(before: &str) -> bool {
         return false;
     }
     match before.chars().next_back() {
-        None | Some('~' | '(' | '[' | ']' | '{' | '-' | '/' | '&' | '`' | '=' | '\\') => false,
+        None | Some('~' | '(' | '[' | ']' | '{' | '-' | '/' | '&' | '`' | '=' | '\\' | '!' | '?') => false,
+        Some('.') => is_short_name(&before[..before.len() - 1]),
         Some('}') => !command_of_groups(before).is_some_and(prints_nothing),
         Some(_) => true,
     }
+}
+
+fn is_short_name(before: &str) -> bool {
+    let rest = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let word = &before[rest.len()..];
+    word.len() <= 4
+        && word.starts_with(|c: char| c.is_ascii_uppercase())
+        && word[1..].bytes().all(|byte| byte.is_ascii_lowercase())
+        && !escaped(rest)
 }
 
 fn is_abbreviation(line: &str, i: usize) -> bool {
