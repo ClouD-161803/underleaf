@@ -512,7 +512,14 @@ impl View {
                     None => (self.caret, self.desired_x, rect),
                 }
             }
-            (Some(_), _) => (self.caret, self.desired_x, rect),
+            (Some(_), _) => (
+                Some(Caret {
+                    page: target_page,
+                    glyph: 0,
+                }),
+                None,
+                rect,
+            ),
             (None, Some(g)) => (
                 Some(Caret {
                     page: target_page,
@@ -723,6 +730,10 @@ impl View {
                 };
                 self.push_jump();
                 self.selection_anchor = None;
+                if target_pt.glyphs.is_empty() {
+                    self.caret = Some(Caret { page, glyph: 0 });
+                    self.desired_x = None;
+                }
                 if let Some(g) = links::target_glyph_for_destination(target_pt, x, y) {
                     self.caret = Some(Caret { page, glyph: g });
                     self.desired_x = Some(motion::glyph_center_x(target_pt, g));
@@ -882,6 +893,11 @@ impl View {
         };
         if pt.glyphs.is_empty() {
             self.push_jump();
+            self.caret = Some(Caret {
+                page: target,
+                glyph: 0,
+            });
+            self.desired_x = None;
         } else {
             let caret = Caret {
                 page: target,

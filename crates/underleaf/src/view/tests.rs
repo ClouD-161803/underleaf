@@ -1362,6 +1362,44 @@ fn first_motion_on_a_page_without_text_starts_after_it() {
 }
 
 #[test]
+fn a_jump_to_a_page_without_text_moves_the_caret_there() {
+    let doc = multi_page_doc();
+    let on_empty = Some(Caret { page: 1, glyph: 0 });
+    let start = || {
+        let mut view = View::new(sizes_of(&doc));
+        view.viewport_mut().set_window(800.0, 600.0);
+        view.run(Command::DocStart, &doc);
+        view
+    };
+
+    let mut view = start();
+    view.run(Command::Digit(2), &doc);
+    view.run(Command::DocEnd, &doc);
+    assert_eq!(view.caret(), on_empty);
+    view.run(Command::Down, &doc);
+    assert_eq!(view.caret().unwrap().page, 2);
+
+    let mut view = start();
+    view.arrive_from_source(1, Some(3), Rect::default(), true, &doc);
+    assert_eq!(view.caret(), on_empty);
+
+    let mut view = start();
+    let link = Link {
+        rect: doc[0].glyphs[0].rect,
+        target: LinkTarget::Page {
+            page: 1,
+            x: None,
+            y: None,
+        },
+    };
+    view.set_page_links(0, vec![link]);
+    assert_eq!(view.run(Command::FollowLink, &doc), CommandOutcome::Done);
+    assert_eq!(view.caret(), on_empty);
+    view.run(Command::JumpBack, &doc);
+    assert_eq!(view.caret(), Some(Caret { page: 0, glyph: 0 }));
+}
+
+#[test]
 fn fit_text_reveal_does_not_shift_sideways_on_line_ends() {
     let mut lines = Vec::new();
     for i in 0..10 {
