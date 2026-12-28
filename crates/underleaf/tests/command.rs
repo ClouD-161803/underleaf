@@ -77,6 +77,58 @@ fn words_of_a_paper_are_counted() {
 }
 
 #[test]
+fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let folder = std::env::temp_dir().join(format!("underleaf-spell-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("a paper")).unwrap();
+    let main = "\\documentclass{article}\n\\begin{document}\nThe convergance of a Wxyzzian colour.\nOne convergance.\n\\bibliography{refs}\n\\end{document}\n";
+    std::fs::write(folder.join("a paper/main.tex"), main).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_underleaf"))
+        .arg("spell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut input, mut output) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    let mut send = |message: Value| {
+        let body = message.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    };
+    let mut read = || -> Value {
+        let (mut length, mut end) = (String::new(), String::new());
+        output.read_line(&mut length).unwrap();
+        output.read_line(&mut end).unwrap();
+        let mut body = vec![0; length.trim().strip_prefix("Content-Length: ").unwrap().parse().unwrap()];
+        output.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let reports = |message: Value| {
+        let reports = message["params"]["diagnostics"].as_array().unwrap();
+        reports.iter().map(|report| (report["range"]["start"]["line"].as_u64().unwrap(), report["data"][0].clone())).collect::<Vec<_>>()
+    };
+    let (first, second, typed) = ((2, "convergence".into()), (3, "convergence".into()), (4, "system".into()));
+    send(json!({ "id": 1, "method": "initialize", "params": {} }));
+    assert_eq!(read()["result"]["capabilities"]["textDocumentSync"]["change"], 1);
+    let uri = format!("file://{}/a%20paper/main.tex", folder.display());
+    let document = json!({ "uri": uri, "version": 1, "text": main });
+    send(json!({ "method": "textDocument/didOpen", "params": { "textDocument": document } }));
+    assert_eq!(reports(read()), [first.clone(), second]);
+    std::fs::write(folder.join("a paper/refs.bib"), "@book{a, title = {Convergance}}\n").unwrap();
+    send(json!({ "method": "textDocument/didSave", "params": { "textDocument": { "uri": uri } } }));
+    assert_eq!(reports(read()), [first.clone()]);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let text = main.replace("One convergance.\n", "One convergance.\nA sytem");
+    let change = json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": text }] });
+    send(json!({ "method": "textDocument/didChange", "params": change }));
+    assert_eq!(reports(read()), [first.clone()]);
+    assert_eq!(reports(read()), [first, typed]);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn help_is_printed_on_stdout() {
     let folder = std::env::temp_dir();
     let wrong = command(&folder, &["none"], "");
