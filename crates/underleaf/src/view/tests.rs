@@ -364,7 +364,7 @@ fn fit_text_handles_two_columns() {
 }
 
 #[test]
-fn fit_page_fits_entire_page_in_window() {
+fn fit_page_fits_page_width_regardless_of_zoom() {
     let mut vp = Viewport::new(vec![
         Size::new(612.0, 792.0),
         Size::new(612.0, 792.0),
@@ -372,15 +372,24 @@ fn fit_page_fits_entire_page_in_window() {
     ]);
     vp.set_window(800.0, 500.0);
     vp.set_mode(Mode::FitPage);
-    let expected = (500.0 - 24.0) / 792.0;
+    let expected = (800.0 - 24.0) / 612.0;
     assert_close(vp.scale(), expected, 1e-3);
     let r = vp.page_rect(0).unwrap();
-    assert!(r.x0 >= 0.0 && r.x1 <= 800.0);
+    assert_close(r.x0, 12.0, 1e-2);
+    assert_close(r.x1, 800.0 - 12.0, 1e-2);
     assert_close(r.y0, 12.0, 1e-2);
-    assert_close(r.y1, 500.0 - 12.0, 1e-2);
-    let vis = vp.visible();
-    assert_eq!(vis.len(), 1);
-    assert_eq!(vis[0].page, 0);
+
+    // Zooming in or out and switching back always refits to page width.
+    for factor in [2.5, 0.3] {
+        vp.zoom_at(factor, 400.0, 250.0);
+        assert_eq!(vp.mode(), Mode::Free);
+        vp.set_mode(Mode::FitPage);
+        assert_eq!(vp.mode(), Mode::FitPage);
+        assert_close(vp.scale(), expected, 1e-3);
+        let r = vp.page_rect(0).unwrap();
+        assert_close(r.x0, 12.0, 1e-2);
+        assert_close(r.x1, 800.0 - 12.0, 1e-2);
+    }
 }
 
 #[test]
@@ -1467,7 +1476,7 @@ fn fit_text_reveal_does_not_shift_sideways_on_line_ends() {
 }
 
 #[test]
-fn fit_page_button_shows_single_middle_page_from_top() {
+fn fit_page_button_fits_width_and_keeps_scroll_position() {
     let pages = vec![Size::new(612.0, 792.0); 5];
     let mut vp = Viewport::new(pages);
     vp.set_window(1000.0, 700.0);
@@ -1478,22 +1487,20 @@ fn fit_page_button_shows_single_middle_page_from_top() {
     vp.scroll_to(0.0, p2_top + p2_h * 0.5);
 
     vp.set_mode(Mode::FitPage);
+    let expected = (1000.0 - 24.0) / 612.0;
+    assert_close(vp.scale(), expected, 1e-3);
     let r2 = vp.page_rect(2).unwrap();
-    assert_close(r2.y0, 12.0, 1e-2);
-    assert!(r2.y1 <= 700.0 + 1e-2);
-    let vis = vp.visible();
-    assert_eq!(vis.len(), 1);
-    assert_eq!(vis[0].page, 2);
+    assert_close(r2.x0, 12.0, 1e-2);
+    assert_close(r2.x1, 1000.0 - 12.0, 1e-2);
+    assert_eq!(vp.place().page, 2);
+    assert_close(vp.place().y, 0.5, 1e-2);
 
     vp.set_mode(Mode::FitText);
-    let p1_rect = vp.page_rect(1).unwrap();
-    let p1_bottom = p1_rect.y1 + vp.scroll().1;
-    vp.scroll_to(0.0, p1_bottom - 30.0);
+    vp.set_window(700.0, 700.0);
     vp.set_mode(Mode::FitPage);
-    let vis2 = vp.visible();
-    assert_eq!(vis2.len(), 1);
-    assert_eq!(vis2[0].page, 2);
-    assert_close(vp.page_rect(2).unwrap().y0, 12.0, 1e-2);
+    assert_close(vp.scale(), (700.0 - 24.0) / 612.0, 1e-3);
+    assert_eq!(vp.place().page, 2);
+    assert_close(vp.place().y, 0.5, 1e-2);
 }
 
 #[test]
@@ -2138,7 +2145,7 @@ fn place_after_a_jump_to_a_page_is_the_top_of_that_page() {
         },
         |view, _| {
             let y = view.viewport().page_rect(2).unwrap().y0;
-            view.viewport_mut().scroll_by(0.0, y + 100.0);
+            view.viewport_mut().scroll_by(0.0, y - 12.0);
             view.viewport_mut().set_mode(Mode::FitPage);
         },
         |view, doc| {
@@ -2180,7 +2187,7 @@ fn place_after_a_jump_to_a_page_is_the_top_of_that_page() {
                 assert_close(view.viewport().page_rect(2).unwrap().y0, 12.0, 0.1);
             }
             if view.viewport().mode() == Mode::FitPage {
-                assert_close(view.viewport().scale(), (640.0 - 24.0) / 842.0, 1e-3);
+                assert_close(view.viewport().scale(), (900.0 - 24.0) / 612.0, 1e-3);
             }
         }
     }
@@ -2718,7 +2725,7 @@ fn mode_that_is_set_before_the_pages_arrive_is_kept() {
     vp.set_pages(vec![Size::new(612.0, 792.0); 4]);
     assert_eq!(vp.mode(), Mode::FitPage);
     assert_eq!(vp.place().page, 2);
-    assert_close(vp.scale(), 576.0 / 792.0, 1e-3);
+    assert_close(vp.scale(), (800.0 - 24.0) / 612.0, 1e-3);
 }
 
 #[test]

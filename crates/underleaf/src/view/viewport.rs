@@ -204,12 +204,7 @@ impl Viewport {
             return;
         }
         match mode {
-            Mode::FitPage => {
-                let mid_doc_y = self.scroll_y + self.window.height * 0.5;
-                let page = self.nearest_page_at_doc_y(mid_doc_y);
-                self.refit_with_anchor(VerticalAnchor { page, frac_y: 0.0 });
-            }
-            Mode::FitText => {
+            Mode::FitPage | Mode::FitText => {
                 let anchor = self.vertical_anchor();
                 self.refit_with_anchor(anchor);
             }
@@ -553,10 +548,8 @@ impl Viewport {
             }
             Mode::FitPage => {
                 let avail_w = (self.window.width - 2.0 * PAGE_PADDING).max(1.0);
-                let avail_h = (self.window.height - 2.0 * PAGE_PADDING).max(1.0);
-                let sx = avail_w / ref_size.width.max(1.0);
-                let sy = avail_h / ref_size.height.max(1.0);
-                self.scale = sx.min(sy).clamp(MIN_ZOOM, MAX_ZOOM);
+                let w = ref_size.width.max(1.0);
+                self.scale = (avail_w / w).clamp(MIN_ZOOM, MAX_ZOOM);
             }
             Mode::Free => {}
         }
@@ -575,7 +568,8 @@ impl Viewport {
                 }
             }
             Mode::FitPage => {
-                self.scroll_x = self.max_scroll().0 * 0.5;
+                let mid_pt = ref_size.width * 0.5;
+                self.scroll_x = doc_x + mid_pt * self.scale - self.window.width * 0.5;
             }
             Mode::Free => {}
         }
