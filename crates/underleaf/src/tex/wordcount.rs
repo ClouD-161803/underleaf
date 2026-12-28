@@ -1,9 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::accents;
 use super::check::resolve_tex_input;
 use crate::build::end_of_false;
 use super::lexer::{self, inline_verbatim, is_math_env, is_verbatim_env, read_command_name, takes_many_keys};
@@ -178,6 +180,33 @@ fn is_skip_one_arg_cmd(name: &str) -> bool {
     )
 }
 
+fn is_unspelled_cmd(name: &str) -> bool {
+    lexer::takes_key(name)
+        || matches!(
+            name,
+            "texttt"
+                | "ttt"
+                | "code"
+                | "thanks"
+                | "email"
+                | "orcid"
+                | "gls"
+                | "Gls"
+                | "glspl"
+                | "Glspl"
+                | "ac"
+                | "acp"
+                | "acs"
+                | "acl"
+                | "acf"
+                | "acrshort"
+                | "acrlong"
+                | "acrfull"
+                | "hyperlink"
+                | "addcontentsline"
+        )
+}
+
 fn is_skip_two_args_cmd(name: &str) -> bool {
     matches!(
         name,
@@ -207,25 +236,12 @@ fn is_skip_two_keep_third_cmd(name: &str) -> bool {
     matches!(name, "multicolumn" | "multirow" | "resizebox")
 }
 
+const PREAMBLE: &[&str] = &["\\documentclass", "\\usepackage", "\\RequirePackage"];
+
 struct Source<'a> {
     text: &'a str,
     bytes: &'a [u8],
     ends: RefCell<HashMap<usize, Option<usize>>>,
-}
-
-fn takes_accent(name: &str) -> bool {
-    matches!(
-        name,
-        "'" | "`" | "^" | "\"" | "~" | "=" | "." | "c" | "v" | "u" | "H" | "k" | "r" | "b" | "d" | "t"
-    )
-}
-
-fn is_letter(name: &str) -> bool {
-    matches!(
-        name,
-        "ss" | "SS" | "o" | "O" | "l" | "L" | "ae" | "AE" | "oe" | "OE" | "aa" | "AA" | "i" | "j" | "dh" | "DH" | "th"
-            | "TH" | "dj" | "DJ" | "ng" | "NG"
-    )
 }
 
 fn letter(source: &Source, start: usize) -> Option<usize> {
@@ -233,17 +249,15 @@ fn letter(source: &Source, start: usize) -> Option<usize> {
     let skip_empty = |end: usize| end + if bytes[end..].starts_with(b"{}") { 2 } else { 0 };
     let (name, after) = read_command_name(bytes, start);
     let base = if name.starts_with(|c: char| c.is_ascii_alphabetic()) { lexer::skip_ws(bytes, after) } else { after };
-    if is_letter(name) {
+    if accents::letter(name).is_some() {
         return Some(skip_empty(base));
     }
-    if !takes_accent(name) {
-        return None;
-    }
+    accents::accent(name)?;
     match bytes.get(base)? {
         b'{' => group(source, base, b'{', b'}').filter(|end| *end > base + 2),
         b'\\' => {
             let (name, end) = read_command_name(bytes, base);
-            is_letter(name).then(|| skip_empty(lexer::skip_ws(bytes, end)))
+            accents::letter(name).map(|_| skip_empty(lexer::skip_ws(bytes, end)))
         }
         _ => source.text[base..].chars().next().filter(|c| c.is_alphabetic()).map(|c| base + c.len_utf8()),
     }
@@ -475,6 +489,7 @@ fn count_single_text(
     in_appendix: &mut bool,
     in_appendices_env: bool,
     on_input: &mut impl FnMut(&str, &mut bool, bool),
+    mut places: Option<&mut Vec<Range<usize>>>,
 ) -> FileWordCount {
     let source = &Source { text, bytes: text.as_bytes(), ends: RefCell::default() };
     let start_pos = if check_preamble {
@@ -486,6 +501,23 @@ fn count_single_text(
     let bytes = text.as_bytes();
     let mut i = start_pos;
     let mut counts = FileWordCount { file: file.to_path_buf(), ..Default::default() };
+    let spelling = places.is_some();
+    let mut count = |in_word: &mut bool, in_appendix: bool, place: Range<usize>| {
+        if let Some(places) = &mut places {
+            match places.last_mut() {
+                Some(word) if *in_word => word.end = place.end,
+                _ => places.push(place),
+            }
+        }
+        if !*in_word {
+            if in_appendix {
+                counts.appendix += 1;
+            } else {
+                counts.body += 1;
+            }
+        }
+        *in_word = true;
+    };
     let mut line_end = skip_to_eol(bytes, start_pos);
     let mut switches = HashMap::new();
 
@@ -525,14 +557,7 @@ fn count_single_text(
                     && pending_bucket.is_none()
                     && let Some(end) = braced_letter(source, i)
                 {
-                    if !in_word {
-                        if appendix_here {
-                            counts.appendix += 1;
-                        } else {
-                            counts.body += 1;
-                        }
-                    }
-                    in_word = true;
+                    count(&mut in_word, appendix_here, i..end);
                     i = end;
                     continue;
                 }
@@ -557,14 +582,7 @@ fn count_single_text(
                 if active_bucket != Bucket::Skip
                     && let Some(end) = letter(source, i)
                 {
-                    if !in_word {
-                        if appendix_here {
-                            counts.appendix += 1;
-                        } else {
-                            counts.body += 1;
-                        }
-                    }
-                    in_word = true;
+                    count(&mut in_word, appendix_here, i..end);
                     i = end;
                     continue;
                 }
@@ -684,6 +702,11 @@ fn count_single_text(
                     i = skip_arguments(source, star, usize::MAX);
                     continue;
                 }
+                if spelling && is_unspelled_cmd(name) {
+                    let star = after + usize::from(bytes.get(after) == Some(&b'*'));
+                    i = skip_arguments(source, star, 1);
+                    continue;
+                }
                 if is_heading_cmd(name) || is_caption_cmd(name) {
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
@@ -736,16 +759,9 @@ fn count_single_text(
                     continue;
                 }
                 if ch.is_alphanumeric() {
-                    if !in_word {
-                        if appendix_here {
-                            counts.appendix += 1;
-                        } else {
-                            counts.body += 1;
-                        }
-                    }
-                    in_word = true;
+                    count(&mut in_word, appendix_here, i..next_i);
                 } else {
-                    in_word = in_word && joins(text, i, ch);
+                    in_word = in_word && joins(text, i, ch) && !(spelling && ch == '-');
                 }
                 i = next_i;
             }
@@ -757,12 +773,40 @@ fn count_single_text(
 
 pub fn count_words_str(text: &str) -> WordCount {
     let mut in_appendix = false;
-    let counts = count_single_text(Path::new(""), text, true, &mut in_appendix, false, &mut |_, _, _| {});
+    let counts = count_single_text(Path::new(""), text, true, &mut in_appendix, false, &mut |_, _, _| {}, None);
     WordCount {
         body: counts.body,
         appendix: counts.appendix,
         files: vec![counts],
     }
+}
+
+pub fn prose(text: &str) -> Vec<Range<usize>> {
+    let source = &Source { text, bytes: text.as_bytes(), ends: RefCell::default() };
+    let is_setup = |line: &str| PREAMBLE.iter().any(|command| line.trim_start().starts_with(command));
+    if find_begin_document(source).is_none() && text.lines().any(is_setup) {
+        return Vec::new();
+    }
+    let mut places = Vec::new();
+    count_single_text(Path::new(""), text, true, &mut false, false, &mut |_, _, _| {}, Some(&mut places));
+    places
+}
+
+pub fn with_accents(text: &str) -> String {
+    let source = &Source { text, bytes: text.as_bytes(), ends: RefCell::default() };
+    let (mut read, mut copied, mut i) = (String::new(), 0, 0);
+    while let Some(next) = text[i..].find(['{', '\\']) {
+        i += next;
+        let end = if source.bytes[i] == b'{' { braced_letter(source, i) } else { letter(source, i) };
+        if let Some(end) = end {
+            read.push_str(&text[copied..i]);
+            read.push_str(&accents::decode(&text[i..end]));
+            (copied, i) = (end, end);
+        } else {
+            i = if source.bytes[i] == b'{' { i + 1 } else { read_command_name(source.bytes, i).1 };
+        }
+    }
+    read + &text[copied..]
 }
 
 pub fn count_words(root: &Path) -> std::io::Result<WordCount> {
@@ -799,6 +843,7 @@ pub fn count_words(root: &Path) -> std::io::Result<WordCount> {
                     let _ = walk(&child, root_dir, false, in_appendix, in_appendices_env, visited, total);
                 }
             },
+            None,
         );
         total.body += counts.body;
         total.appendix += counts.appendix;

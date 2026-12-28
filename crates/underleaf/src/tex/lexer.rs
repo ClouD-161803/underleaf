@@ -182,7 +182,7 @@ fn protected_argument(name: &str) -> Option<Group> {
     }
 }
 
-fn takes_key(name: &str) -> bool {
+pub fn takes_key(name: &str) -> bool {
     match name {
         "label" | "bibitem" => true,
         "hyperref" => false,
