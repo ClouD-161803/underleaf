@@ -32,6 +32,11 @@ fn look(word: &str) -> Option<Vec<String>> {
         "CasADi" => &["Casado"],
         "Qwortz" => &["Quartz"],
         "tidse" => &["tides"],
+        "Convergance" => &["Convergence"],
+        "Beeson" => &["Benson"],
+        "Sonal" => &["Sonar"],
+        "Melka" => &["Milka"],
+        "Kroneker" => &["Kronecker"],
         "tes" => &["test"],
         "x2y" => &["xy"],
         _ => &[],
@@ -132,6 +137,27 @@ fn keys_and_preambles_and_words_with_an_initial_are_left_out() {
     assert_eq!(words("\\textbf{S}tidse \\lettrine{S}{tidse}"), [""; 0]);
     assert_eq!(words("% \\usepackage{a}\ntidse"), ["tidse"]);
     assert_eq!(words("  \\usepackage{a}\ntidse"), [""; 0]);
+}
+
+#[test]
+fn names_of_people_are_known_by_the_name_beside_them() {
+    assert_eq!(words("Ryne Beeson, Sonal Bhatia and Gabriel\nMelka's method"), [""; 0]);
+    assert_eq!(words("Beeson--Bhatia, and R.~A. Sonal"), [""; 0]);
+    assert_eq!(words("Ryne Beeson and the Beeson method"), [""; 0]);
+    assert_eq!(words("The Beeson method. Four Sonal tests, known Melka"), ["Beeson", "Sonal", "Melka"]);
+    assert_eq!(words("All Kroneker tests. Known Kroneker"), ["Kroneker"; 2]);
+    assert_eq!(words("Ryne\n\nBeeson, Bhatia, Sonal, beeson Melka"), ["Beeson", "Sonal", "Melka"]);
+    assert_eq!(words("Ryne Beeson Beeson Beesom"), ["Beesom"]);
+    assert_eq!(words("Beeson--Four--Tests, and Ryne Melka of melkas melkas"), [""; 0]);
+    assert_eq!(words("Convergance Bhatia"), [""; 0]);
+    assert_eq!(words("Convergance Bhatia, the convergence"), ["Convergance"]);
+}
+
+#[test]
+fn addresses_and_files_are_left_out() {
+    assert_eq!(words("\\ead{tidse@tidse.one} .tidse/one"), [""; 0]);
+    assert_eq!(words("\\href{https://one.two/tidse-one/tes}{tidse-one/tes} one"), [""; 0]);
+    assert_eq!(words("\\href{https://one.two/tes}{the tidse} one tidse"), ["tidse"; 2]);
 }
 
 const FAULTS: &[(&str, &str)] = &[
@@ -235,7 +261,7 @@ fn a_word_that_macos_misreads_is_left_out() {
 }
 
 fn server() -> Server<Vec<u8>> {
-    Server::new(look as Look, check as Check, Vec::new())
+    Server::new(look as Look, |_| (), check as Check, Vec::new())
 }
 
 fn sent(server: &mut Server<Vec<u8>>) -> Vec<Value> {
@@ -303,6 +329,26 @@ fn a_word_at_the_cursor_is_reported_after_a_pause() {
     assert_eq!((reported(message), &message["params"]["version"]), (vec!["tidse", "convergance"], &json!(3)));
 }
 
+#[test]
+fn a_word_is_added_to_the_dictionary_from_the_menu() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static LEARNED: AtomicBool = AtomicBool::new(false);
+    let look: Look = |word| if word.starts_with("convergance") && LEARNED.load(Relaxed) { None } else { look(word) };
+    let mut server = Server::new(look, |word| LEARNED.store(word == "convergance", Relaxed), check as Check, Vec::new());
+    open(&mut server, "a.tex", "convergance's tidse");
+    server.publish();
+    let message = &sent(&mut server)[0];
+    assert_eq!(reported(message), ["convergance's", "tidse"]);
+    let params = json!({ "textDocument": { "uri": "file:///none/a.tex" }, "context": { "diagnostics": [message["params"]["diagnostics"][0]] } });
+    server.receive(&json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/codeAction", "params": params }));
+    let action = sent(&mut server)[0]["result"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(action["title"], "Add \"convergance\" to the dictionary");
+    server.receive(&json!({ "jsonrpc": "2.0", "id": 2, "method": "workspace/executeCommand", "params": action["command"] }));
+    assert_eq!(sent(&mut server)[0]["id"], 2);
+    server.publish();
+    assert_eq!(reported(&sent(&mut server)[0]), ["tidse"]);
+}
+
 fn read_all(server: &mut Server<Vec<u8>>) -> usize {
     std::iter::from_fn(|| server.read().then_some(())).count()
 }
@@ -320,7 +366,7 @@ fn errors_of_grammar_are_reported_beside_the_misspelled_words() {
     let diagnostics = message["params"]["diagnostics"].as_array().unwrap();
     let range = json!({ "start": { "line": 0, "character": 4 }, "end": { "line": 1, "character": 3 } });
     assert_eq!((&diagnostics[0]["range"], &diagnostics[0]["source"]), (&range, &json!("grammar")));
-    assert_eq!((&diagnostics[0]["data"], &diagnostics[1]["source"]), (&json!(["the"]), &json!("spelling")));
+    assert_eq!((&diagnostics[0]["data"]["corrections"], &diagnostics[1]["source"]), (&json!(["the"]), &json!("spelling")));
     assert_eq!((read_all(&mut server), server.publish(), sent(&mut server).len()), (0, false, 0));
 }
 

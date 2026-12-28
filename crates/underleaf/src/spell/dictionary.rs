@@ -38,6 +38,11 @@ pub fn look(word: &str) -> Option<Vec<String>> {
     })
 }
 
+/// Adds a word to the dictionary that all the apps of this Mac share.
+pub fn learn(word: &str) {
+    autoreleasepool(|_| NSSpellChecker::sharedSpellChecker().learnWord(&NSString::from_str(word)));
+}
+
 /// The errors that macOS finds in the grammar of a sentence.
 pub fn proofread(sentence: &str) -> Vec<Fault> {
     autoreleasepool(|_| {

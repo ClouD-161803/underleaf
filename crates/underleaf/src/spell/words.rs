@@ -7,9 +7,23 @@ pub struct Word {
 }
 
 pub fn words(text: &str) -> impl Iterator<Item = Word> {
-    let places = prose(text).into_iter().filter(|place| !is_rest(&text[..place.start]));
+    let places = prose(text).into_iter().filter(|place| {
+        !is_rest(&text[..place.start]) && !is_hidden_file(&text[..place.start]) && !is_end_of_link(text, place.start)
+    });
     let words = places.map(|place| Word { text: decode(&text[place.clone()]), place });
     words.filter(|word| word.text.chars().nth(1).is_some())
+}
+
+/// The name of a file such as `.github`.
+fn is_hidden_file(before: &str) -> bool {
+    before.strip_suffix('.').is_some_and(|before| before.ends_with([' ', '\n', '{', '/']))
+}
+
+/// A link with the end of its address as text, e.g. `\href{https://github.com/a/b}{a/b}`.
+fn is_end_of_link(text: &str, at: usize) -> bool {
+    let Some((address, start)) = text[..at].rsplit_once("}{") else { return false };
+    let Some((end, _)) = text[at..].split_once('}') else { return false };
+    !start.contains(['{', '}']) && address.ends_with(&text[at - start.len()..at + end.len()])
 }
 
 /// The rest of a word that starts with a letter in a group, e.g. `\textbf{R}einforcement` and `\lettrine{T}{hroughout}`.

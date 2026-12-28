@@ -1,6 +1,6 @@
 use super::dictionary;
 use super::grammar::{Fault, Grammar};
-use super::rules::{Speller, vocabulary};
+use super::rules::{Speller, stem, vocabulary};
 use super::sentences::sentences;
 use crate::{build, shield};
 use serde_json::{Value, json};
@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 /// How long a word or a sentence at the cursor is left alone, since it may not be finished yet.
 const PAUSE: Duration = Duration::from_secs(1);
 const CORRECTIONS: usize = 5;
+const LEARN: &str = "underleaf.learn";
 
 pub type Look = fn(&str) -> Option<Vec<String>>;
+pub type Learn = fn(&str);
 pub type Check = fn(&str) -> Vec<Fault>;
 
 struct Document {
@@ -32,11 +34,13 @@ struct Underline {
     source: &'static str,
     message: String,
     corrections: Vec<String>,
+    word: Option<String>,
 }
 
 pub struct Server<Out> {
     speller: Speller<Look>,
     grammar: Grammar<Check>,
+    learn: Learn,
     open: HashMap<String, Document>,
     pub out: Out,
 }
@@ -50,7 +54,7 @@ pub fn serve() {
         }
         std::process::exit(0);
     });
-    let mut server = Server::new(dictionary::look, dictionary::proofread, std::io::stdout());
+    let mut server = Server::new(dictionary::look, dictionary::learn, dictionary::proofread, std::io::stdout());
     let (mut wait, mut last) = (Duration::MAX, Instant::now());
     loop {
         match messages.recv_timeout(wait) {
@@ -137,7 +141,7 @@ impl Document {
         for report in speller.check(&self.text, &self.cited) {
             if !at_cursor(&report.place) {
                 let message = format!("\"{}\" is not in the dictionary.", report.word);
-                underlines.push(Underline { place: report.place, source: "spelling", message, corrections: report.corrections });
+                underlines.push(Underline { place: report.place, source: "spelling", message, corrections: report.corrections, word: Some(report.word) });
             }
         }
         self.unread.clear();
@@ -153,7 +157,7 @@ impl Document {
                 // A word beside itself in other markup is a name, e.g. in `width \emph{width}`.
                 let is_plain = self.text[place.clone()].split_whitespace().eq(sentence.text[fault.part.clone()].split(' '));
                 let (message, corrections) = (fault.message.clone(), fault.corrections.clone());
-                is_plain.then_some(Underline { place, source: "grammar", message, corrections })
+                is_plain.then_some(Underline { place, source: "grammar", message, corrections, word: None })
             }));
         }
         self.unread.reverse();
@@ -162,8 +166,8 @@ impl Document {
 }
 
 impl<Out: Write> Server<Out> {
-    pub fn new(look: Look, check: Check, out: Out) -> Self {
-        Self { speller: Speller::new(look), grammar: Grammar::new(check), open: HashMap::new(), out }
+    pub fn new(look: Look, learn: Learn, check: Check, out: Out) -> Self {
+        Self { speller: Speller::new(look), grammar: Grammar::new(check), learn, open: HashMap::new(), out }
     }
 
     fn send(&mut self, message: Value) {
@@ -181,11 +185,27 @@ impl<Out: Write> Server<Out> {
             "initialize" => json!({ "capabilities": {
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                 "codeActionProvider": { "codeActionKinds": ["quickfix"] },
+                "executeCommandProvider": { "commands": [LEARN] },
             } }),
             "textDocument/codeAction" => actions(params),
+            "workspace/executeCommand" if params["command"] == LEARN => {
+                self.learn(params["arguments"][0].as_str().unwrap_or_default());
+                Value::Null
+            }
             _ => Value::Null,
         };
         self.send(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }));
+    }
+
+    fn learn(&mut self, word: &str) {
+        if word.is_empty() {
+            return;
+        }
+        (self.learn)(word);
+        self.speller.learned(word);
+        for document in self.open.values_mut() {
+            document.checked = false;
+        }
     }
 
     fn told(&mut self, method: &str, params: &Value) {
@@ -290,7 +310,7 @@ fn diagnostics(text: &str, mut underlines: Vec<Underline>) -> Vec<Value> {
             "severity": 3,
             "source": underline.source,
             "message": underline.message,
-            "data": underline.corrections.iter().take(CORRECTIONS).collect::<Vec<_>>(),
+            "data": { "corrections": underline.corrections.iter().take(CORRECTIONS).collect::<Vec<_>>(), "word": underline.word },
         })
     };
     underlines.into_iter().map(&mut diagnostic).collect()
@@ -300,12 +320,21 @@ fn actions(params: &Value) -> Value {
     let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
     let mut actions = Vec::new();
     for diagnostic in params["context"]["diagnostics"].as_array().into_iter().flatten() {
-        for correction in diagnostic["data"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for correction in diagnostic["data"]["corrections"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             actions.push(json!({
                 "title": format!("Replace with \"{correction}\""),
                 "kind": "quickfix",
                 "diagnostics": [diagnostic],
                 "edit": { "changes": { uri: [{ "range": diagnostic["range"], "newText": correction }] } },
+            }));
+        }
+        if let Some(word) = diagnostic["data"]["word"].as_str() {
+            let word = stem(word);
+            actions.push(json!({
+                "title": format!("Add \"{word}\" to the dictionary"),
+                "kind": "quickfix",
+                "diagnostics": [diagnostic],
+                "command": { "title": "Add to dictionary", "command": LEARN, "arguments": [word] },
             }));
         }
     }

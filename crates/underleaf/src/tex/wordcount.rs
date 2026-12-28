@@ -189,6 +189,7 @@ fn is_unspelled_cmd(name: &str) -> bool {
                 | "code"
                 | "thanks"
                 | "email"
+                | "ead"
                 | "orcid"
                 | "gls"
                 | "Gls"

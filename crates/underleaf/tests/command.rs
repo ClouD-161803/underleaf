@@ -111,7 +111,7 @@ fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
     let (mut child, mut send, mut read) = spell();
     let reports = |message: Value| {
         let reports = message["params"]["diagnostics"].as_array().unwrap();
-        reports.iter().map(|report| (report["range"]["start"]["line"].as_u64().unwrap(), report["data"][0].clone())).collect::<Vec<_>>()
+        reports.iter().map(|report| (report["range"]["start"]["line"].as_u64().unwrap(), report["data"]["corrections"][0].clone())).collect::<Vec<_>>()
     };
     let (first, second, typed) = ((2, "convergence".into()), (3, "convergence".into()), (4, "system".into()));
     send(json!({ "id": 1, "method": "initialize", "params": {} }));
@@ -143,7 +143,7 @@ fn a_doubled_word_is_found_by_the_grammar_check_of_macos() {
     assert_eq!(read()["params"]["diagnostics"], json!([]));
     let report = &read()["params"]["diagnostics"][0];
     let range = json!({ "start": { "line": 0, "character": 40 }, "end": { "line": 0, "character": 45 } });
-    assert_eq!((&report["range"], &report["source"], &report["data"]), (&range, &json!("grammar"), &json!(["of"])));
+    assert_eq!((&report["range"], &report["source"], &report["data"]["corrections"]), (&range, &json!("grammar"), &json!(["of"])));
     drop(send);
     assert!(child.wait().unwrap().success());
 }

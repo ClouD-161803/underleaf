@@ -1,4 +1,4 @@
-use super::words::words;
+use super::words::{Word, words};
 use crate::tex::with_accents;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -30,6 +30,7 @@ pub struct Speller<Look> {
 struct Paper<'a> {
     counts: HashMap<String, usize>,
     cited: &'a HashSet<String>,
+    names: HashSet<String>,
 }
 
 enum Verdict {
@@ -52,7 +53,7 @@ pub fn vocabulary(text: &str) -> Vec<String> {
     .collect()
 }
 
-fn stem(word: &str) -> &str {
+pub fn stem(word: &str) -> &str {
     word.strip_suffix("'s").or(word.strip_suffix("\u{2019}s")).unwrap_or(word)
 }
 
@@ -86,6 +87,14 @@ fn distance(one: &str, two: &str) -> usize {
 fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map_or(String::new(), |first| first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect())
+}
+
+fn is_capitalized(word: &str) -> bool {
+    word.starts_with(char::is_uppercase) && word.chars().any(char::is_lowercase)
+}
+
+fn is_initial(part: &str) -> bool {
+    part.strip_suffix('.').is_some_and(|letter| length(letter) == 1 && letter.chars().all(char::is_uppercase))
 }
 
 /// Two capitals by mistake, e.g. `HOwever`.
@@ -149,15 +158,54 @@ impl<Look: Fn(&str) -> Option<Vec<String>>> Speller<Look> {
         self.look(word).is_none()
     }
 
+    /// Forgets what the dictionary said about a word that was added to it.
+    pub fn learned(&mut self, word: &str) {
+        let low = word.to_lowercase();
+        self.seen.retain(|seen, _| !seen.to_lowercase().contains(&low));
+    }
+
+    /// The parts of the names of people, in lowercase. A part stands beside another name, e.g. `Gabriel Melka`, after
+    /// an initial, or in a chain of three, e.g. `Broyden--Fletcher--Goldfarb`. A name beside it is a word that is not
+    /// known in lowercase, unlike `Gaussian`. `judge` leaves out a typo such as `Huricane Fiona`.
+    fn names(&mut self, text: &str, words: &[Word]) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for pair in words.windows(2) {
+            let (one, two) = (stem(&pair[0].text), stem(&pair[1].text));
+            let gap = &text[pair[0].place.end..pair[1].place.start];
+            if !is_capitalized(two) || gap.contains("\n\n") {
+                continue;
+            }
+            let mut parts = gap.split([' ', '~', '\n']).filter(|part| !part.is_empty()).peekable();
+            let has_initial = gap != "--" && parts.peek().is_some();
+            if gap.is_empty() || gap != "--" && !parts.all(is_initial) {
+                continue;
+            }
+            if has_initial {
+                names.insert(two.to_lowercase());
+            }
+            let is_chain = gap == "--"
+                && (text[..pair[0].place.start].ends_with("--") || text[pair[1].place.end..].starts_with("--"));
+            if is_capitalized(one) {
+                for (word, other) in [(one, two), (two, one)] {
+                    if !self.knows(word) && (is_chain || !self.knows(other) || !self.knows(&other.to_lowercase())) {
+                        names.insert(word.to_lowercase());
+                    }
+                }
+            }
+        }
+        names
+    }
+
     /// The misspelled words of a source file, given the words in the bibliography of its paper.
     pub fn check(&mut self, text: &str, cited: &HashSet<String>) -> Vec<Report> {
-        let mut paper = Paper { counts: HashMap::new(), cited };
+        let words: Vec<Word> = words(text).collect();
+        let mut paper = Paper { counts: HashMap::new(), cited, names: self.names(text, &words) };
         for word in vocabulary(text) {
             *paper.counts.entry(word).or_default() += 1;
         }
         let mut verdicts = HashMap::new();
         let mut reports = Vec::new();
-        for word in words(text) {
+        for word in words {
             let verdict = verdicts.entry(word.text.clone()).or_insert_with(|| self.judge(&word.text, &paper));
             let corrections = match verdict {
                 Verdict::Right => continue,
@@ -215,7 +263,10 @@ impl<Look: Fn(&str) -> Option<Vec<String>>> Speller<Look> {
             return Verdict::Wrong(wrong(Some(pair)));
         }
         let cited = paper.cited.contains(&low);
-        if !cited && let Some(commoner) = paper.commoner(&low) {
+        let most = 1 + usize::from(length(&low) >= 9);
+        let in_paper = guesses.iter().any(|guess| edits(guess) <= most && paper.count(&guess.to_lowercase()) > 0);
+        let named = low != stem && paper.names.contains(&low) && !in_paper;
+        if !cited && let Some(commoner) = paper.commoner(&low).filter(|commoner| !named || paper.names.contains(*commoner)) {
             let cased = if low == stem {
                 commoner.to_string()
             } else if capitals >= 2 {
@@ -226,7 +277,7 @@ impl<Look: Fn(&str) -> Option<Vec<String>>> Speller<Look> {
             let spelled = guesses.iter().find(|guess| guess.to_lowercase() == commoner).cloned();
             return Verdict::Wrong(wrong(Some(spelled.unwrap_or_else(|| cased + &word[stem.len()..]))));
         }
-        let most = 1 + usize::from(length(&low) >= 9);
+        let cited = cited || named;
         match guesses.iter().any(|guess| edits(guess) <= most) {
             true if count < REPEATED && !cited => Verdict::Wrong(wrong(None)),
             true if low == stem && length(stem) >= 5 => Verdict::WrongOnce(wrong(None)),
