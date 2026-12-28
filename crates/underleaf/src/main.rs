@@ -114,11 +114,12 @@ fn words(args: &[String]) -> ExitCode {
         value["root"] = root.to_string_lossy().into();
         value["words"] = count.total().into();
         println!("{value:#}");
-    } else {
+    } else if count.appendix > 0 {
         println!("words {}", count.total());
         println!("body {}", count.body);
-        println!("headings {}", count.headings);
-        println!("captions {}", count.captions);
+        println!("appendix {}", count.appendix);
+    } else {
+        println!("words {}", count.total());
     }
     ExitCode::SUCCESS
 }

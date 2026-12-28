@@ -65,10 +65,13 @@ fn fix_writes_the_whole_buffer() {
 fn words_of_a_paper_are_counted() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdocs/paper");
     let plain = command(&folder, &["words"], "");
-    assert_eq!(String::from_utf8(plain.stdout).unwrap(), "words 2018\nbody 1911\nheadings 16\ncaptions 91\n");
+    assert_eq!(String::from_utf8(plain.stdout).unwrap(), "words 2018\n");
     let json = command(&folder, &["words", "sections/dynamics.tex", "--json"], "");
     let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!((value["words"].as_u64(), value["body"].as_u64()), (Some(2018), Some(1911)));
+    assert_eq!(
+        (value["words"].as_u64(), value["body"].as_u64(), value["appendix"].as_u64()),
+        (Some(2018), Some(2018), Some(0))
+    );
     assert_eq!(value["files"].as_array().unwrap().len(), 6);
     assert!(value["root"].as_str().unwrap().ends_with("main.tex"));
 }

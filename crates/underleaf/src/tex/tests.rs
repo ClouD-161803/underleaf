@@ -568,20 +568,19 @@ fn word_count_matches_hand_count_on_testdocs_paper() {
     let root = testdocs_root().join("paper/main.tex");
     let wc = count_words(&root).unwrap();
     assert_eq!(wc.files.len(), 6);
-    assert_eq!((wc.files[0].body, wc.files[0].headings, wc.files[0].captions), (73, 0, 0));
-    assert_eq!((wc.files[1].body, wc.files[1].headings, wc.files[1].captions), (317, 1, 0));
-    assert_eq!((wc.files[2].body, wc.files[2].headings, wc.files[2].captions), (437, 3, 37));
-    assert_eq!((wc.files[3].body, wc.files[3].headings, wc.files[3].captions), (374, 5, 23));
-    assert_eq!((wc.files[4].body, wc.files[4].headings, wc.files[4].captions), (297, 3, 0));
-    assert_eq!((wc.files[5].body, wc.files[5].headings, wc.files[5].captions), (413, 4, 31));
-    assert_eq!(wc.body, 1911);
-    assert_eq!(wc.headings, 16);
-    assert_eq!(wc.captions, 91);
+    assert_eq!((wc.files[0].body, wc.files[0].appendix), (73, 0));
+    assert_eq!((wc.files[1].body, wc.files[1].appendix), (318, 0));
+    assert_eq!((wc.files[2].body, wc.files[2].appendix), (477, 0));
+    assert_eq!((wc.files[3].body, wc.files[3].appendix), (402, 0));
+    assert_eq!((wc.files[4].body, wc.files[4].appendix), (300, 0));
+    assert_eq!((wc.files[5].body, wc.files[5].appendix), (448, 0));
+    assert_eq!(wc.body, 2018);
+    assert_eq!(wc.appendix, 0);
     assert_eq!(wc.total(), 2018);
 }
 
 #[test]
-fn word_count_str_excludes_preamble_comments_math_commands_and_splits_buckets() {
+fn word_count_str_excludes_preamble_comments_math_commands_and_splits_appendix() {
     let doc = concat!(
         "\\documentclass{article}\n",
         "\\title{Ignored Preamble Title}\n",
@@ -601,10 +600,79 @@ fn word_count_str_excludes_preamble_comments_math_commands_and_splits_buckets() 
         "Trailing words after end document.\n",
     );
     let wc = count_words_str(doc);
-    assert_eq!(wc.headings, 2);
-    assert_eq!(wc.captions, 4);
-    assert_eq!(wc.body, 18);
+    assert_eq!(wc.body, 24);
+    assert_eq!(wc.appendix, 0);
     assert_eq!(wc.total(), 24);
+
+    let with_appendix = concat!(
+        "\\documentclass{article}\n",
+        "\\begin{document}\n",
+        "One two three.\n",
+        "% \\appendix\n",
+        "\\iffalse \\appendix \\fi\n",
+        "Four five.\n",
+        "\\appendix\n",
+        "\\section{Proofs}\n",
+        "Six seven eight.\n",
+        "\\end{document}\n",
+    );
+    let wc = count_words_str(with_appendix);
+    assert_eq!((wc.body, wc.appendix, wc.total()), (5, 4, 9));
+
+    let with_env = concat!(
+        "\\documentclass{article}\n",
+        "\\begin{document}\n",
+        "One two.\n",
+        "\\begin{appendices}\n",
+        "Three four five.\n",
+        "\\end{appendices}\n",
+        "Six.\n",
+        "\\end{document}\n",
+    );
+    let wc = count_words_str(with_env);
+    assert_eq!((wc.body, wc.appendix, wc.total()), (3, 3, 6));
+}
+
+#[test]
+fn word_count_separates_body_and_appendix_across_inputs() {
+    let folder = TempDir::new("appendix-inputs");
+    let files = [
+        (
+            "main.tex",
+            concat!(
+                "\\documentclass{article}\n",
+                "\\begin{document}\n",
+                "Intro words.\n",
+                "\\input{body}\n",
+                "\\appendix\n",
+                "\\input{app1}\n",
+                "\\end{document}\n",
+            ),
+        ),
+        ("body.tex", "Body one two three.\n"),
+        ("app1.tex", "\\section{Details}\nAppendix alpha beta.\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
+    let wc = count_words(&folder.path().join("main.tex")).unwrap();
+    assert_eq!((wc.body, wc.appendix, wc.total()), (6, 4, 10));
+
+    let inside = TempDir::new("appendix-inside-input");
+    let files = [
+        (
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\input{body}\n\\input{app1}\n\\input{app2}\n\\end{document}\n",
+        ),
+        ("body.tex", "One two.\n"),
+        ("app1.tex", "\\appendix\nThree four five.\n"),
+        ("app2.tex", "Six.\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(inside.path().join(name), text).unwrap();
+    }
+    let wc = count_words(&inside.path().join("main.tex")).unwrap();
+    assert_eq!((wc.body, wc.appendix, wc.total()), (2, 4, 6));
 }
 
 fn may_fail(dir: &Path, args: &[&str]) -> bool {
@@ -1152,7 +1220,7 @@ fn arguments_that_are_not_printed_are_not_counted() {
         "See \\crefrange{eq:one}{eq:two} and \\cites[p.~1]{a}[x]{b} and \\index{tidal wave}.\n",
     );
     let words = count_words_str(text);
-    assert_eq!((words.body, words.captions), (5, 2));
+    assert_eq!((words.body, words.appendix), (7, 0));
 }
 
 #[test]
@@ -1283,4 +1351,15 @@ fn a_large_file_is_read_from_git() {
     let file = repo.path().join("tide.tex");
     let fixed = fix_buffer_for_file(&file, &format!("{text}Low, e.g. now\n"));
     assert_eq!((fixed.fixes, fixed.text.len()), (1, text.len() + 15));
+}
+
+#[test]
+fn wordcount_handles_ieee_appendices_and_appendix_env() {
+    let ieee = "\\documentclass{IEEEtran}\n\\begin{document}\nOne two three.\n\\appendices\n\\section{Proof}\nFour five six.\n\\end{document}\n";
+    let count = count_words_str(ieee);
+    assert_eq!((count.body, count.appendix), (3, 4));
+
+    let env = "\\documentclass{article}\n\\begin{document}\nOne two three.\n\\begin{appendix}\n\\section{Extra}\nAlpha beta gamma.\n\\end{appendix}\n\\end{document}\n";
+    let count = count_words_str(env);
+    assert_eq!((count.body, count.appendix), (3, 4));
 }

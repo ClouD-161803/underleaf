@@ -12,29 +12,25 @@ use super::lexer::{self, inline_verbatim, is_math_env, is_verbatim_env, read_com
 pub struct FileWordCount {
     pub file: PathBuf,
     pub body: usize,
-    pub headings: usize,
-    pub captions: usize,
+    pub appendix: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WordCount {
     pub body: usize,
-    pub headings: usize,
-    pub captions: usize,
+    pub appendix: usize,
     pub files: Vec<FileWordCount>,
 }
 
 impl WordCount {
     pub fn total(&self) -> usize {
-        self.body + self.headings + self.captions
+        self.body + self.appendix
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bucket {
-    Body,
-    Heading,
-    Caption,
+    Count,
     Skip,
 }
 
@@ -42,6 +38,7 @@ enum Bucket {
 enum EnvKind {
     Normal,
     Float,
+    Appendices,
     Math,
     Skip,
 }
@@ -64,6 +61,9 @@ fn classify_env(name: &str) -> EnvKind {
     }
     if is_math_env(name) {
         return EnvKind::Math;
+    }
+    if matches!(name, "appendix" | "appendices" | "subappendices") {
+        return EnvKind::Appendices;
     }
     if matches!(
         name,
@@ -467,12 +467,14 @@ fn skip_paren_or_bracket_math(bytes: &[u8], start: usize, close: u8) -> usize {
     bytes.len()
 }
 
-struct SingleFileCount {
-    counts: FileWordCount,
-    inputs: Vec<String>,
-}
-
-fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFileCount {
+fn count_single_text(
+    file: &Path,
+    text: &str,
+    check_preamble: bool,
+    in_appendix: &mut bool,
+    in_appendices_env: bool,
+    on_input: &mut impl FnMut(&str, &mut bool, bool),
+) -> FileWordCount {
     let source = &Source { text, bytes: text.as_bytes(), ends: RefCell::default() };
     let start_pos = if check_preamble {
         find_begin_document(source).unwrap_or(0)
@@ -483,23 +485,12 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
     let bytes = text.as_bytes();
     let mut i = start_pos;
     let mut counts = FileWordCount { file: file.to_path_buf(), ..Default::default() };
-    let mut count = |bucket: Bucket, in_word: &mut bool| {
-        if !*in_word {
-            match bucket {
-                Bucket::Body => counts.body += 1,
-                Bucket::Heading => counts.headings += 1,
-                Bucket::Caption => counts.captions += 1,
-                Bucket::Skip => {}
-            }
-        }
-        *in_word = true;
-    };
-    let mut inputs = Vec::new();
     let mut line_end = skip_to_eol(bytes, start_pos);
     let mut switches = HashMap::new();
 
     let mut brace_stack: Vec<Bucket> = Vec::new();
     let mut float_depth = 0usize;
+    let mut appendices_depth = usize::from(in_appendices_env);
     let mut pending_bucket: Option<Bucket> = None;
     let mut in_word = false;
 
@@ -509,8 +500,9 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
         } else if float_depth > 0 {
             Bucket::Skip
         } else {
-            Bucket::Body
+            Bucket::Count
         };
+        let appendix_here = *in_appendix || appendices_depth > 0;
 
         match bytes[i] {
             b'%' => {
@@ -532,7 +524,14 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     && pending_bucket.is_none()
                     && let Some(end) = braced_letter(source, i)
                 {
-                    count(active_bucket, &mut in_word);
+                    if !in_word {
+                        if appendix_here {
+                            counts.appendix += 1;
+                        } else {
+                            counts.body += 1;
+                        }
+                    }
+                    in_word = true;
                     i = end;
                     continue;
                 }
@@ -557,7 +556,14 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                 if active_bucket != Bucket::Skip
                     && let Some(end) = letter(source, i)
                 {
-                    count(active_bucket, &mut in_word);
+                    if !in_word {
+                        if appendix_here {
+                            counts.appendix += 1;
+                        } else {
+                            counts.body += 1;
+                        }
+                    }
+                    in_word = true;
                     i = end;
                     continue;
                 }
@@ -575,6 +581,13 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                 }
                 if let Some(end) = inline_verbatim(&text[..line_end], name, after) {
                     i = end;
+                    continue;
+                }
+                if matches!(name, "appendix" | "appendices") {
+                    if active_bucket != Bucket::Skip {
+                        *in_appendix = true;
+                    }
+                    i = after;
                     continue;
                 }
                 if name == "begin" {
@@ -600,6 +613,10 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                                 float_depth += 1;
                                 i = after_opt;
                             }
+                            EnvKind::Appendices => {
+                                appendices_depth += 1;
+                                i = after_opt;
+                            }
                             EnvKind::Normal => {
                                 i = after_opt;
                             }
@@ -615,8 +632,14 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                         if env_trimmed == "document" {
                             break;
                         }
-                        if classify_env(env_trimmed) == EnvKind::Float {
-                            float_depth = float_depth.saturating_sub(1);
+                        match classify_env(env_trimmed) {
+                            EnvKind::Float => {
+                                float_depth = float_depth.saturating_sub(1);
+                            }
+                            EnvKind::Appendices => {
+                                appendices_depth = appendices_depth.saturating_sub(1);
+                            }
+                            _ => {}
                         }
                         i = end;
                         continue;
@@ -641,7 +664,7 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                         continue;
                     };
                     if active_bucket != Bucket::Skip && !target.is_empty() && !target.contains('#') {
-                        inputs.push(target);
+                        on_input(&target, in_appendix, appendices_depth > 0);
                     }
                     i = end;
                     continue;
@@ -660,21 +683,12 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     i = skip_arguments(source, star, usize::MAX);
                     continue;
                 }
-                if is_heading_cmd(name) {
+                if is_heading_cmd(name) || is_caption_cmd(name) {
                     if after < bytes.len() && bytes[after] == b'*' {
                         after += 1;
                     }
                     let p = skip_bracket_group(source, after);
-                    pending_bucket = Some(Bucket::Heading);
-                    i = p;
-                    continue;
-                }
-                if is_caption_cmd(name) {
-                    if after < bytes.len() && bytes[after] == b'*' {
-                        after += 1;
-                    }
-                    let p = skip_bracket_group(source, after);
-                    pending_bucket = Some(Bucket::Caption);
+                    pending_bucket = Some(Bucket::Count);
                     i = p;
                     continue;
                 }
@@ -721,7 +735,14 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
                     continue;
                 }
                 if ch.is_alphanumeric() {
-                    count(active_bucket, &mut in_word);
+                    if !in_word {
+                        if appendix_here {
+                            counts.appendix += 1;
+                        } else {
+                            counts.body += 1;
+                        }
+                    }
+                    in_word = true;
                 } else {
                     in_word = in_word && joins(text, i, ch);
                 }
@@ -730,19 +751,16 @@ fn count_single_text(file: &Path, text: &str, check_preamble: bool) -> SingleFil
         }
     }
 
-    SingleFileCount {
-        counts,
-        inputs,
-    }
+    counts
 }
 
 pub fn count_words_str(text: &str) -> WordCount {
-    let res = count_single_text(Path::new(""), text, true);
+    let mut in_appendix = false;
+    let counts = count_single_text(Path::new(""), text, true, &mut in_appendix, false, &mut |_, _, _| {});
     WordCount {
-        body: res.counts.body,
-        headings: res.counts.headings,
-        captions: res.counts.captions,
-        files: vec![res.counts],
+        body: counts.body,
+        appendix: counts.appendix,
+        files: vec![counts],
     }
 }
 
@@ -750,11 +768,14 @@ pub fn count_words(root: &Path) -> std::io::Result<WordCount> {
     let root_dir = root.parent().unwrap_or_else(|| Path::new("."));
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut total = WordCount::default();
+    let mut in_appendix = false;
 
     fn walk(
         path: &Path,
         root_dir: &Path,
         is_root: bool,
+        in_appendix: &mut bool,
+        in_appendices_env: bool,
         visited: &mut HashSet<PathBuf>,
         total: &mut WordCount,
     ) -> std::io::Result<()> {
@@ -763,21 +784,27 @@ pub fn count_words(root: &Path) -> std::io::Result<WordCount> {
             return Ok(());
         }
         let text = std::fs::read_to_string(path)?;
-        let res = count_single_text(path, &text, is_root);
-        total.body += res.counts.body;
-        total.headings += res.counts.headings;
-        total.captions += res.counts.captions;
-        total.files.push(res.counts);
-
+        let slot = total.files.len();
+        total.files.push(FileWordCount { file: path.to_path_buf(), ..Default::default() });
         let current_dir = path.parent().unwrap_or(root_dir);
-        for spec in res.inputs {
-            if let Some(child) = resolve_tex_input(root_dir, current_dir, &spec) {
-                let _ = walk(&child, root_dir, false, visited, total);
-            }
-        }
+        let counts = count_single_text(
+            path,
+            &text,
+            is_root,
+            in_appendix,
+            in_appendices_env,
+            &mut |spec, in_appendix, in_appendices_env| {
+                if let Some(child) = resolve_tex_input(root_dir, current_dir, spec) {
+                    let _ = walk(&child, root_dir, false, in_appendix, in_appendices_env, visited, total);
+                }
+            },
+        );
+        total.body += counts.body;
+        total.appendix += counts.appendix;
+        total.files[slot] = counts;
         Ok(())
     }
 
-    walk(root, root_dir, true, &mut visited, &mut total)?;
+    walk(root, root_dir, true, &mut in_appendix, false, &mut visited, &mut total)?;
     Ok(total)
 }
