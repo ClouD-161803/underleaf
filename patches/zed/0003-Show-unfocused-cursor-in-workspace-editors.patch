@@ -1,0 +1,75 @@
+Subject: [PATCH 3/3] Show unfocused cursor in workspace editors
+
+---
+ crates/editor/src/element.rs | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
+index 018c8f7..f197f5a 100644
+--- a/crates/editor/src/element.rs
++++ b/crates/editor/src/element.rs
+@@ -1190,6 +1190,9 @@ impl EditorElement {
+ 
+             let show_local_cursors = editor.show_local_cursors(window, cx);
+             let is_focused = editor.is_focused(window);
++            let show_unfocused_local = !is_focused
++                && editor.show_cursor_when_unfocused
++                && editor.collaboration_hub.is_some();
+             let animation_settings = EditorSettings::get_global(cx).cursor_animation;
+             let animation_enabled = animation_settings.enabled && !cx.reduce_motion();
+             let animation_context = animation_enabled.then(|| {
+@@ -1227,7 +1230,7 @@ impl EditorElement {
+                     let cursor_position = selection.head;
+ 
+                     let in_range = visible_display_row_range.contains(&cursor_position.row());
+-                    if (selection.is_local && !is_focused)
++                    if (selection.is_local && !is_focused && !show_unfocused_local)
+                         || !in_range
+                         || row_block_types.get(&cursor_position.row()) == Some(&true)
+                     {
+@@ -1256,7 +1259,16 @@ impl EditorElement {
+                         .iter()
+                         .any(|range| range.start <= cursor_position && cursor_position < range.end);
+ 
+-                    if selection.cursor_shape == CursorShape::Block && !is_cursor_in_redacted_range
++                    let cursor_shape = if show_unfocused_local
++                        && selection.is_local
++                        && selection.cursor_shape == CursorShape::Block
++                    {
++                        CursorShape::Hollow
++                    } else {
++                        selection.cursor_shape
++                    };
++
++                    if cursor_shape == CursorShape::Block && !is_cursor_in_redacted_range
+                     {
+                         if let Some(text) = snapshot.grapheme_at(cursor_position).or_else(|| {
+                             if snapshot.is_empty() {
+@@ -1322,7 +1334,7 @@ impl EditorElement {
+                         block_width,
+                         origin: point(x, y),
+                         line_height,
+-                        shape: selection.cursor_shape,
++                        shape: cursor_shape,
+                         block_text,
+                         cursor_name: None,
+                         animated_corners: None,
+@@ -1334,7 +1346,7 @@ impl EditorElement {
+                         own_cursor_bounds
+                             .push((cursor_position.row(), cursor.bounds(content_origin)));
+                     }
+-                    if selection.is_local && !show_local_cursors {
++                    if selection.is_local && !show_local_cursors && !show_unfocused_local {
+                         continue;
+                     }
+                     if selection.is_newest {
+@@ -1379,7 +1391,8 @@ impl EditorElement {
+                     });
+                     cursor.layout(content_origin, cursor_name, window, cx);
+                     if selection.is_local
+-                        && cursor_shape_supports_cursor_animation(selection.cursor_shape)
++                        && is_focused
++                        && cursor_shape_supports_cursor_animation(cursor_shape)
+                     {
+                         if let Some((cursor_viewport, animation_now)) = animation_context {
+                             handled_animation_cursors.insert(selection.id);

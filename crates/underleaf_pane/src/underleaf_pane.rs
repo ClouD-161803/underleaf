@@ -646,7 +646,7 @@ pub(crate) fn sync_unfocused_cursors(workspace: &Workspace, cx: &mut App) {
     let show = follows(cx) && shown_view(workspace, cx).is_some();
     let editors: Vec<_> = workspace
         .items_of_type::<Editor>(cx)
-        .filter(|editor| tex_path(editor.read(cx), cx).is_some())
+        .filter(|editor| file_path(editor.read(cx), cx).is_some_and(|path| is_source(&path)))
         .collect();
     for editor in editors {
         editor.update(cx, |editor, cx| {
