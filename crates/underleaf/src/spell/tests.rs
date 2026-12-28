@@ -1,5 +1,7 @@
+use super::grammar::{Fault, Grammar};
 use super::rules::{Speller, vocabulary};
-use super::server::{Look, Server, edited};
+use super::sentences::sentences;
+use super::server::{Check, Look, Server, edited};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -132,8 +134,108 @@ fn keys_and_preambles_and_words_with_an_initial_are_left_out() {
     assert_eq!(words("  \\usepackage{a}\ntidse"), [""; 0]);
 }
 
+const FAULTS: &[(&str, &str)] = &[
+    ("the the", "the"), ("then", "than"), ("have", "has"), ("do", "does"), ("provides", "provide"), ("an", "a"),
+    ("small", "a small"), ("were", "we're"), ("we", "were"), ("mean", "means"), ("theses", "these"), ("can not", "cannot"),
+    ("a", "an"), ("come", "comes"),
+];
+
+/// A checker of grammar, for which the words on the left in `FAULTS` are always errors.
+fn check(sentence: &str) -> Vec<Fault> {
+    let words = |wrong: &str| {
+        let padded = format!(" {} ", sentence.replace([',', '.'], " "));
+        padded.find(&format!(" {wrong} "))
+    };
+    let faults = FAULTS.iter().filter_map(|(wrong, right)| {
+        let start = words(wrong)?;
+        let message = format!("\"{wrong}\" is wrong.");
+        Some(Fault { part: start..start + wrong.len(), message, corrections: vec![right.to_string()] })
+    });
+    faults.collect()
+}
+
+fn read(text: &str) -> Vec<String> {
+    sentences(text).into_iter().map(|sentence| sentence.text).collect()
+}
+
+fn faults(text: &str) -> Vec<&str> {
+    let mut grammar = Grammar::new(check);
+    let sentences = sentences(text);
+    sentences.iter().for_each(|sentence| {
+        assert!(grammar.faults(sentence).is_none());
+        grammar.read(sentence.text.clone());
+    });
+    let places = sentences.iter().flat_map(|sentence| {
+        grammar.faults(sentence).unwrap().map(|fault| sentence.place(fault.part.clone())).collect::<Vec<_>>()
+    });
+    places.map(|place| &text[place]).collect()
+}
+
+#[test]
+fn a_sentence_is_read_as_it_is_printed() {
+    let text = r#"The \emph{orbit} $x(t)$ of~\citet[p.~3]{a} is\label{b} na\"{\i}ve --- see Fig.~\ref{b}, \tool{} and \url{c.d}\%."#;
+    assert_eq!(read(text), ["The orbit x of [1] is naïve \u{2014} see Fig. [1], x and x%."]);
+    let text = r"If $a_{i=1} < b$, \(c_{i=1}\) and \verb|d e| ``are'' $e \le f$.";
+    assert_eq!(read(text), ["If x = 1, x and x \u{201c}are\u{201d} x = 1."]);
+    assert_eq!(read("One % two\n% three\nfour"), ["One four"]);
+}
+
+#[test]
+fn a_text_is_split_into_sentences() {
+    assert_eq!(read("One is (two.) Three, i.e. four, e.g. $X$? Five.\nSix"), ["One is (two.)", "Three, i.e. four, e.g. x?", "Five.", "Six"]);
+    assert_eq!(read("One\n\ntwo \\\\ three \\item four"), ["One", "two", "three", "four"]);
+    assert_eq!(read("One is\n\\begin{equation} a = 1. \\end{equation}\nwhere $$b$$ two \\[c\\] three."), ["One is x = 1.", "where x = 1.", "two x = 1.", "three."]);
+    assert_eq!(read("\\section{One} Two\\footnote{Three {four}.} five \\caption{Six} seven"), ["One", "Three four.", "Two five", "Six", "seven"]);
+    assert_eq!(read("One \\iffalse two \\fi three"), ["One three"]);
+    assert_eq!(read("One \\ifshort two \\else three \\fi four"), ["One two", "three four"]);
+    assert_eq!(read("\\section{\\label{a}One} two\\footnote{\\label{b}Three} four"), ["One", "Three", "two four"]);
+    assert_eq!(read("One\n\\begin{verbatim}\ntwo $x\n\\end{verbatim}\nthree"), ["One x = 1.", "three"]);
+    assert_eq!(read("\\documentclass{a}\n\\title{One}\n\\begin{document}\nTwo $a$\n\\end{document}\nthree"), ["Two x"]);
+    assert_eq!(read("One\\footnote{Two"), ["Two", "One"]);
+    let words = "one ".repeat(20);
+    assert_eq!(read(&format!("One, two, {words}, three, four")), [format!("One, two, {words}, x = 1."), "three, four".to_owned()]);
+}
+
+#[test]
+fn an_error_of_grammar_is_found_in_its_place_in_the_source() {
+    assert_eq!(faults("One \\emph{the}\n the two. More then na\\\"{\\i}ve."), ["the}\n the", "then"]);
+    assert_eq!(faults("Erd\\H{o}s and $x$ -- \\'{E}tale then"), ["then"]);
+}
+
+#[test]
+fn an_error_that_depends_on_math_is_left_out() {
+    assert_eq!(faults("Less then $x$"), ["then"]);
+    assert_eq!(faults("See the the $x$"), ["the the"]);
+    assert_eq!(faults("The $x$ have two."), [""; 0]);
+    assert_eq!(faults("As \\citet{a} provides"), [""; 0]);
+    assert_eq!(faults("This is an $x$."), [""; 0]);
+    assert_eq!(faults("With $x$ small steps"), [""; 0]);
+    assert_eq!(faults("The $x$ in the set do two."), [""; 0]);
+    assert_eq!(faults("The orbits have two."), ["have"]);
+}
+
+#[test]
+fn an_error_that_depends_on_a_cut_is_left_out() {
+    assert_eq!(faults("$$a$$ and were the the two in an one."), ["the the", "an"]);
+    assert_eq!(faults("$$a$$ then two."), [""; 0]);
+    assert_eq!(faults("Then two and then three"), ["then"]);
+    assert_eq!(faults("The orbits of J. Smith have two."), [""; 0]);
+    assert_eq!(faults("The orbits of e.g. Newton have two."), [""; 0]);
+    assert_eq!(faults("One \\ifshort two \\else Newton \\fi have two."), [""; 0]);
+    assert_eq!(faults(&format!("The orbits of {}one, Newton have two.", "one ".repeat(20))), [""; 0]);
+}
+
+#[test]
+fn a_word_that_macos_misreads_is_left_out() {
+    assert_eq!(faults("The method we use for the mean of two theses."), [""; 0]);
+    assert_eq!(faults("One can not only two."), [""; 0]);
+    assert_eq!(faults("Next come panels a and b of a pre-trained model."), [""; 0]);
+    assert_eq!(faults("One is a orbit."), ["a"]);
+    assert_eq!(faults("One can not two."), ["can not"]);
+}
+
 fn server() -> Server<Vec<u8>> {
-    Server::new(look as Look, Vec::new())
+    Server::new(look as Look, check as Check, Vec::new())
 }
 
 fn sent(server: &mut Server<Vec<u8>>) -> Vec<Value> {
@@ -199,6 +301,46 @@ fn a_word_at_the_cursor_is_reported_after_a_pause() {
     assert!(!server.publish());
     let message = &sent(&mut server)[0];
     assert_eq!((reported(message), &message["params"]["version"]), (vec!["tidse", "convergance"], &json!(3)));
+}
+
+fn read_all(server: &mut Server<Vec<u8>>) -> usize {
+    std::iter::from_fn(|| server.read().then_some(())).count()
+}
+
+#[test]
+fn errors_of_grammar_are_reported_beside_the_misspelled_words() {
+    let mut server = server();
+    open(&mut server, "a.tex", "One the\nthe convergance.\nTwo the \\emph{the} tidse.\nThree.");
+    assert!(!server.publish());
+    assert_eq!(reported(&sent(&mut server)[0]), ["convergance", "tidse"]);
+    assert_eq!(read_all(&mut server), 3);
+    assert!(!server.publish());
+    let message = &sent(&mut server)[0];
+    assert_eq!(reported(message), ["the the", "convergance", "tidse"]);
+    let diagnostics = message["params"]["diagnostics"].as_array().unwrap();
+    let range = json!({ "start": { "line": 0, "character": 4 }, "end": { "line": 1, "character": 3 } });
+    assert_eq!((&diagnostics[0]["range"], &diagnostics[0]["source"]), (&range, &json!("grammar")));
+    assert_eq!((&diagnostics[0]["data"], &diagnostics[1]["source"]), (&json!(["the"]), &json!("spelling")));
+    assert_eq!((read_all(&mut server), server.publish(), sent(&mut server).len()), (0, false, 0));
+}
+
+#[test]
+fn only_a_changed_sentence_is_read_again() {
+    let mut server = server();
+    open(&mut server, "a.tex", "One the the two. Three then four. Five.");
+    server.publish();
+    assert_eq!(read_all(&mut server), 3);
+    server.publish();
+    sent(&mut server);
+    change(&mut server, 2, "One the the two. Three then fourth. Five.");
+    assert!(server.publish());
+    assert_eq!(reported(&sent(&mut server)[0]), ["the the"]);
+    assert_eq!(read_all(&mut server), 0);
+    server.settle();
+    assert!(!server.publish());
+    assert_eq!(read_all(&mut server), 1);
+    server.publish();
+    assert_eq!(reported(sent(&mut server).last().unwrap()), ["the the", "then"]);
 }
 
 #[test]

@@ -290,7 +290,7 @@ pub fn takes_many_keys(name: &str) -> bool {
     )
 }
 
-fn environment(line: &str, after: usize) -> Option<(&str, usize)> {
+pub fn environment(line: &str, after: usize) -> Option<(&str, usize)> {
     let start = skip_ws(line.as_bytes(), after);
     let rest = line.get(start..)?.strip_prefix('{')?;
     let end = rest.find('}')?;

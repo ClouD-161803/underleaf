@@ -1,18 +1,22 @@
 use super::dictionary;
-use super::rules::{Report, Speller, vocabulary};
+use super::grammar::{Fault, Grammar};
+use super::rules::{Speller, vocabulary};
+use super::sentences::sentences;
 use crate::{build, shield};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How long a word at the cursor is left alone, since it may not be finished yet.
+/// How long a word or a sentence at the cursor is left alone, since it may not be finished yet.
 const PAUSE: Duration = Duration::from_secs(1);
 const CORRECTIONS: usize = 5;
 
 pub type Look = fn(&str) -> Option<Vec<String>>;
+pub type Check = fn(&str) -> Vec<Fault>;
 
 struct Document {
     text: String,
@@ -20,10 +24,19 @@ struct Document {
     cited: HashSet<String>,
     cursor: Option<usize>,
     checked: bool,
+    unread: Vec<String>,
+}
+
+struct Underline {
+    place: Range<usize>,
+    source: &'static str,
+    message: String,
+    corrections: Vec<String>,
 }
 
 pub struct Server<Out> {
     speller: Speller<Look>,
+    grammar: Grammar<Check>,
     open: HashMap<String, Document>,
     pub out: Out,
 }
@@ -37,19 +50,24 @@ pub fn serve() {
         }
         std::process::exit(0);
     });
-    let mut server = Server::new(dictionary::look, std::io::stdout());
-    let mut wait = Duration::MAX;
+    let mut server = Server::new(dictionary::look, dictionary::proofread, std::io::stdout());
+    let (mut wait, mut last) = (Duration::MAX, Instant::now());
     loop {
         match messages.recv_timeout(wait) {
             Ok(message) => {
                 server.receive(&message);
-                wait = Duration::ZERO;
+                (wait, last) = (Duration::ZERO, Instant::now());
             }
             Err(RecvTimeoutError::Timeout) => {
-                if wait == PAUSE {
+                if last.elapsed() >= PAUSE {
                     server.settle();
                 }
-                wait = if server.publish() { PAUSE } else { Duration::MAX };
+                let waits = server.publish();
+                wait = match server.read() {
+                    true => Duration::ZERO,
+                    false if waits => PAUSE.saturating_sub(last.elapsed()),
+                    false => Duration::MAX,
+                };
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -104,9 +122,48 @@ pub fn edited(old: &str, new: &str) -> usize {
     new.len() - old.bytes().rev().zip(new.bytes().rev()).take_while(|(old, new)| old == new).count()
 }
 
+impl Document {
+    /// The misspelled words, and the errors of grammar in the sentences that were read. The other sentences are left
+    /// to be read. Also returns whether a word or a sentence at the cursor was left out.
+    fn check(&mut self, speller: &mut Speller<Look>, grammar: &Grammar<Check>) -> (Vec<Underline>, bool) {
+        let mut left_out = false;
+        let cursor = self.cursor;
+        let mut at_cursor = |place: &Range<usize>| {
+            let inside = cursor.is_some_and(|at| place.start < at && at <= place.end);
+            left_out |= inside;
+            inside
+        };
+        let mut underlines = Vec::new();
+        for report in speller.check(&self.text, &self.cited) {
+            if !at_cursor(&report.place) {
+                let message = format!("\"{}\" is not in the dictionary.", report.word);
+                underlines.push(Underline { place: report.place, source: "spelling", message, corrections: report.corrections });
+            }
+        }
+        self.unread.clear();
+        for sentence in sentences(&self.text) {
+            let Some(faults) = grammar.faults(&sentence) else {
+                if !at_cursor(&sentence.place(0..sentence.text.len())) {
+                    self.unread.push(sentence.text);
+                }
+                continue;
+            };
+            underlines.extend(faults.filter_map(|fault| {
+                let place = sentence.place(fault.part.clone());
+                // A word beside itself in other markup is a name, e.g. in `width \emph{width}`.
+                let is_plain = self.text[place.clone()].split_whitespace().eq(sentence.text[fault.part.clone()].split(' '));
+                let (message, corrections) = (fault.message.clone(), fault.corrections.clone());
+                is_plain.then_some(Underline { place, source: "grammar", message, corrections })
+            }));
+        }
+        self.unread.reverse();
+        (underlines, left_out)
+    }
+}
+
 impl<Out: Write> Server<Out> {
-    pub fn new(look: Look, out: Out) -> Self {
-        Self { speller: Speller::new(look), open: HashMap::new(), out }
+    pub fn new(look: Look, check: Check, out: Out) -> Self {
+        Self { speller: Speller::new(look), grammar: Grammar::new(check), open: HashMap::new(), out }
     }
 
     fn send(&mut self, message: Value) {
@@ -143,6 +200,7 @@ impl<Out: Write> Server<Out> {
                     cited: cited(uri),
                     cursor: None,
                     checked: false,
+                    unread: Vec::new(),
                 };
                 self.open.insert(uri.to_string(), document);
             }
@@ -168,23 +226,32 @@ impl<Out: Write> Server<Out> {
         }
     }
 
-    /// Sends the reports of every text that changed, and returns whether a word at the cursor was left out.
+    /// Sends the reports of every text that changed, and returns whether a word or a sentence at the cursor was left out.
     pub fn publish(&mut self) -> bool {
         let changed: Vec<String> = self.open.iter().filter(|(_, document)| !document.checked).map(|(uri, _)| uri.clone()).collect();
         for uri in changed {
             let Some(document) = self.open.get_mut(&uri) else { continue };
             document.checked = true;
-            let speller = &mut self.speller;
-            let Some(mut reports) = shield::run(|| speller.check(&document.text, &document.cited)) else { continue };
-            let all = reports.len();
-            reports.retain(|report| !document.cursor.is_some_and(|at| report.place.start < at && at <= report.place.end));
-            if reports.len() == all {
+            let (speller, grammar) = (&mut self.speller, &self.grammar);
+            let Some((underlines, left_out)) = shield::run(|| document.check(speller, grammar)) else { continue };
+            if !left_out {
                 document.cursor = None;
             }
-            let (diagnostics, version) = (diagnostics(&document.text, &reports), document.version.clone());
+            let (diagnostics, version) = (diagnostics(&document.text, underlines), document.version.clone());
             self.tell(&uri, &version, diagnostics);
         }
         self.open.values().any(|document| document.cursor.is_some())
+    }
+
+    /// Checks the grammar of one sentence, and returns whether there was one that was not read yet. A paper is read
+    /// one sentence at a time, so that an edit is answered in between.
+    pub fn read(&mut self) -> bool {
+        let Some(document) = self.open.values_mut().find(|document| !document.unread.is_empty()) else { return false };
+        let sentence = document.unread.pop().unwrap_or_default();
+        if shield::run(|| self.grammar.read(sentence)).unwrap_or_default() {
+            document.checked = false;
+        }
+        true
     }
 
     pub fn settle(&mut self) {
@@ -203,24 +270,30 @@ impl<Out: Write> Server<Out> {
     }
 }
 
-fn diagnostics(text: &str, reports: &[Report]) -> Vec<Value> {
-    let (mut line, mut start, mut seen) = (0, 0, 0);
-    let mut position = |at: usize| {
-        line += text[seen..at].matches('\n').count();
-        start = text[seen..at].rfind('\n').map_or(start, |end| seen + end + 1);
-        seen = at;
-        json!({ "line": line, "character": build::utf16(&text[start..at]) })
-    };
-    let diagnostic = |report: &Report| {
+fn diagnostics(text: &str, mut underlines: Vec<Underline>) -> Vec<Value> {
+    underlines.sort_by_key(|underline| underline.place.start);
+    let (mut line, mut start) = (0, 0);
+    let mut diagnostic = |underline: Underline| {
+        let Range { start: from, end: to } = underline.place;
+        let position = |at: usize| {
+            let passed = &text[start..at];
+            let begin = passed.rfind('\n').map_or(start, |end| start + end + 1);
+            (line + passed.matches('\n').count(), begin, build::utf16(&text[begin..at]))
+        };
+        let (first, last) = (position(from), position(to));
+        (line, start) = (first.0, first.1);
         json!({
-            "range": { "start": position(report.place.start), "end": position(report.place.end) },
+            "range": {
+                "start": { "line": first.0, "character": first.2 },
+                "end": { "line": last.0, "character": last.2 },
+            },
             "severity": 3,
-            "source": "spelling",
-            "message": format!("\"{}\" is not in the dictionary.", report.word),
-            "data": report.corrections.iter().take(CORRECTIONS).collect::<Vec<_>>(),
+            "source": underline.source,
+            "message": underline.message,
+            "data": underline.corrections.iter().take(CORRECTIONS).collect::<Vec<_>>(),
         })
     };
-    reports.iter().map(diagnostic).collect()
+    underlines.into_iter().map(&mut diagnostic).collect()
 }
 
 fn actions(params: &Value) -> Value {

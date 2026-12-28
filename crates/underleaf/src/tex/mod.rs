@@ -3,7 +3,7 @@ mod check;
 mod cli;
 mod fix;
 mod gitdiff;
-mod lexer;
+pub(crate) mod lexer;
 mod wordcount;
 
 pub use check::{check_document, check_file, find_key_column, Finding, FindingKind, KeyKind};
