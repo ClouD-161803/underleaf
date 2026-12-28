@@ -2,6 +2,11 @@
 
 With underleaf, you read the PDF of a LaTeX paper in a native pane inside the Zed editor, beside the source file. You compile, navigate with vim motions, and jump between source and PDF in one window without a separate viewer.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/ClouD-161803/underleaf/releases/download/readme-gif/underleaf-dark.gif">
+  <img src="https://github.com/ClouD-161803/underleaf/releases/download/readme-gif/underleaf-light.gif" alt="A LaTeX paper in Zed, with the source on the left and its PDF on the right. A citation is followed and left again, an equation is edited and saved, and the contrast and fit buttons of the PDF are pressed.">
+</picture>
+
 ## Install
 
 You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer.
