@@ -21,9 +21,9 @@ fn is_hidden_file(before: &str) -> bool {
 
 /// A link with the end of its address as text, e.g. `\href{https://github.com/a/b}{a/b}`.
 fn is_end_of_link(text: &str, at: usize) -> bool {
-    let Some((address, start)) = text[..at].rsplit_once("}{") else { return false };
-    let Some((end, _)) = text[at..].split_once('}') else { return false };
-    !start.contains(['{', '}']) && address.ends_with(&text[at - start.len()..at + end.len()])
+    let start = text[..at].rfind(|c: char| c == '{' || c.is_whitespace()).unwrap_or(0);
+    let Some(address) = text[..start].strip_suffix('}').filter(|_| text[start..].starts_with('{')) else { return false };
+    text[start + 1..].split('}').next().is_some_and(|link| address.ends_with(link))
 }
 
 /// The rest of a word that starts with a letter in a group, e.g. `\textbf{R}einforcement` and `\lettrine{T}{hroughout}`.
