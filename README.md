@@ -31,7 +31,7 @@ Press `Enter` in vim normal mode in a `.tex` file to jump to the matching charac
 
 Every save or disk change in the paper folder starts a `latexmk` build. If a build fails, the last working PDF is kept in view. When you save with `cmd-s`, the page you edited is shown at once. Until the `latexmk` build finishes and replaces all pages, cross-references, citations, the table of contents, and page numbers may still be from the last build.
 
-Build files are written outside the paper folder, in `~/Library/Caches/underleaf/<paper>/`. If a paper cannot be built outside the paper folder, it is built in place.
+Build files are written in the paper folder. In a Git repository they are listed in `.git/info/exclude`, hence they are ignored without a change to your `.gitignore`.
 
 When you edit a figure file under `figures/`, the pane builds and shows this figure alone. Press `cmd-alt-p` to return to the whole paper.
 
