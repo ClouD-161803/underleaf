@@ -36,6 +36,7 @@ use crate::{
     pdf_view::{PdfView, beside},
     pdf_window::shown_view,
     persistence::last_place,
+    spelling,
     switches::{self, Switch},
 };
 
@@ -116,6 +117,26 @@ async fn only_a_visible_folder_opens_the_pane(cx: &mut TestAppContext) {
     }
     cx.run_until_parked();
     assert_eq!(*seen.borrow(), [false, true]);
+}
+
+#[gpui::test]
+fn the_spell_check_is_a_server_of_latex_beside_the_editor(cx: &mut TestAppContext) {
+    let languages = cx.update(|cx| {
+        let state = AppState::test(cx);
+        AppState::set_global(state.clone(), cx);
+        spelling::init(cx);
+        state.languages.clone()
+    });
+    let servers = languages.lsp_adapters(&"LaTeX".into());
+    let names: Vec<_> = servers.iter().map(|server| server.name()).collect();
+    assert_eq!(names, [lsp::LanguageServerName(spelling::NAME.into())]);
+    let folder = tempfile::tempdir().unwrap();
+    let editor = folder.path().join("zed");
+    assert!(spelling::server_beside(&editor).is_none());
+    std::fs::write(folder.path().join("underleaf"), "").unwrap();
+    let server = spelling::server_beside(&editor).unwrap();
+    assert_eq!(server.path, folder.path().join("underleaf"));
+    assert_eq!(server.arguments, ["spell"]);
 }
 
 #[test]
