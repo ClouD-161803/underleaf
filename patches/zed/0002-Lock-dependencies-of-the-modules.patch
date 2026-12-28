@@ -4,14 +4,24 @@ Date: Sat, 26 Dec 2026 12:33:39 -0500
 Subject: [PATCH 2/2] Lock dependencies of the modules
 
 ---
- Cargo.lock | 3 +++
- 1 file changed, 3 insertions(+)
+ Cargo.lock | 6 ++++++
+ 1 file changed, 6 insertions(+)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 779e7e5..b1acb06 100644
+index 779e7e5..033bf77 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -20155,11 +20155,14 @@ dependencies = [
+@@ -20134,6 +20134,9 @@ dependencies = [
+  "flate2",
+  "hayro",
+  "libc",
++ "objc2 0.6.3",
++ "objc2-app-kit 0.3.2",
++ "objc2-foundation 0.3.2",
+  "serde",
+  "serde_json",
+  "unicode-normalization",
+@@ -20155,11 +20158,14 @@ dependencies = [
   "log",
   "lsp",
   "project",
