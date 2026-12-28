@@ -7,8 +7,9 @@ mod source;
 
 pub use fast::{Glimpse, Standby, halt, resume};
 pub(crate) use kept::Kept;
+pub(crate) use root::members;
 pub use root::{figure, find_root};
-pub(crate) use source::{end_of_false, end_of_line, utf16};
+pub(crate) use source::{end_of_false, end_of_line, read, utf16};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

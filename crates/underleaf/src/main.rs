@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 use underleaf::build::{self, Cancel, Options, Outcome};
-use underleaf::{shield, tex};
+use underleaf::{shield, spell, tex};
 
 const USAGE: &str = "usage: underleaf status [path] [--json]
        underleaf build [path] [--json] [--stop-at-first-error]
        underleaf fix --file <path>          (reads stdin, writes stdout)
-       underleaf words [path] [--json]";
+       underleaf words [path] [--json]
+       underleaf spell                      (language server on stdin and stdout)";
 const NO_ROOT: &str = "A LaTeX root document was not found at this path.";
 const RUNNING: &str = "A build is already running and has not finished yet.";
 const NOT_BUILT: &str = "This paper has not been built yet. Run underleaf build.";
@@ -26,6 +27,11 @@ fn main() -> ExitCode {
         Some("build") => outcome(&args[1..], true),
         Some("fix") => fix(&args[1..]),
         Some("words") => words(&args[1..]),
+        Some("spell") if args.len() == 1 => {
+            shield::install(|_| {});
+            spell::serve();
+            ExitCode::SUCCESS
+        }
         Some("-h" | "--help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
