@@ -76,15 +76,9 @@ fn words_of_a_paper_are_counted() {
     assert!(value["root"].as_str().unwrap().ends_with("main.tex"));
 }
 
-#[test]
-fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
-    use serde_json::{Value, json};
+fn spell() -> (std::process::Child, impl FnMut(serde_json::Value), impl FnMut() -> serde_json::Value) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
-    let folder = std::env::temp_dir().join(format!("underleaf-spell-{}", std::process::id()));
-    std::fs::create_dir_all(folder.join("a paper")).unwrap();
-    let main = "\\documentclass{article}\n\\begin{document}\nThe convergance of a Wxyzzian colour.\nOne convergance.\n\\bibliography{refs}\n\\end{document}\n";
-    std::fs::write(folder.join("a paper/main.tex"), main).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_underleaf"))
         .arg("spell")
         .stdin(Stdio::piped())
@@ -92,11 +86,11 @@ fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
         .spawn()
         .unwrap();
     let (mut input, mut output) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
-    let mut send = |message: Value| {
+    let send = move |message: serde_json::Value| {
         let body = message.to_string();
         write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     };
-    let mut read = || -> Value {
+    let read = move || {
         let (mut length, mut end) = (String::new(), String::new());
         output.read_line(&mut length).unwrap();
         output.read_line(&mut end).unwrap();
@@ -104,6 +98,17 @@ fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
         output.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
     };
+    (child, send, read)
+}
+
+#[test]
+fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
+    use serde_json::{Value, json};
+    let folder = std::env::temp_dir().join(format!("underleaf-spell-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("a paper")).unwrap();
+    let main = "\\documentclass{article}\n\\begin{document}\nThe convergance of a Wxyzzian colour.\nOne convergance.\n\\bibliography{refs}\n\\end{document}\n";
+    std::fs::write(folder.join("a paper/main.tex"), main).unwrap();
+    let (mut child, mut send, mut read) = spell();
     let reports = |message: Value| {
         let reports = message["params"]["diagnostics"].as_array().unwrap();
         reports.iter().map(|report| (report["range"]["start"]["line"].as_u64().unwrap(), report["data"][0].clone())).collect::<Vec<_>>()
@@ -124,7 +129,22 @@ fn a_misspelled_word_is_found_in_the_dictionary_of_macos() {
     send(json!({ "method": "textDocument/didChange", "params": change }));
     assert_eq!(reports(read()), [first.clone()]);
     assert_eq!(reports(read()), [first, typed]);
-    drop(input);
+    drop(send);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_doubled_word_is_found_by_the_grammar_check_of_macos() {
+    use serde_json::json;
+    let (mut child, mut send, mut read) = spell();
+    let text = "The na\\\"{\\i}ve orbit $x$ --- a function of of the time.\n";
+    let document = json!({ "uri": "file:///none/a.tex", "version": 1, "text": text });
+    send(json!({ "method": "textDocument/didOpen", "params": { "textDocument": document } }));
+    assert_eq!(read()["params"]["diagnostics"], json!([]));
+    let report = &read()["params"]["diagnostics"][0];
+    let range = json!({ "start": { "line": 0, "character": 40 }, "end": { "line": 0, "character": 45 } });
+    assert_eq!((&report["range"], &report["source"], &report["data"]), (&range, &json!("grammar"), &json!(["of"])));
+    drop(send);
     assert!(child.wait().unwrap().success());
 }
 
@@ -138,6 +158,22 @@ fn help_is_printed_on_stdout() {
         assert_eq!((help.status.code(), help.stderr.len()), (Some(0), 0));
         assert_eq!(help.stdout, wrong.stderr);
     }
+}
+
+#[test]
+fn a_misspelled_word_at_the_cursor_is_reported_while_a_paper_is_read() {
+    use serde_json::json;
+    let (mut child, mut send, mut read) = spell();
+    let paper: String = (0..1500).map(|day| format!("The orbit of day {day} is stable.\n")).collect();
+    let text = |word: &str| format!("One{word}\n\n{paper}\nThis is the the end.\n");
+    let document = json!({ "uri": "file:///none/a.tex", "version": 1, "text": text("") });
+    send(json!({ "method": "textDocument/didOpen", "params": { "textDocument": document } }));
+    let change = json!({ "textDocument": { "uri": "file:///none/a.tex", "version": 2 }, "contentChanges": [{ "text": text(" convergance") }] });
+    send(json!({ "method": "textDocument/didChange", "params": change }));
+    let reports = std::iter::from_fn(|| Some(read()["params"]["diagnostics"].clone())).find(|reports| *reports != json!([])).unwrap();
+    assert_eq!((reports.as_array().unwrap().len(), &reports[0]["source"]), (1, &json!("spelling")));
+    drop(send);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
