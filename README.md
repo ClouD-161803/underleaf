@@ -39,6 +39,8 @@ In a Git repository with an upstream branch, lines changed by coauthors since yo
 
 Build errors, unbalanced delimiters and environments, undefined references and citations, and duplicate labels appear in Zed's diagnostics panel.
 
+With Zed's `latex` extension installed, misspelled words in the text of a `.tex` file are underlined while you type. Press `cmd-.` on an underlined word to choose a correction. Words are looked up in the American and British dictionaries of macOS on your machine, and nothing is sent over the network. Names that appear in the `.bib` files of the paper are accepted. The preamble, tables, algorithms, and math are not checked.
+
 Click the contrast button in the toolbar to switch the PDF pane between light and dark mode. Text and vector figures are recolored while keeping hues, and raster images keep their original colors.
 
 ## Keys
