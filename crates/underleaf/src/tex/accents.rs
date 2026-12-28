@@ -52,6 +52,9 @@ pub fn letter(name: &str) -> Option<&'static str> {
 }
 
 pub fn decode(word: &str) -> String {
+    if word.is_ascii() && !word.contains(['\\', '{', '}']) {
+        return word.to_string();
+    }
     let (mut letters, mut mark, mut at) = (String::new(), None, 0);
     while let Some(ch) = word[at..].chars().next() {
         let mut end = at + ch.len_utf8();
