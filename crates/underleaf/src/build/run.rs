@@ -12,6 +12,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use unicode_normalization::UnicodeNormalization;
+
 const RC: &str = r#"if ( ( $ENV{UNDERLEAF_DEPTH} // 0 ) > 1 ) { exit 0; }
 $ENV{UNDERLEAF_DEPTH} = ( $ENV{UNDERLEAF_DEPTH} // 0 ) + 1;
 $HOME = '';
@@ -21,12 +23,12 @@ set_tex_cmds('-synctex=1 -interaction=nonstopmode -file-line-error %O %S');
 unshift @ARGV, "-outdir=$ENV{UNDERLEAF_OUT}", "-auxdir=$ENV{UNDERLEAF_OUT}";
 push @ARGV, '-pvc-', '-pv-', '-p-';
 "#;
-const DRAFT: &str = r"\PassOptionsToPackage{draft}{graphicx}\PassOptionsToPackage{draft}{graphics}";
-const PRETEX: &str = "s/%S/%P/g for $pdflatex, $lualatex, $xelatex;";
 const GENERATED: &[&str] = &[
-    "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "idx", "ilg", "ind", "lof", "log", "lot", "nav", "out",
-    "pdf", "run.xml", "snm", "synctex.gz", "thm", "toc", "vrb", "xdv",
+    "acn", "acr", "alg", "aux", "bbl", "bcf", "blg", "fdb_latexmk", "fls", "glg", "glo", "gls", "idx", "ilg",
+    "ind", "ist", "loa", "lof", "log", "lol", "lot", "nav", "nlg", "nlo", "nls", "out", "pdf", "run.xml",
+    "snm", "synctex.gz", "tdo", "thm", "toc", "vrb", "xdv",
 ];
+const EXTRA_GENERATED: &[&str] = &["synctex(busy)", "-blx.bib"];
 pub(super) const CPU_SECONDS: libc::rlim_t = 600;
 const LIMIT: Duration = Duration::from_secs(600);
 pub(super) const WIDE: &[(&str, &str)] = &[("max_print_line", "10000"), ("error_line", "254"), ("half_error_line", "238")];
@@ -43,7 +45,6 @@ pub struct State {
     good: bool,
     published: Stamp,
     sources: Vec<(PathBuf, Stamp)>,
-    tried: Option<String>,
 }
 
 #[derive(Clone)]
@@ -57,6 +58,7 @@ struct Job<'a> {
     engine: u8,
     options: &'a Options,
     force: bool,
+    no_bibtex: bool,
     transcript: PathBuf,
     rc: Option<PathBuf>,
     until: Instant,
@@ -103,6 +105,13 @@ pub fn load(target: &Target) -> Option<State> {
 
 pub fn stale(target: &Target) -> bool {
     let Some(state) = load(target) else { return true };
+    if target.figure.is_none() {
+        let folder = target.root.parent().unwrap_or(Path::new("/"));
+        let pdf = folder.join(format!("{}.pdf", stem(target)));
+        if !state.outcome.in_place || (state.outcome.ok && !pdf.is_file()) {
+            return true;
+        }
+    }
     state.sources.iter().any(|(path, old)| stamp(path) != *old)
 }
 
@@ -255,11 +264,11 @@ fn run(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
     if job.options.stop_at_first_error {
         command.arg("-halt-on-error");
     }
-    if job.options.draft {
-        command.arg(format!("-pretex={DRAFT}")).args(["-e", PRETEX]);
-    }
     if job.force {
         command.arg("-g");
+    }
+    if job.no_bibtex {
+        command.arg("-bibtex-");
     }
     command.arg(&job.source);
     let held = job.held;
@@ -394,11 +403,203 @@ fn listed(place: &Place, stem: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_output(path: &Path, folder: &Path, stem: &str) -> bool {
+fn has_bibliography(members: &[PathBuf]) -> bool {
+    members
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| matches!(ext.to_str(), Some("tex" | "ltx"))))
+        .any(|path| {
+            let text = code(&read(path).unwrap_or_default());
+            !commands(&text, &["bibliography", "addbibresource", "nobibliography", "printbibliography"]).is_empty()
+        })
+}
+
+fn is_output(path: &Path, folder: &Path, stem: &str, hand_bbl: bool) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.parent() == Some(folder) && GENERATED.iter().any(|extension| *name == format!("{stem}.{extension}"))
+    if hand_bbl && path.parent() == Some(folder) && *name == format!("{stem}.bbl") {
+        return false;
+    }
+    path.parent() == Some(folder)
+        && (GENERATED.iter().any(|extension| *name == format!("{stem}.{extension}"))
+            || *name == format!("{stem}.synctex(busy)")
+            || *name == format!("{stem}-blx.bib"))
         || path.starts_with(folder) && name.ends_with(".aux")
         || path.components().any(|part| part.as_os_str().to_string_lossy().starts_with("_minted"))
+}
+
+fn git_exclude_path(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let folder = real(folder);
+    for ancestor in folder.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            return Some((ancestor.to_path_buf(), dot_git.join("info/exclude")));
+        }
+        if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let rest = text.trim().strip_prefix("gitdir:")?.trim();
+            let git_dir = clean(&ancestor.join(rest));
+            let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+                Ok(rel) if !rel.trim().is_empty() => clean(&git_dir.join(rel.trim())),
+                _ => git_dir,
+            };
+            return Some((ancestor.to_path_buf(), common_dir.join("info/exclude")));
+        }
+    }
+    None
+}
+
+fn fls_outputs(folder: &Path, stem: &str) -> Vec<PathBuf> {
+    let Some(text) = read(&folder.join(format!("{stem}.fls"))) else {
+        return Vec::new();
+    };
+    let mut pwd = real(folder);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PWD ") {
+            pwd = real(Path::new(rest));
+        } else if let Some(rest) = line.strip_prefix("OUTPUT ") {
+            let full = clean(&pwd.join(rest));
+            if let Ok(rel) = full.strip_prefix(&real(folder)) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
+fn is_kept_source(rel: &Path, stem: &str, hand_bbl: bool) -> bool {
+    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if hand_bbl && rel == Path::new(&format!("{stem}.bbl")) {
+        return true;
+    }
+    if name == format!("{stem}-blx.bib") || name == format!("{stem}Notes.bib") {
+        return false;
+    }
+    let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(ext, "tex" | "ltx" | "sty" | "cls" | "bst" | "bib")
+}
+
+fn escape_gitignore(segment: &str) -> String {
+    let normalized: String = segment.nfc().collect();
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_gitignore_path(rel: &Path) -> String {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        if let std::path::Component::Normal(part) = component {
+            parts.push(escape_gitignore(&part.to_string_lossy()));
+        }
+    }
+    let mut joined = parts.join("/");
+    if joined.ends_with(' ') {
+        let trimmed = joined.trim_end_matches(' ');
+        let spaces = joined.len() - trimmed.len();
+        joined.truncate(trimmed.len());
+        for _ in 0..spaces {
+            joined.push_str("\\ ");
+        }
+    }
+    joined
+}
+
+fn ensure_git_excluded(folder: &Path, stem: &str, outputs: &[PathBuf], hand_bbl: bool) {
+    let Some((repo_root, exclude)) = git_exclude_path(folder) else {
+        return;
+    };
+    let real_folder = real(folder);
+    let Ok(rel_folder) = real_folder.strip_prefix(&repo_root) else {
+        return;
+    };
+    let escaped_folder = escape_gitignore_path(rel_folder);
+    let prefix = if escaped_folder.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{escaped_folder}/")
+    };
+    let escaped_stem = escape_gitignore(stem);
+    let mut patterns: Vec<String> = GENERATED
+        .iter()
+        .filter(|&&ext| !(hand_bbl && ext == "bbl"))
+        .map(|ext| format!("{prefix}{escaped_stem}.{ext}"))
+        .collect();
+    for suffix in EXTRA_GENERATED {
+        let sep = if suffix.starts_with('-') { "" } else { "." };
+        patterns.push(format!("{prefix}{escaped_stem}{sep}{suffix}"));
+    }
+    patterns.push(format!("{prefix}_minted-{escaped_stem}/"));
+    for output in outputs {
+        if output.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            continue;
+        }
+        if is_kept_source(output, stem, hand_bbl) {
+            continue;
+        }
+        if let Some(std::path::Component::Normal(first)) = output.components().next() {
+            let first = first.to_string_lossy();
+            if first.starts_with("_minted") {
+                let dir_pattern = format!("{prefix}{}/", escape_gitignore(&first));
+                if !patterns.contains(&dir_pattern) {
+                    patterns.push(dir_pattern);
+                }
+                continue;
+            }
+        }
+        let rel = escape_gitignore_path(output);
+        if rel.is_empty() {
+            continue;
+        }
+        let pattern = format!("{prefix}{rel}");
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    let mut existing_bytes = match std::fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
+    let (missing, has_header) = {
+        fn trim_line(line: &[u8]) -> &[u8] {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
+            let end = line.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(start, |i| i + 1);
+            &line[start..end]
+        }
+        let existing: HashSet<&[u8]> = existing_bytes
+            .split(|&b| b == b'\n')
+            .map(trim_line)
+            .collect();
+        let missing: Vec<String> = patterns
+            .into_iter()
+            .filter(|pattern| !existing.contains(pattern.as_bytes()))
+            .collect();
+        let has_header = existing.contains(b"# underleaf".as_slice());
+        (missing, has_header)
+    };
+    if missing.is_empty() {
+        return;
+    }
+    if let Some(parent) = exclude.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !existing_bytes.is_empty() && !existing_bytes.ends_with(b"\n") {
+        existing_bytes.push(b'\n');
+    }
+    if !has_header {
+        existing_bytes.extend_from_slice(b"# underleaf\n");
+    }
+    for pattern in missing {
+        existing_bytes.extend_from_slice(pattern.as_bytes());
+        existing_bytes.push(b'\n');
+    }
+    let _ = std::fs::write(&exclude, existing_bytes);
 }
 
 fn sweep(out: &Path, stem: &str, all: bool) {
@@ -467,47 +668,14 @@ fn attempts(job: &Job, place: &mut Place, cancel: &Cancel) -> Result<Attempt, Er
         sweep(&job.out, &job.stem, result.report.generated);
         return attempt(job, place, cancel);
     }
-    attempt(&Job { force: true, ..job.clone() }, place, cancel)
-}
-
-pub fn copy_folder(from: &Path, to: &Path, log: &Path, cancel: &Cancel, until: Instant) -> Result<bool, Error> {
-    let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to)?;
-    let log = File::options().create(true).append(true).open(log)?;
-    let mut command = Command::new("/bin/cp");
-    command.arg("-cR");
-    for entry in std::fs::read_dir(from)?.flatten() {
-        if entry.file_name() != ".git" {
-            command.arg(entry.path());
+    if result.report.generated && job.options.stop_at_first_error {
+        let nonstop = Options { stop_at_first_error: false, ..*job.options };
+        let recovered = attempt(&Job { force: true, options: &nonstop, ..job.clone() }, place, cancel)?;
+        if recovered.ok || Instant::now() >= job.until {
+            return Ok(recovered);
         }
     }
-    command.arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-    supervise(command, cancel, until, None)
-}
-
-fn works_in_place(job: &Job, cancel: &Cancel) -> Result<bool, Error> {
-    let copy = job.home.join("copy");
-    let result = trial(job, &copy, cancel);
-    let _ = std::fs::remove_dir_all(&copy);
-    result
-}
-
-fn trial(job: &Job, copy: &Path, cancel: &Cancel) -> Result<bool, Error> {
-    if !copy_folder(&job.folder, copy, &job.transcript, cancel, job.until)? {
-        return Ok(false);
-    }
-    let copy = real(copy);
-    let trial = Job {
-        source: job.source.file_name().map(PathBuf::from).unwrap_or(job.source.clone()),
-        folder: copy.clone(),
-        out: copy.clone(),
-        force: false,
-        transcript: job.home.join("trial"),
-        ..job.clone()
-    };
-    let passed = run(&trial, cancel);
-    let _ = std::fs::remove_file(&trial.transcript);
-    Ok(passed? && copy.join(format!("{}.pdf", job.stem)).is_file())
+    attempt(&Job { force: true, ..job.clone() }, place, cancel)
 }
 
 fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -553,11 +721,14 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         (None, Some(figure)) => figure.clone(),
         (None, None) => target.root.clone(),
     };
-    let marker = home.join(format!("{stem}.in-place"));
-    let mut in_place = target.figure.is_none() && marker.exists();
+    let in_place = target.figure.is_none();
     let members = root::members(&target.root);
+    let hand_bbl = in_place && !has_bibliography(&members) && folder.join(format!("{stem}.bbl")).is_file();
+    if in_place {
+        ensure_git_excluded(&folder, &stem, &[], hand_bbl);
+    }
     let above = || root::ancestors(&folder).iter().skip(1).find_map(|folder| root::latexmkrc(folder));
-    let mut job = Job {
+    let job = Job {
         latexmk: &latexmk,
         source: source.strip_prefix(&folder).map(Path::to_path_buf).unwrap_or(source),
         folder: folder.clone(),
@@ -566,7 +737,8 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         stem: stem.clone(),
         engine: engine(target, &members),
         options,
-        force: old.as_ref().is_some_and(|old| old.options.draft != options.draft),
+        force: false,
+        no_bibtex: hand_bbl,
         transcript: home.join(format!("{stem}.txt")),
         rc: if root::latexmkrc(&folder).is_none() { above() } else { None },
         until: begun + limit,
@@ -581,25 +753,17 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         wrapper,
         passed: false,
     };
-    let mut result = attempts(&job, &mut place, cancel)?;
-    let mut tried = old.as_ref().and_then(|old| old.tried.clone());
-    let hopeful = !result.report.missing.is_empty() || !work.join(format!("{stem}.log")).is_file();
-    if !result.ok && !in_place && target.figure.is_none() && hopeful && Instant::now() < job.until {
-        let reason = format!("{:?}", result.report.missing);
-        if tried.as_ref() != Some(&reason) {
-            in_place = works_in_place(&job, cancel)?;
-            tried = Some(reason);
-        }
-        if in_place {
-            std::fs::write(&marker, "")?;
-            job.out = real(&folder);
-            place.work = folder.clone();
-            result = attempts(&job, &mut place, cancel)?;
-        }
+    let result = attempts(&job, &mut place, cancel)?;
+    let fls_out = if in_place { fls_outputs(&folder, &stem) } else { Vec::new() };
+    if in_place {
+        ensure_git_excluded(&folder, &stem, &fls_out, hand_bbl);
     }
-    if result.ok {
-        tried = None;
-    }
+    let real_folder = real(&folder);
+    let generated_fls: HashSet<PathBuf> = fls_out
+        .iter()
+        .filter(|rel| !is_kept_source(rel, &stem, hand_bbl))
+        .map(|rel| clean(&real_folder.join(rel)))
+        .collect();
 
     let made = job.out.join(format!("{stem}.pdf"));
     let map = job.out.join(format!("{stem}.synctex.gz"));
@@ -627,7 +791,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         .sources
         .iter()
         .chain(root::latexmkrc(&folder).iter())
-        .filter(|path| !(in_place && is_output(path, &folder, &stem)))
+        .filter(|path| !(in_place && (is_output(path, &folder, &stem, hand_bbl) || generated_fls.contains(&real(path)))))
         .map(|path| {
             let now = stamp(path);
             let raced = now.0 >= began && !before.contains(path);
@@ -652,7 +816,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         in_place,
         seconds: begun.elapsed().as_secs_f32(),
     };
-    let state = State { outcome: outcome.clone(), options: *options, good, published, sources, tried };
+    let state = State { outcome: outcome.clone(), options: *options, good, published, sources };
     save(&state_path(target), &state)?;
     Ok(outcome)
 }

@@ -5,7 +5,7 @@ use underleaf::build::{self, Cancel, Options, Outcome};
 use underleaf::{shield, tex};
 
 const USAGE: &str = "usage: underleaf status [path] [--json]
-       underleaf build [path] [--json] [--draft] [--stop-at-first-error]
+       underleaf build [path] [--json] [--stop-at-first-error]
        underleaf fix --file <path>          (reads stdin, writes stdout)
        underleaf words [path] [--json]";
 const NO_ROOT: &str = "A LaTeX root document was not found at this path.";
@@ -46,7 +46,6 @@ fn outcome(args: &[String], run: bool) -> ExitCode {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
-            "--draft" if run => options.draft = true,
             "--stop-at-first-error" if run => options.stop_at_first_error = true,
             arg if arg.starts_with('-') => return usage(),
             arg => path = PathBuf::from(arg),

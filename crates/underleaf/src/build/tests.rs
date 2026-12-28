@@ -183,17 +183,47 @@ fn folders_of_two_papers_differ() {
 }
 
 #[test]
-fn paper_is_built_outside_its_folder() {
+fn paper_is_built_in_its_folder_and_gitignored() {
     let folder = Folder::testdoc("paper");
-    let before = folder.listing("paper");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder.path("paper"))
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
     let target = folder.target("paper/main.tex");
     assert!(target.last().is_none());
     assert!(target.stale());
     let outcome = run(&target);
     assert!(outcome.ok, "{outcome:?}");
     assert!(outcome.findings.is_empty(), "{:?}", outcome.findings);
-    assert!(!outcome.in_place);
-    assert_eq!(folder.listing("paper"), before);
+    assert!(outcome.in_place);
+    assert!(folder.path("paper/main.pdf").is_file());
+    assert!(folder.path("paper/main.log").is_file());
+    assert!(folder.path("paper/main.aux").is_file());
+    assert_eq!(outcome.log, folder.path("paper/main.log"));
+    assert!(!folder.path("paper/.gitignore").exists());
+    assert_eq!(git(&["status", "--porcelain"]).trim(), "");
+    // Figures PDFs are NOT gitignored by anchored /main.pdf rules.
+    folder.write("paper/figures/extra.pdf", "%PDF-1.4\n");
+    assert!(git(&["status", "--porcelain"]).contains("figures/extra.pdf"));
+    std::fs::remove_file(folder.path("paper/figures/extra.pdf")).unwrap();
+
+    let exclude = std::fs::read_to_string(folder.path("paper/.git/info/exclude")).unwrap();
     let pdf = outcome.pdf.clone().unwrap();
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
     assert!(outcome.synctex.as_ref().unwrap().is_file());
@@ -213,46 +243,153 @@ fn paper_is_built_outside_its_folder() {
     let made = std::fs::metadata(&pdf).unwrap().modified().unwrap();
     run(&target);
     assert_eq!(std::fs::metadata(&pdf).unwrap().modified().unwrap(), made);
-}
-
-type Snapshot = Vec<(PathBuf, Option<(Vec<u8>, std::time::SystemTime)>)>;
-
-fn snapshot(folder: &Folder, name: &str) -> Snapshot {
-    let file = |path: &Path| {
-        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
-        path.is_file().then(|| (std::fs::read(path).unwrap(), modified))
-    };
-    folder
-        .listing(name)
-        .into_iter()
-        .map(|path| {
-            let file = file(&path);
-            (path, file)
-        })
-        .collect()
-}
-
-fn changed(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
-    let gone = before.iter().filter(|entry| !after.contains(entry));
-    let new = after.iter().filter(|entry| !before.contains(entry));
-    gone.chain(new).map(|(path, _)| path.clone()).collect()
+    // Repeated builds do not duplicate entries in .git/info/exclude.
+    assert_eq!(std::fs::read_to_string(folder.path("paper/.git/info/exclude")).unwrap(), exclude);
 }
 
 #[test]
-fn a_build_out_of_place_leaves_the_paper_as_it_was() {
-    let folder = Folder::testdoc("paper");
-    let target = folder.target("paper/main.tex");
-    let before = snapshot(&folder, "paper");
-    let outcome = run(&target);
-    assert!(outcome.ok && !outcome.in_place, "{outcome:?}");
-    assert_eq!(changed(&before, &snapshot(&folder, "paper")), Vec::<PathBuf>::new());
-    let name = "paper/sections/introduction.tex";
-    let text = std::fs::read_to_string(folder.path(name)).unwrap();
-    folder.write(name, &format!("{text}\n\\nope\n"));
-    let before = snapshot(&folder, "paper");
-    let outcome = run(&target);
-    assert!(!outcome.ok && !outcome.in_place, "{outcome:?}");
-    assert_eq!(changed(&before, &snapshot(&folder, "paper")), Vec::<PathBuf>::new());
+fn nested_paper_folder_anchors_git_exclude_to_subfolder() {
+    let folder = Folder::with(&[("repo/papers/icml/main.tex", PLAIN)]);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder.path("repo"))
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    let outcome = run(&folder.target("repo/papers/icml/main.tex"));
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(git(&["status", "--porcelain"]).trim(), "");
+    let exclude = std::fs::read_to_string(folder.path("repo/.git/info/exclude")).unwrap();
+    assert!(exclude.contains("/papers/icml/main.pdf"), "{exclude}");
+    assert!(exclude.contains("/papers/icml/main.log"), "{exclude}");
+}
+
+#[test]
+fn git_exclude_preserves_non_utf8_escapes_names_keeps_bib_and_detects_missing_pdf() {
+    let folder = Folder::with(&[
+        ("repo/Paper [v2]/main.tex", "\\documentclass{article}\n\\begin{filecontents}{refs.bib}\n@article{a,title={A}}\n\\end{filecontents}\n\\begin{document}\nHello.\n\\end{document}\n"),
+        ("repo/Re\u{0301}sume\u{0301}/main.tex", PLAIN),
+    ]);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder.path("repo"))
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    let exclude_path = folder.path("repo/.git/info/exclude");
+    let custom = b"caf\xe9-private/\nsecret.key\n";
+    std::fs::write(&exclude_path, custom).unwrap();
+
+    let bracket_target = folder.target("repo/Paper [v2]/main.tex");
+    let outcome = run(&bracket_target);
+    assert!(outcome.ok, "{outcome:?}");
+
+    let nfd_target = folder.target("repo/Re\u{0301}sume\u{0301}/main.tex");
+    let nfd_outcome = run(&nfd_target);
+    assert!(nfd_outcome.ok, "{nfd_outcome:?}");
+
+    let raw_exclude = std::fs::read(&exclude_path).unwrap();
+    assert!(raw_exclude.starts_with(custom), "existing non-UTF-8 bytes were lost");
+
+    let status = git(&["status", "--porcelain"]);
+    // Only refs.bib (written by filecontents) should show as untracked; all build artifacts must be ignored.
+    assert!(status.contains("refs.bib"), "refs.bib should not be gitignored: {status}");
+    for line in status.lines() {
+        assert!(line.contains("refs.bib"), "unexpected untracked build file: {status}");
+    }
+
+    assert!(!nfd_target.stale());
+    std::fs::remove_file(folder.path("repo/Re\u{0301}sume\u{0301}/main.pdf")).unwrap();
+    assert!(nfd_target.stale());
+}
+
+#[test]
+fn hand_written_bbl_and_notes_bib_are_kept_and_stop_at_first_error_recovers_from_stale_toc() {
+    let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} Alpha.\n\\end{thebibliography}\n";
+    let folder = Folder::with(&[
+        ("bbl_repo/main.tex", "\\documentclass{article}\n\\begin{document}\nSee \\cite{a}.\n\\input{main.bbl}\n\\end{document}\n"),
+        ("bbl_repo/main.bbl", bbl),
+        ("notes_repo/main.tex", "\\documentclass{article}\n\\begin{document}\nSee \\cite{a}.\n\\bibliographystyle{plain}\n\\bibliography{mainNotes}\n\\end{document}\n"),
+        ("notes_repo/mainNotes.bib", "@article{a,title={Alpha},author={A},year={2026}}\n"),
+        ("toc/main.tex", "\\documentclass{article}\n\\newcommand{\\sys}{Sys}\n\\begin{document}\n\\tableofcontents\n\\section{The \\protect\\sys{} design}\nBody.\n\\end{document}\n"),
+    ]);
+    let git = |dir: &str, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder.path(dir))
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Hand-written main.bbl without \bibliography stays intact, untracked, and tracked as a source.
+    git("bbl_repo", &["init"]);
+    git("bbl_repo", &["add", "main.tex"]);
+    git("bbl_repo", &["commit", "-m", "init"]);
+    let bbl_target = folder.target("bbl_repo/main.tex");
+    let bbl_outcome = run(&bbl_target);
+    assert!(bbl_outcome.ok, "{bbl_outcome:?}");
+    assert_eq!(std::fs::read_to_string(folder.path("bbl_repo/main.bbl")).unwrap(), bbl);
+    assert!(git("bbl_repo", &["status", "--porcelain"]).contains("main.bbl"));
+    assert!(!bbl_target.stale());
+    folder.write("bbl_repo/main.bbl", &bbl.replace("Alpha", "Beta"));
+    assert!(bbl_target.stale());
+
+    // Hand-written mainNotes.bib stays visible to git and tracked as a source.
+    git("notes_repo", &["init"]);
+    git("notes_repo", &["add", "main.tex"]);
+    git("notes_repo", &["commit", "-m", "init"]);
+    let notes_target = folder.target("notes_repo/main.tex");
+    let notes_outcome = run(&notes_target);
+    assert!(notes_outcome.ok, "{notes_outcome:?}");
+    assert!(git("notes_repo", &["status", "--porcelain"]).contains("mainNotes.bib"));
+    assert!(!notes_target.stale());
+    folder.write("notes_repo/mainNotes.bib", "@article{a,title={Beta},author={A},year={2026}}\n");
+    assert!(notes_target.stale());
+
+    // Stop at first error recovers on the first build when renaming a macro cached in main.toc.
+    let toc_target = folder.target("toc/main.tex");
+    let halt = Options { stop_at_first_error: true };
+    assert!(toc_target.build(&halt, &Cancel::default()).unwrap().ok);
+    folder.write("toc/main.tex", "\\documentclass{article}\n\\newcommand{\\method}{Method}\n\\begin{document}\n\\tableofcontents\n\\section{The \\protect\\method{} design}\nBody.\n\\end{document}\n");
+    let recovered = toc_target.build(&halt, &Cancel::default()).unwrap();
+    assert!(recovered.ok, "{recovered:?}");
+    assert!(recovered.findings.is_empty(), "{:?}", recovered.findings);
 }
 
 #[test]
@@ -292,18 +429,6 @@ fn stop_at_first_error() {
     let outcome = folder.target("p/main.tex").build(&options, &Cancel::default()).unwrap();
     assert_eq!(brief(&outcome), [("main.tex".into(), 3, Kind::Error)]);
     assert!(outcome.pdf.is_none());
-}
-
-#[test]
-fn draft_leaves_images_out() {
-    let folder = Folder::testdoc("paper");
-    let target = folder.target("paper/main.tex");
-    let size = |outcome: Outcome| std::fs::metadata(outcome.pdf.unwrap()).unwrap().len();
-    let draft = Options { draft: true, ..Options::default() };
-    let full = size(run(&target));
-    let small = size(target.build(&draft, &Cancel::default()).unwrap());
-    assert!(small < full, "{small} {full}");
-    assert_eq!(size(run(&target)), full);
 }
 
 #[test]
@@ -363,7 +488,7 @@ fn missing_files() {
     )]);
     let target = folder.target("p/main.tex");
     let outcome = run(&target);
-    assert!(!outcome.ok && !outcome.in_place);
+    assert!(!outcome.ok);
     assert_eq!(brief(&outcome)[0], ("main.tex".into(), 4, Kind::Error));
     assert_eq!(marked(&outcome.findings[0]), "plot");
     assert!(outcome.findings.iter().any(|finding| finding.line == 5));
@@ -405,7 +530,7 @@ fn stale_files_of_an_earlier_build_are_no_failure() {
     let folder = Folder::with(&[("p/main.tex", text)]);
     let target = folder.target("p/main.tex");
     assert!(run(&target).ok);
-    let aux = target.folder().join("work/main.aux");
+    let aux = folder.path("p/main.aux");
     std::fs::write(&aux, "\\relax\n\\newlabel{a}{{1}{1}{\n").unwrap();
     folder.write("p/main.tex", &text.replace("{A}", "{B}"));
     let outcome = run(&target);
@@ -439,12 +564,11 @@ fn two_documents_with_labels_of_each_other() {
         ("p/two.tex", &document("one", "two")),
         ("p/latexmkrc", "add_cus_dep('tex', 'aux', 0, 'other');\nsub other { if (!($root_filename eq $_[0])) { system(\"latexmk -pdf \\\"$_[0]\\\"\"); } }\n"),
     ]);
-    let before = folder.listing("p");
     for name in ["p/one.tex", "p/two.tex", "p/one.tex"] {
         let outcome = run(&folder.target(name));
         assert!(outcome.ok && outcome.findings.is_empty(), "{name} {outcome:?}");
     }
-    assert_eq!(folder.listing("p"), before);
+    assert!(folder.path("p/one.pdf").is_file() && folder.path("p/two.pdf").is_file());
 }
 
 #[test]
@@ -493,7 +617,7 @@ fn a_running_build_is_cancelled() {
     std::thread::scope(|scope| {
         let running = scope.spawn(|| target.build(&Options::default(), &cancel));
         let begun = Instant::now();
-        while !target.folder().join("work/main.log").exists() && begun.elapsed() < Duration::from_secs(20) {
+        while !folder.path("p/main.log").exists() && begun.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(target.building());
@@ -506,18 +630,6 @@ fn a_running_build_is_cancelled() {
         assert!(asked.elapsed() < Duration::from_secs(2));
         assert!(next.join().unwrap().ok);
     });
-}
-
-#[test]
-fn copies_do_not_replace_each_other() {
-    let folder = Folder::with(&[("p/main.tex", PLAIN), ("cache/main.pdf", "1")]);
-    let (pdf, root, to) = (folder.path("cache/main.pdf"), folder.path("p/main.tex"), folder.path("to"));
-    let first = save_copy_to(&pdf, &root, &to).unwrap();
-    assert_eq!(first, to.join("p-main.pdf"));
-    assert_eq!(save_copy_to(&pdf, &root, &to).unwrap(), first);
-    std::fs::write(&pdf, "2").unwrap();
-    assert_eq!(save_copy_to(&pdf, &root, &to).unwrap(), to.join("p-main 2.pdf"));
-    assert_eq!(std::fs::read(&first).unwrap(), b"1");
 }
 
 #[test]
@@ -642,10 +754,8 @@ fn rc_of_the_paper_opens_no_viewer() {
     folder.write("b/main.tex", PLAIN);
     folder.write("b/other.tex", PLAIN);
     for name in ["a", "b"] {
-        let before = folder.listing(name);
         let root = if name == "a" { "a/p/main.tex" } else { "b/main.tex" };
         assert!(within_a_minute(&folder.target(root)).ok, "{name}");
-        assert_eq!(folder.listing(name), before);
         assert!(!folder.path("marker").exists(), "{name}");
     }
 }
@@ -666,9 +776,6 @@ fn cache_is_never_relative() {
         let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
         let target = paper(&base.join("p/main.tex"));
         assert!(target.folder().is_absolute(), "{:?}", target.folder());
-        if std::env::home_dir().is_none_or(|home| !home.is_absolute()) {
-            assert!(save_copy(&base.join("a.pdf"), &target.root).is_err());
-        }
         return;
     }
     let folder = Folder::with(&[("p/main.tex", PLAIN), ("a.pdf", "1")]);
@@ -719,7 +826,7 @@ fn a_build_that_hangs_is_stopped() {
     let limit = Duration::from_secs(3);
     let outcome = super::run::build_within(&target, &Options::default(), &Cancel::default(), limit).unwrap();
     assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
-    assert!(!outcome.ok && !outcome.in_place && outcome.pdf.is_none() && outcome.log.is_file(), "{outcome:?}");
+    assert!(!outcome.ok && outcome.pdf.is_none() && outcome.log.is_file(), "{outcome:?}");
     assert!(is_gone(group(&folder)));
     assert!(!target.building());
     assert!(!target.stale());
@@ -841,21 +948,6 @@ fn a_label_defined_twice_on_a_line_with_its_reference() {
 }
 
 #[test]
-fn a_copy_that_fails_is_no_trial() {
-    let folder = Folder::with(&[("p/main.tex", PLAIN), ("p/a/b.tex", "b"), ("p/.git/HEAD", "")]);
-    let (cancel, until) = (Cancel::default(), Instant::now() + Duration::from_secs(60));
-    let log = folder.path("log");
-    let copied = |to: &str| super::run::copy_folder(&folder.path("p"), &folder.path(to), &log, &cancel, until).unwrap();
-    assert!(copied("to"));
-    assert_eq!(std::fs::read(folder.path("to/a/b.tex")).unwrap(), b"b");
-    assert!(!folder.path("to/.git").exists());
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
-    std::fs::set_permissions(folder.path("p/a/b.tex"), closed).unwrap();
-    assert!(!copied("again"));
-    assert!(std::fs::read_to_string(&log).unwrap().contains("b.tex"));
-}
-
-#[test]
 fn trial_in_place_reads_the_rc_above() {
     let folder = Folder::with(&[
         ("r/.git/HEAD", ""),
@@ -967,7 +1059,7 @@ fn the_text_of_a_build_is_kept_with_its_synctex() {
     folder.write("paper/main.tex", &format!("%\n{}", String::from_utf8_lossy(&built)));
     assert_eq!(kept.read(&main), Some(built));
     assert!(kept.read(&folder.path("paper/refs.bib")).is_some());
-    assert!(kept.read(&target.folder().join("work/main.aux")).is_some());
+    assert!(kept.read(&folder.path("paper/main.aux")).is_some());
     let edited = std::fs::read(&main).unwrap();
     assert_eq!(run(&target).synctex, Some(synctex.clone()));
     assert_eq!(Kept::of(&synctex).unwrap().read(&main), Some(edited));
@@ -975,19 +1067,6 @@ fn the_text_of_a_build_is_kept_with_its_synctex() {
     let file = std::fs::File::options().write(true).open(&synctex).unwrap();
     file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
     assert!(Kept::of(&synctex).is_none());
-}
-
-#[test]
-fn the_text_of_a_build_in_place_is_kept() {
-    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
-    let target = folder.target("p/main.tex");
-    std::fs::create_dir_all(target.folder()).unwrap();
-    std::fs::write(target.folder().join("main.in-place"), "").unwrap();
-    let outcome = run(&target);
-    assert!(outcome.ok && outcome.in_place, "{outcome:?}");
-    let kept = Kept::of(&outcome.synctex.unwrap()).unwrap();
-    assert_eq!(kept.read(&folder.path("p/main.tex")), Some(PLAIN.as_bytes().to_vec()));
-    assert!(kept.read(&folder.path("p/main.aux")).is_some());
 }
 
 #[test]
@@ -1205,22 +1284,6 @@ fn a_root_named_copy_keeps_its_transcript() {
 }
 
 #[test]
-fn a_copy_that_failed_is_not_made_again() {
-    let folder = Folder::with(&[
-        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{absent}\n\\end{document}\n"),
-        ("p/closed.tex", "x"),
-    ]);
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
-    std::fs::set_permissions(folder.path("p/closed.tex"), closed).unwrap();
-    let target = folder.target("p/main.tex");
-    let transcript = target.folder().join("main.txt");
-    assert!(!run(&target).ok);
-    assert!(std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
-    assert!(!run(&target).ok);
-    assert!(!std::fs::read_to_string(&transcript).unwrap().contains("closed.tex"));
-}
-
-#[test]
 fn a_figure_beside_a_paper_built_in_place_is_a_source() {
     let folder = Folder::with(&[
         ("f/diagram.tex", PLAIN),
@@ -1238,23 +1301,6 @@ fn a_figure_beside_a_paper_built_in_place_is_a_source() {
     bytes.push(b'\n');
     std::fs::write(folder.path("p/diagram.pdf"), bytes).unwrap();
     assert!(target.stale());
-}
-
-#[test]
-fn draft_keeps_the_commands_of_the_paper() {
-    let folder = Folder::with(&[("p/main.tex", PLAIN)]);
-    let marker = folder.path("marker");
-    folder.write(
-        "p/latexmkrc",
-        &format!(
-            "$pdflatex = 'internal mark %O %S';\nsub mark {{ open(my $f, '>', '{}'); print $f \"@_\"; close $f; return system('pdflatex', @_); }}\n",
-            marker.display()
-        ),
-    );
-    let draft = Options { draft: true, ..Options::default() };
-    let outcome = folder.target("p/main.tex").build(&draft, &Cancel::default()).unwrap();
-    assert!(outcome.ok, "{outcome:?}");
-    assert!(std::fs::read_to_string(marker).unwrap().contains("\\PassOptionsToPackage{draft}{graphicx}"));
 }
 
 #[test]
@@ -1517,7 +1563,6 @@ fn papers_the_fast_path_does_not_serve() {
     let a = folder.target("a/main.tex");
     assert!(a.standby(&Options::default()).is_none());
     assert!(run(&a).ok);
-    assert!(a.standby(&Options { draft: true, ..Options::default() }).is_none());
     for root in ["b/main.tex", "c/main.tex", "e/main.tex", "f/main.tex"] {
         let target = folder.target(root);
         assert!(run(&target).ok, "{root}");
@@ -1853,7 +1898,7 @@ fn a_glimpse_reads_no_pipe() {
     let target = folder.target("p/main.tex");
     let exact = run(&target);
     assert!(exact.ok);
-    let log = std::fs::read_to_string(target.folder().join("work").join("main.log")).unwrap();
+    let log = std::fs::read_to_string(folder.path("p/main.log")).unwrap();
     assert!(log.contains("(|echo Piped") && !log.contains("runsystem("), "{log}");
     let standby = ready(&target);
     swap(&folder, "p/main.tex", "Mark1x2", "Zebra");

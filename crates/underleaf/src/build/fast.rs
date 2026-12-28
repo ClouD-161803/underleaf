@@ -3,7 +3,7 @@ use super::run::{self, CPU_SECONDS, OFFLINE, SANDBOX, Stamp, WIDE};
 use super::source::{BRACED, clean, live, live_kept, read, real, uncomment};
 use super::{Cancel, Options, Target};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -37,6 +37,10 @@ const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "globa
 const NAMED: &[&str] = &["currfile.sty", "import.sty", "standalone.sty", "standalone.cls", "subfiles.sty", "subfiles.cls"];
 const UNSAFE: &[char] = &['%', '"', '{', '}', '\\', '#'];
 const NOISE: &[&str] = &["synctex", "fls", "fdb_latexmk", "blg", "log"];
+const AUX: &[&str] = &[
+    "aux", "bbl", "bcf", "brf", "idx", "ilg", "ind", "lof", "lot", "nav", "out", "run.xml", "snm", "thm", "toc",
+    "vrb", "glo", "gls", "acn", "acr", "alg", "ist", "los", "pyg", "mtc", "ptc", "cb", "cb2",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Glimpse {
@@ -302,7 +306,7 @@ fn option(word: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-fn engine_of(transcript: &str, source: &str, work: &Path, path: &OsString) -> Option<Engine> {
+fn engine_of(transcript: &str, source: &str, work: &Path, folder: &Path, path: &OsString) -> Option<Engine> {
     let mut found = None;
     for line in transcript.lines() {
         let Some(command) = line.strip_prefix("Running '").and_then(|rest| rest.strip_suffix('\'')) else { continue };
@@ -313,7 +317,7 @@ fn engine_of(transcript: &str, source: &str, work: &Path, path: &OsString) -> Op
             continue;
         }
         let mut args = Vec::new();
-        let mut inside = false;
+        let mut inside = real(work) == real(folder);
         let mut plain = true;
         for word in options {
             let Some((name, value)) = option(word) else {
@@ -370,12 +374,12 @@ fn reads_of(fls: &str, folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn setup(target: &Target, options: &Options) -> Option<Setup> {
-    if target.figure.is_some() || options.draft || run::building(target) {
+fn setup(target: &Target, _options: &Options) -> Option<Setup> {
+    if target.figure.is_some() || run::building(target) {
         return None;
     }
     let state = run::load(target)?;
-    if !state.outcome.ok || state.outcome.in_place || state.options.draft {
+    if !state.outcome.ok {
         return None;
     }
     let stem = run::stem(target);
@@ -384,12 +388,12 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
         return None;
     }
     let synctex = home.join(format!("{stem}.synctex.gz"));
-    let work = home.join("work");
+    let folder = target.root.parent()?.to_path_buf();
+    let work = if state.outcome.in_place { real(&folder) } else { home.join("work") };
     let fast = home.join("fast").join(&stem);
     if !synctex.is_file() || !work.is_dir() {
         return None;
     }
-    let folder = target.root.parent()?.to_path_buf();
     for name in ["latexmkrc", ".latexmkrc"] {
         if read(&folder.join(name)).is_some_and(|rc| rc.contains("ENV") || rc.contains("ensure_path")) {
             return None;
@@ -403,7 +407,7 @@ fn setup(target: &Target, options: &Options) -> Option<Setup> {
     let saved = fast.join("engine.json");
     let source = target.root.file_name()?.to_string_lossy().into_owned();
     let transcript = read(&home.join(format!("{stem}.txt"))).unwrap_or_default();
-    let engine = match engine_of(&transcript, &source, &work, &path) {
+    let engine = match engine_of(&transcript, &source, &work, &folder, &path) {
         Some(engine) => {
             let engine = Engine { seconds: state.outcome.seconds, ..engine };
             let _ = std::fs::write(&saved, serde_json::to_vec(&engine).ok()?);
@@ -816,24 +820,91 @@ fn skipped(name: &str, folder: &Path) -> bool {
     NOISE.contains(&kind) || kind == "pdf" && folder.join(format!("{stem}.tex")).is_file()
 }
 
-fn copy_tree(from: &Path, to: &Path, top: Option<&Path>, seeds: &mut Vec<Seed>, base: &Path) {
+fn walk_dir(from: &Path, base: &Path, out: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(from) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else { continue };
         let path = entry.path();
         if kind.is_dir() {
-            let _ = std::fs::create_dir_all(to.join(&name));
-            copy_tree(&path, &to.join(&name), None, seeds, base);
-            continue;
+            walk_dir(&path, base, out);
+        } else if kind.is_file()
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            out.insert(rel.to_path_buf());
         }
-        if top.is_some_and(|folder| skipped(&name, folder)) || !kind.is_file() {
-            continue;
+    }
+}
+
+fn aux_files(work: &Path, folder: &Path, stem: &str) -> Vec<PathBuf> {
+    let work = real(work);
+    let real_folder = real(folder);
+    let in_place = work == real_folder;
+    let mut out = BTreeSet::new();
+    if !in_place {
+        let mut all = BTreeSet::new();
+        walk_dir(&work, &work, &mut all);
+        for rel in all {
+            let top = rel.components().count() == 1;
+            let name = rel.file_name().unwrap_or_default().to_string_lossy();
+            if !(top && skipped(&name, folder)) {
+                out.insert(rel);
+            }
         }
-        let stamp = run::stamp(&path);
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if std::fs::write(to.join(&name), &bytes).is_ok() {
-            seeds.push((path.strip_prefix(base).unwrap_or(&path).to_path_buf(), stamp, digest(&bytes)));
+        return out.into_iter().collect();
+    }
+    if let Some(fls) = read(&work.join(format!("{stem}.fls"))) {
+        let mut pwd = work.clone();
+        for line in fls.lines() {
+            if let Some(rest) = line.strip_prefix("PWD ") {
+                pwd = real(Path::new(rest));
+            } else if let Some(rest) = line.strip_prefix("OUTPUT ") {
+                let full = clean(&pwd.join(rest));
+                let Ok(rel) = full.strip_prefix(&work) else { continue };
+                let name = rel.file_name().unwrap_or_default().to_string_lossy();
+                let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let top = rel.components().count() == 1;
+                if rel.starts_with(".git")
+                    || (top && skipped(&name, folder))
+                    || matches!(ext, "tex" | "ltx" | "sty" | "cls" | "bst" | "bib")
+                {
+                    continue;
+                }
+                if full.is_file() {
+                    out.insert(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&work) {
+        let prefix = format!("{stem}.");
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() && name.starts_with("_minted") {
+                walk_dir(&entry.path(), &work, &mut out);
+            } else if kind.is_file()
+                && let Some(ext) = name.strip_prefix(&prefix)
+                && AUX.contains(&ext)
+            {
+                out.insert(PathBuf::from(name));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn copy_seeds(setup: &Setup, to: &Path, seeds: &mut Vec<Seed>) {
+    let work = real(&setup.work);
+    for rel in aux_files(&work, &setup.folder, &setup.stem) {
+        let src = work.join(&rel);
+        let dst = to.join(&rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let stamp = run::stamp(&src);
+        let Ok(bytes) = std::fs::read(&src) else { continue };
+        if std::fs::write(&dst, &bytes).is_ok() {
+            seeds.push((rel, stamp, digest(&bytes)));
         }
     }
 }
@@ -893,7 +964,7 @@ fn shared(path: &Path) -> Option<Option<File>> {
 fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Option<Running> {
     let lock = shared(&setup.lock)?;
     let folder = fresh_folder(&setup.fast)?;
-    copy_tree(&setup.work, &folder, Some(&setup.folder), seeds, &setup.work);
+    copy_seeds(setup, &folder, seeds);
     drop(lock);
     let feed = folder.join("feed");
     std::fs::create_dir(&feed).ok()?;
@@ -1394,9 +1465,9 @@ impl Standby {
         if self.seeds.iter().any(changed) {
             return true;
         }
-        let mut now = Vec::new();
-        count(&self.setup.work, Some(&self.setup.folder), &mut now);
+        let now = aux_files(&self.setup.work, &self.setup.folder, &self.setup.stem);
         now.len() != self.seeds.len()
+            || !now.iter().all(|rel| self.seeds.iter().any(|(known, _, _)| known == rel))
     }
 
     fn others_changed(&self, saved: &[PathBuf]) -> Vec<PathBuf> {
@@ -1461,21 +1532,6 @@ impl Standby {
             last = now;
         }
         parked.as_secs_f32()
-    }
-}
-
-fn count(from: &Path, top: Option<&Path>, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(from) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() {
-            count(&entry.path(), None, out);
-            continue;
-        }
-        if kind.is_file() && !top.is_some_and(|folder| skipped(&name, folder)) {
-            out.push(entry.path());
-        }
     }
 }
 

@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
-    pub draft: bool,
     pub stop_at_first_error: bool,
 }
 
@@ -145,36 +144,6 @@ impl Target {
     pub fn standby_of(&self, options: &Options, texts: &[(PathBuf, String)]) -> Option<Standby> {
         fast::standby(self, options, texts)
     }
-}
-
-pub fn save_copy(pdf: &Path, root: &Path) -> std::io::Result<PathBuf> {
-    let home = source::home().ok_or(std::io::ErrorKind::NotFound)?;
-    save_copy_to(pdf, root, &home.join("Downloads"))
-}
-
-fn save_copy_to(pdf: &Path, root: &Path, folder: &Path) -> std::io::Result<PathBuf> {
-    let root = source::clean(root);
-    let paper = root.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
-    let stem = pdf.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let content = std::fs::read(pdf)?;
-    std::fs::create_dir_all(folder)?;
-    for count in 1.. {
-        let suffix = if count == 1 { String::new() } else { format!(" {count}") };
-        let path = folder.join(format!("{paper}-{stem}{suffix}.pdf"));
-        match std::fs::File::create_new(&path) {
-            Ok(mut file) => {
-                std::io::Write::write_all(&mut file, &content)?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::read(&path).is_ok_and(|old| old == content) {
-                    return Ok(path);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
 }
 
 #[cfg(test)]
