@@ -230,10 +230,11 @@ fn is_letter(name: &str) -> bool {
 
 fn letter(source: &Source, start: usize) -> Option<usize> {
     let bytes = source.bytes;
+    let skip_empty = |end: usize| end + if bytes[end..].starts_with(b"{}") { 2 } else { 0 };
     let (name, after) = read_command_name(bytes, start);
     let base = if name.starts_with(|c: char| c.is_ascii_alphabetic()) { lexer::skip_ws(bytes, after) } else { after };
     if is_letter(name) {
-        return Some(base);
+        return Some(skip_empty(base));
     }
     if !takes_accent(name) {
         return None;
@@ -242,7 +243,7 @@ fn letter(source: &Source, start: usize) -> Option<usize> {
         b'{' => group(source, base, b'{', b'}').filter(|end| *end > base + 2),
         b'\\' => {
             let (name, end) = read_command_name(bytes, base);
-            is_letter(name).then(|| lexer::skip_ws(bytes, end))
+            is_letter(name).then(|| skip_empty(lexer::skip_ws(bytes, end)))
         }
         _ => source.text[base..].chars().next().filter(|c| c.is_alphabetic()).map(|c| base + c.len_utf8()),
     }

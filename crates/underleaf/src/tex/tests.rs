@@ -1204,6 +1204,7 @@ fn accents_and_decimals_do_not_split_a_word() {
         ("Poincar\\'e and Schr\\\"odinger measured 3.14 and 1,000.\n", 7),
         ("Erd\\H{o}s, Stra\\ss e, {\\'E}tude, na\\\"{\\i}ve, G{\\\"o}del, \\AA ngstr\\\"om, tra\\-jectory\n", 7),
         ("\\'Etude \\o re \\c{c}a\n", 3),
+        ("M\\o{}ller, na\\\"\\i{}ve\n", 2),
         ("In 2020, 3 tides.\n", 4),
     ];
     for (text, words) in cases {
