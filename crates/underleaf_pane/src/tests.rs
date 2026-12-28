@@ -2067,6 +2067,86 @@ async fn focusing_the_pdf_after_a_rebuild_keeps_the_editor_cursor(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn unfocused_tex_editor_draws_cursor_when_pdf_is_focused(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+
+    let left_pane = workspace.read_with(cx, |workspace, _| workspace.pane_for(&editor).unwrap());
+    let intro = folder.root().with_file_name("sections/introduction.tex");
+
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    rest(cx);
+    // Navigate to Introduction on page 1 so PDF->editor follow opens sections/introduction.tex unfocused.
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("Ocean tides are the most regular");
+    cx.simulate_keystrokes("enter");
+    wait(cx, |cx| {
+        left_pane.read_with(cx, |pane, cx| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<Editor>())
+                .and_then(|ed| crate::file_path(ed.read(cx), cx))
+                == Some(intro.clone())
+        })
+    })
+    .await;
+
+    let intro_editor = left_pane.read_with(cx, |pane, _| {
+        pane.active_item().unwrap().downcast::<Editor>().unwrap()
+    });
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+    assert!(cx.update(|window, cx| !intro_editor.focus_handle(cx).is_focused(window)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let cursor_px = intro_editor.read_with(cx, |ed, cx| ed.pixel_position_of_cursor(cx));
+    assert!(
+        cursor_px.is_some(),
+        "unfocused .tex editor should draw its cursor while Always show both cursors is on"
+    );
+
+    // Turning Always show both cursors off hides the unfocused cursor in workspace editors too.
+    cx.dispatch_action(ToggleFollow);
+    rest(cx);
+    let obs = folder.root().with_file_name("sections/observations.tex");
+    let obs_editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            let project_path = workspace
+                .project()
+                .read(cx)
+                .find_project_path(&obs, cx)
+                .unwrap();
+            workspace.open_path_preview(
+                project_path,
+                Some(left_pane.downgrade()),
+                false,
+                true,
+                true,
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| !obs_editor.focus_handle(cx).is_focused(window)));
+    assert!(
+        obs_editor
+            .read_with(cx, |ed, cx| ed.pixel_position_of_cursor(cx))
+            .is_none(),
+        "unfocused .tex editor should not draw its cursor while Always show both cursors is off"
+    );
+    cx.dispatch_action(ToggleFollow);
+    rest(cx);
+}
+
+#[gpui::test]
 async fn the_status_bar_shows_word_count_and_appendix_split(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let project = real_project(&folder, cx).await;
