@@ -5,6 +5,7 @@ mod paper;
 mod pdf_view;
 mod pdf_window;
 mod persistence;
+mod spelling;
 mod switches;
 #[cfg(test)]
 mod tests;
@@ -82,6 +83,7 @@ const FIND: &str = "UnderleafFind > Editor";
 pub fn init(cx: &mut App) {
     shield::install(|info| log::error!("{info}"));
     register_serializable_item::<PdfView>(cx);
+    spelling::init(cx);
     cx.observe_new(watch_workspace).detach();
     cx.observe_new(watch_cursor).detach();
     cx.observe_keystrokes(watch_saves).detach();
