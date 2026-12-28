@@ -116,10 +116,11 @@ impl Paper<'_> {
     /// the adjective of an adverb, e.g. `partial` for `partialy`.
     fn commoner(&self, word: &str) -> Option<&str> {
         let plural = |one: &str, two: &str| one.strip_suffix('s') == Some(two);
+        let (most, letters) = (self.count(word), length(word));
         let near = self.counts.iter().filter(|(other, count)| {
-            **count > self.count(word)
+            **count > most
                 && length(other) > 4
-                && length(other).abs_diff(length(word)) <= 1
+                && length(other).abs_diff(letters) <= 1
                 && !plural(other, word)
                 && !plural(word, other)
                 && word.strip_suffix('y') != Some(other)
