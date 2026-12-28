@@ -11,8 +11,8 @@ use util::ResultExt as _;
 use workspace::{Workspace, item::Item as _};
 
 use crate::{
-    OpenPdf, ToggleWindow, count_words, dock, open_log, open_pdf, pdf_view::PdfView, save_copy,
-    toggle_draft, toggle_stop_at_first_error, whole_paper,
+    OpenPdf, ToggleWindow, dock, open_log, open_pdf, pdf_view::PdfView,
+    toggle_stop_at_first_error, whole_paper,
 };
 
 struct Detached {
@@ -243,10 +243,7 @@ impl Render for PdfWindow {
             .text_color(cx.theme().colors().text)
             .on_action(self.relay(crate::toggle_window))
             .on_action(self.relay(open_log))
-            .on_action(self.relay(save_copy))
-            .on_action(self.relay(count_words))
             .on_action(self.relay(whole_paper))
-            .on_action(self.relay(toggle_draft))
             .on_action(self.relay(toggle_stop_at_first_error))
             .child(self.view.clone())
     }

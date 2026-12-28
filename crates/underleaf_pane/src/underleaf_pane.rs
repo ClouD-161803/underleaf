@@ -9,6 +9,7 @@ mod switches;
 #[cfg(test)]
 mod tests;
 mod text;
+mod word_count;
 
 use std::{
     any::Any,
@@ -19,7 +20,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use editor::{
     AnchorRangeExt as _, Editor, EditorEvent, MultiBufferOffsetUtf16, SelectMode,
-    SelectionEffects, ToPoint as _,
+    SelectionEffects, ToPoint as _, scroll::Autoscroll,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _, KeyBinding,
@@ -43,9 +44,10 @@ use workspace::{
 
 use crate::{
     motion::Motion,
-    paper::{Paper, Trace, is_source},
+    paper::{Paper, Trace, follows, is_source},
     pdf_view::PdfView,
     pdf_window::{reveal, shown_view},
+    word_count::WordCountStatus,
 };
 
 actions!(
@@ -57,13 +59,10 @@ actions!(
         FitText,
         FitPage,
         ToggleDarkMode,
-        ToggleDraftMode,
         ToggleFollow,
         ToggleStopAtFirstError,
         ToggleWindow,
         OpenLog,
-        SaveCopy,
-        CountWords,
         ShowPaper,
         Find,
         AcceptFind,
@@ -166,7 +165,6 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("enter", Jump, Some(PDF)),
         KeyBinding::new("cmd-r", Recompile, Some(PDF)),
         KeyBinding::new("cmd-s", Recompile, Some(PDF)),
-        KeyBinding::new("cmd-shift-s", SaveCopy, Some(PDF)),
         KeyBinding::new("g l", OpenLog, Some(PDF)),
         KeyBinding::new("/", Find, Some(PDF)),
         KeyBinding::new("cmd-f", Find, Some(PDF)),
@@ -197,12 +195,23 @@ fn watch_workspace(
     workspace.register_action(jump);
     workspace.register_action(recompile);
     workspace.register_action(open_log);
-    workspace.register_action(save_copy);
-    workspace.register_action(count_words);
     workspace.register_action(whole_paper);
-    workspace.register_action(toggle_draft);
     workspace.register_action(toggle_stop_at_first_error);
     workspace.register_action(toggle_window);
+    let weak = cx.weak_entity();
+    window.defer(cx, move |window, cx| {
+        let Some(workspace) = weak.upgrade() else {
+            return;
+        };
+        let (status_bar, project) = {
+            let workspace = workspace.read(cx);
+            (workspace.status_bar().clone(), workspace.project().clone())
+        };
+        let status = cx.new(|cx| WordCountStatus::new(weak, project, cx));
+        status_bar.update(cx, |bar, cx| {
+            bar.add_left_item(status, window, cx);
+        });
+    });
     let id = cx.entity_id();
     cx.on_release(move |_, cx| {
         pdf_window::close(id, cx);
@@ -277,6 +286,16 @@ fn watch_cursor(_: &mut Editor, window: Option<&mut Window>, cx: &mut Context<Ed
                         let saved = [path.clone()];
                         paper.update(cx, |paper, cx| paper.build_saved(&saved, cx));
                         count_fixes(path.clone(), view.downgrade(), cx);
+                        if let Some(workspace) = &workspace {
+                            let status = workspace
+                                .read(cx)
+                                .status_bar()
+                                .read(cx)
+                                .item_of_type::<WordCountStatus>();
+                            if let Some(status) = status {
+                                status.update(cx, |status, cx| status.refresh(root.clone(), cx));
+                            }
+                        }
                     }
                 }
                 if changed {
@@ -559,6 +578,7 @@ fn follow_active_paper(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    sync_unfocused_cursors(workspace, cx);
     let Some(path) = active_tex(workspace, cx) else {
         return;
     };
@@ -599,16 +619,40 @@ fn show_paper(
     if let Some(view) = same {
         return view.clone();
     }
+    let root = target.root.clone();
     let paper = Paper::open(target, cx);
     if let Some(view) = views.first() {
         view.update(cx, |view, cx| view.set_paper(paper, window, cx));
+        refresh_word_count(workspace, root, cx);
+        sync_unfocused_cursors(workspace, cx);
         return view.clone();
     }
     let weak = cx.weak_entity();
     let project = workspace.project().downgrade();
     let view = cx.new(|cx| PdfView::new(paper, None, project, weak, window, cx));
     dock(workspace, &view, window, cx);
+    refresh_word_count(workspace, root, cx);
+    sync_unfocused_cursors(workspace, cx);
     view
+}
+
+pub(crate) fn refresh_word_count(workspace: &Workspace, root: PathBuf, cx: &mut App) {
+    if let Some(status) = workspace.status_bar().read(cx).item_of_type::<WordCountStatus>() {
+        status.update(cx, |status, cx| status.refresh(root, cx));
+    }
+}
+
+pub(crate) fn sync_unfocused_cursors(workspace: &Workspace, cx: &mut App) {
+    let show = follows(cx) && shown_view(workspace, cx).is_some();
+    let editors: Vec<_> = workspace
+        .items_of_type::<Editor>(cx)
+        .filter(|editor| tex_path(editor.read(cx), cx).is_some())
+        .collect();
+    for editor in editors {
+        editor.update(cx, |editor, cx| {
+            editor.set_show_cursor_when_unfocused(show, cx);
+        });
+    }
 }
 
 fn dock(
@@ -818,15 +862,6 @@ fn toggle_window(
     pdf_window::toggle(workspace, window, cx);
 }
 
-fn toggle_draft(
-    workspace: &mut Workspace,
-    _: &ToggleDraftMode,
-    _: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    change_options(workspace, |options| options.draft = !options.draft, cx);
-}
-
 fn toggle_stop_at_first_error(
     workspace: &mut Workspace,
     _: &ToggleStopAtFirstError,
@@ -863,65 +898,6 @@ fn to_front(workspace: &Workspace, window: &mut Window, cx: &App) {
     if apart {
         window.activate_window();
     }
-}
-
-fn save_copy(
-    workspace: &mut Workspace,
-    _: &SaveCopy,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    to_front(workspace, window, cx);
-    let shown = shown_paper(workspace, cx).and_then(|paper| {
-        let paper = paper.read(cx);
-        let pdf = paper.outcome()?.pdf.clone()?;
-        Some((pdf, paper.root().to_path_buf()))
-    });
-    let Some((pdf, root)) = shown else {
-        tell(workspace, text::COPY_NO_PDF.into(), cx);
-        return;
-    };
-    let copy = guarded(cx, move || Some(build::save_copy(&pdf, &root)));
-    cx.spawn(async move |workspace, cx| {
-        let message = match copy.await {
-            Some(Ok(path)) => {
-                text::saved(&path.file_name().unwrap_or_default().to_string_lossy())
-            }
-            Some(Err(error)) => text::copy_failed(&error),
-            None => return Ok(()),
-        };
-        workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
-    })
-    .detach_and_log_err(cx);
-}
-
-fn count_words(
-    workspace: &mut Workspace,
-    _: &CountWords,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    to_front(workspace, window, cx);
-    let shown = shown_target(workspace, cx).map(|shown| shown.root);
-    let Some(path) = shown.clone().or_else(|| source_or_folder(workspace, cx)) else {
-        tell(workspace, text::NO_ROOT.into(), cx);
-        return;
-    };
-    let count = guarded(cx, move || {
-        let root = match shown {
-            Some(root) => root,
-            None => build::find_root(&path, None)?,
-        };
-        tex::count_words(&root).log_err()
-    });
-    cx.spawn(async move |workspace, cx| {
-        let message = match count.await {
-            Some(count) => text::words(&count),
-            None => text::NO_ROOT.into(),
-        };
-        workspace.update(cx, |workspace, cx| tell(workspace, message, cx))
-    })
-    .detach_and_log_err(cx);
 }
 
 fn open_log(
@@ -1015,6 +991,108 @@ fn open_in(
             .await?
             .downcast::<Editor>()
             .context("the file is not open in an editor")
+    })
+}
+
+fn follow_origin(
+    workspace: &mut Workspace,
+    view: &Entity<PdfView>,
+    jump: Trace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Result<()>> {
+    let path = jump.origin.path.clone();
+    let pane = pane_with(workspace, &path, cx)
+        .or_else(|| {
+            workspace
+                .find_pane_in_direction(SplitDirection::Left, cx)
+                .filter(|_| workspace.pane_for(view).as_ref() == Some(workspace.active_pane()))
+        })
+        .or_else(|| {
+            let active = workspace.active_pane().clone();
+            (Some(&active) != workspace.pane_for(view).as_ref()).then_some(active)
+        });
+    let Some(pane) = pane else {
+        return Task::ready(Ok(()));
+    };
+    let same_window = workspace.pane_for(view).is_some();
+    let pdf_focus = view.focus_handle(cx);
+    let active_editor = pane
+        .read(cx)
+        .active_item()
+        .and_then(|item| item.downcast::<Editor>())
+        .filter(|editor| file_path(editor.read(cx), cx).as_deref() == Some(path.as_path()));
+    let project_path = active_editor.is_none().then(|| {
+        Workspace::project_path_for_path(workspace.project().clone(), &path, false, cx)
+    });
+    let view = view.downgrade();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let editor = match active_editor {
+            Some(editor) => editor,
+            None => {
+                let (_worktree, project_path) = project_path.unwrap().await?;
+                let editor = workspace.update_in(cx, |workspace, window, cx| {
+                    if !follows(cx) {
+                        return None;
+                    }
+                    if same_window && !pdf_focus.is_focused(window) {
+                        return None;
+                    }
+                    Some(workspace.open_path_preview(
+                        project_path,
+                        Some(pane.downgrade()),
+                        false,
+                        true,
+                        true,
+                        window,
+                        cx,
+                    ))
+                })?;
+                let Some(editor) = editor else {
+                    return Ok(());
+                };
+                editor
+                    .await?
+                    .downcast::<Editor>()
+                    .context("the file is not open in an editor")?
+            }
+        };
+        let text = editor.read_with(cx, |editor, cx| editor.text(cx));
+        let known = jump.origin.position;
+        let position = cx
+            .update(|_, cx| guarded(cx, move || Some(jump.follow(&text))))?
+            .await
+            .unwrap_or(known);
+        editor.update_in(cx, |editor, window, cx| {
+            if !follows(cx) {
+                return;
+            }
+            if same_window && !pdf_focus.is_focused(window) {
+                return;
+            }
+            let point = editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .clip_point(Point::new(position.line, position.column), Bias::Left);
+            let position = Position {
+                line: point.row,
+                column: point.column,
+            };
+            view.update(cx, |view, _| view.sent(path, position)).ok();
+            editor.set_show_cursor_when_unfocused(true, cx);
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::fit())
+                    .nav_history(false)
+                    .unfold(),
+                window,
+                cx,
+                |selections| selections.select_ranges([point..point]),
+            );
+            if same_window && !pdf_focus.is_focused(window) {
+                window.focus(&pdf_focus, cx);
+            }
+        })
     })
 }
 

@@ -311,6 +311,34 @@ fn a_page_is_drawn_in_the_pane() {
     save(&shot, "light.png");
     assert!(share(&shot, |channel| channel > 250) > 0.5);
     assert!(share(&shot, |channel| channel < 90) > 0.005);
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.fit_page(&FitPage, window, cx)
+        })
+    })
+    .unwrap();
+    let shot = settle(&mut cx);
+    save(&shot, "fit-page-light.png");
+    let page_rect = cx
+        .update(|cx| window.read_with(cx, |view, _| view.viewport().page_rect(0).unwrap()))
+        .unwrap();
+    assert!((page_rect.x0 - 12.0).abs() < 1.0 && (page_rect.x1 - (700.0 - 12.0)).abs() < 1.0, "{page_rect:?}");
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx)
+        })
+    })
+    .unwrap();
+    let shot = settle(&mut cx);
+    save(&shot, "fit-page-dark.png");
+    cx.update(|cx| {
+        window.update(cx, |view, window, cx| {
+            view.toggle_dark(&ToggleDarkMode, window, cx);
+            view.fit_text(&FitText, window, cx);
+        })
+    })
+    .unwrap();
+    let _ = settle(&mut cx);
     let drawn = |cx: &mut HeadlessAppContext| {
         cx.update(|cx| window.read_with(cx, |view, _| view.drawn_pages()))
             .unwrap()
@@ -875,6 +903,11 @@ async fn the_pdf_follows_the_cursor_until_it_is_switched_off(cx: &mut TestAppCon
     move_to(0, cx);
     rest(cx);
     assert_eq!(letter(cx).as_deref(), Some("p"));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    cx.dispatch_action(ToggleFollow);
+    rest(cx);
 }
 
 #[gpui::test]
@@ -1306,7 +1339,7 @@ async fn a_fit_follows_the_window_until_a_zoom(cx: &mut TestAppContext) {
     });
     cx.dispatch_action(FitPage);
     let page = view.read_with(cx, |view, _| view.viewport().page_rect(0).unwrap());
-    assert!(page.y1 - page.y0 <= 700.0 && page.x1 - page.x0 <= 900.0);
+    assert!((page.x0 - 12.0).abs() < 1.0 && (page.x1 - (900.0 - 12.0)).abs() < 1.0, "{page:?}");
     cx.dispatch_action(FitText);
     assert!((scale(cx) - last).abs() < 0.001);
     cx.simulate_event(PinchEvent {
@@ -1907,11 +1940,9 @@ async fn the_lines_of_a_coauthor_are_marked_after_a_pull(cx: &mut TestAppContext
 #[gpui::test]
 async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
     let (_, workspace, cx) = open_folder(serde_json::json!({"a.txt": "one"}), cx).await;
-    let actions: [Box<dyn gpui::Action>; 4] = [
+    let actions: [Box<dyn gpui::Action>; 2] = [
         Box::new(crate::OpenPdf),
-        Box::new(crate::SaveCopy),
         Box::new(crate::OpenLog),
-        Box::new(crate::CountWords),
     ];
     workspace.update_in(cx, |workspace, window, cx| {
         window.focus(&workspace.active_pane().focus_handle(cx), cx)
@@ -1930,7 +1961,7 @@ async fn an_action_without_a_paper_tells_why(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn draft_mode_is_kept_for_the_paper(cx: &mut TestAppContext) {
+async fn stop_at_first_error_is_kept_for_the_paper(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let _project = real_project(&folder, cx).await;
     let open = |cx: &mut TestAppContext| {
@@ -1938,20 +1969,147 @@ async fn draft_mode_is_kept_for_the_paper(cx: &mut TestAppContext) {
     };
     let paper = open(cx);
     paper.update(cx, |paper, cx| {
-        paper.change_options(|options| options.draft = true, cx)
+        paper.change_options(|options| options.stop_at_first_error = true, cx)
     });
     drop(paper);
     let start = Instant::now();
     loop {
         cx.run_until_parked();
         let paper = open(cx);
-        if paper.read_with(cx, |paper, _| paper.options().draft) {
+        if paper.read_with(cx, |paper, _| paper.options().stop_at_first_error) {
             break;
         }
         drop(paper);
         assert!(start.elapsed() < PATIENCE);
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[gpui::test]
+async fn the_editor_follows_the_pdf_cursor_without_losing_focus(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let head = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head()
+        })
+    };
+    let start_head = head(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    rest(cx);
+    assert_eq!(head(cx), start_head);
+    cx.simulate_keystrokes("j j");
+    wait(cx, |cx| head(cx) != start_head).await;
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+    let moved_head = head(cx);
+    cx.dispatch_action(ToggleFollow);
+    cx.simulate_keystrokes("j j");
+    rest(cx);
+    assert_eq!(head(cx), moved_head);
+    cx.dispatch_action(ToggleFollow);
+    rest(cx);
+}
+
+#[gpui::test]
+async fn focusing_the_pdf_after_a_rebuild_keeps_the_editor_cursor(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (view, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let head = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head()
+        })
+    };
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&editor, true, true, window, cx);
+    });
+    go_to(&editor, 0, cx);
+    rest(cx);
+    assert_eq!(head(cx), Point::new(0, 0));
+
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    std::fs::write(&root, text.replace("Ocean Tides", "Ocean Waves")).unwrap();
+    rebuilt(&paper, cx).await;
+    assert_eq!(head(cx), Point::new(0, 0));
+
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+    });
+    rest(cx);
+    assert_eq!(head(cx), Point::new(0, 0));
+
+    let left_pane = workspace.read_with(cx, |workspace, _| workspace.pane_for(&editor).unwrap());
+    let left_state = |cx: &mut VisualTestContext| {
+        let active = left_pane.read_with(cx, |pane, _| {
+            pane.active_item().and_then(|item| item.downcast::<Editor>())
+        })?;
+        let path = active.read_with(cx, |ed, cx| crate::file_path(ed, cx))?;
+        let cursor = active.update(cx, |ed, cx| {
+            let snapshot = ed.display_snapshot(cx);
+            ed.selections.newest::<Point>(&snapshot).head()
+        });
+        Some((path, cursor))
+    };
+    let before_move = left_state(cx);
+    cx.simulate_keystrokes("j j");
+    wait(cx, |cx| left_state(cx) != before_move).await;
+    assert!(cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+}
+
+#[gpui::test]
+async fn the_status_bar_shows_word_count_and_appendix_split(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let project = real_project(&folder, cx).await;
+    let (workspace, editor, cx) = open_source(project, &folder.root(), cx).await;
+    let (_, paper) = jump_in_the_first_build(&workspace, &editor, cx);
+    end_of_build(&paper, cx).await;
+    let status = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .status_bar()
+                .read(cx)
+                .item_of_type::<crate::word_count::WordCountStatus>()
+                .and_then(|status| status.read(cx).text().map(str::to_string))
+        })
+    };
+    wait(cx, |cx| status(cx).as_deref() == Some("2018 words")).await;
+
+    let root = folder.root();
+    let text = std::fs::read_to_string(&root).unwrap();
+    let updated = text.replace("\\end{document}", "\\appendix\n\\section{Extra}\nAlpha beta gamma.\n\\end{document}");
+    std::fs::write(&root, updated).unwrap();
+    rebuilt(&paper, cx).await;
+    wait(cx, |cx| status(cx).as_deref() == Some("2018 words (body) + 4 words (appendix)")).await;
+}
+
+#[test]
+fn failed_recompile_tooltip_teaches_log_shortcut() {
+    assert_eq!(
+        crate::text::failed_tooltip(0, Some("main.log")),
+        ("Build failed".into(), "Press g l in the PDF to open main.log".into()),
+    );
+    assert_eq!(
+        crate::text::failed_tooltip(1, Some("paper.log")),
+        ("Build failed (1 error)".into(), "Press g l in the PDF to open paper.log".into()),
+    );
+    assert_eq!(
+        crate::text::failed_tooltip(3, Some("main.blg")),
+        ("Build failed (3 errors)".into(), "Press g l in the PDF to open main.blg".into()),
+    );
+    assert_eq!(
+        crate::text::failed_tooltip(2, None),
+        ("Build failed (2 errors)".into(), "Press g l in the PDF to open the log".into()),
+    );
 }
 
 #[gpui::test]

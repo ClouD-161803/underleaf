@@ -235,7 +235,6 @@ pub struct Paper {
     dark: Option<bool>,
     switches: Vec<Switch>,
     started: Option<SystemTime>,
-    told_in_place: bool,
     revision: usize,
     cancel: Cancel,
     work: Option<Task<()>>,
@@ -366,7 +365,6 @@ impl Paper {
             dark,
             switches,
             started: None,
-            told_in_place: false,
             revision: 0,
             cancel: Cancel::default(),
             work: Some(work),
@@ -408,11 +406,7 @@ impl Paper {
         let Some(outcome) = &self.outcome else {
             return;
         };
-        let findings = if outcome.in_place {
-            Vec::new()
-        } else {
-            outcome.findings.clone()
-        };
+        let findings = outcome.findings.clone();
         self.publish(&findings, cx);
     }
 
@@ -1035,10 +1029,6 @@ impl Paper {
         } else {
             BuildState::Failed
         };
-        if outcome.in_place && !self.told_in_place {
-            self.told_in_place = true;
-            cx.emit(PaperEvent::Message(text::IN_PLACE.into()));
-        }
         self.outcome = Some(outcome);
         self.keyed = None;
         self.publish_findings(cx);
