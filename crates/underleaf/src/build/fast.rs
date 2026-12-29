@@ -63,7 +63,8 @@ type Pages = HashMap<PathBuf, Vec<u32>>;
 struct Setup {
     folder: PathBuf,
     root: PathBuf,
-    work: PathBuf,
+    seed_root: PathBuf,
+    seed_dir: PathBuf,
     fast: PathBuf,
     stem: String,
     program: PathBuf,
@@ -74,7 +75,6 @@ struct Setup {
     named: bool,
     patience: Duration,
     reads: Vec<PathBuf>,
-    lock: PathBuf,
 }
 
 #[derive(Clone)]
@@ -380,8 +380,23 @@ fn reads_of(fls: &str, folder: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn seed_root(home: &Path, stem: &str) -> PathBuf {
+    home.join("seed").join(stem)
+}
+
+fn current_seed(seed_root: &Path) -> Option<PathBuf> {
+    let name = std::fs::read_to_string(seed_root.join("current")).ok()?;
+    let number: u64 = name.trim().parse().ok()?;
+    let dir = seed_root.join(number.to_string());
+    dir.is_dir().then_some(dir)
+}
+
+fn read_manifest(dir: &Path) -> Option<Vec<Seed>> {
+    serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()
+}
+
 fn setup(target: &Target, _options: &Options) -> Option<Setup> {
-    if target.figure.is_some() || run::building(target) {
+    if target.figure.is_some() {
         return None;
     }
     let state = run::load(target)?;
@@ -395,9 +410,11 @@ fn setup(target: &Target, _options: &Options) -> Option<Setup> {
     }
     let synctex = home.join(format!("{stem}.synctex.gz"));
     let folder = target.root.parent()?.to_path_buf();
-    let work = if state.outcome.in_place { real(&folder) } else { home.join("work") };
+    let seed_root = seed_root(&home, &stem);
+    let seed_gen = current_seed(&seed_root)?;
+    let seed_dir = seed_gen.join("files");
     let fast = home.join("fast").join(&stem);
-    if !synctex.is_file() || !work.is_dir() {
+    if !synctex.is_file() || !seed_dir.is_dir() {
         return None;
     }
     for name in ["latexmkrc", ".latexmkrc"] {
@@ -405,30 +422,12 @@ fn setup(target: &Target, _options: &Options) -> Option<Setup> {
             return None;
         }
     }
-    let reads: Vec<PathBuf> = reads_of(&read(&work.join(format!("{stem}.fls")))?, &folder).iter().map(|path| real(path)).collect();
+    let reads: Vec<PathBuf> = reads_of(&read(&seed_gen.join("fls"))?, &folder).iter().map(|path| real(path)).collect();
     let named = reads.iter().any(|path| path.file_name().is_some_and(|name| NAMED.iter().any(|named| name == *named)));
     let latexmk = run::find_latexmk()?;
     let path = run::search_path(&latexmk);
     std::fs::create_dir_all(&fast).ok()?;
-    let saved = fast.join("engine.json");
-    let source = target.root.file_name()?.to_string_lossy().into_owned();
-    let transcript = read(&home.join(format!("{stem}.txt"))).unwrap_or_default();
-    let engine = match engine_of(&transcript, &source, &work, &folder, &path) {
-        Some(engine) => {
-            let engine = Engine { seconds: state.outcome.seconds, ..engine };
-            let _ = std::fs::write(&saved, serde_json::to_vec(&engine).ok()?);
-            engine
-        }
-        None if transcript.contains("All targets") && transcript.contains("up-to-date") => {
-            let kept = std::fs::read(&saved).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-            let log = || engine_of_log(&read(&work.join(format!("{stem}.log")))?, &path);
-            kept.or_else(log)?
-        }
-        None => {
-            let _ = std::fs::remove_file(&saved);
-            return None;
-        }
-    };
+    let engine: Engine = serde_json::from_slice(&std::fs::read(seed_gen.join("engine.json")).ok()?).ok()?;
     let seconds = engine.seconds.max(state.outcome.seconds);
     let mut args = engine.args;
     if !confined() {
@@ -438,11 +437,12 @@ fn setup(target: &Target, _options: &Options) -> Option<Setup> {
         args.retain(|arg| !arg.contains("shell"));
         args.push("-no-shell-escape".into());
     }
-    let frozen = std::fs::read_dir(&work).ok()?.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("_minted"));
+    let frozen = std::fs::read_dir(&seed_dir).ok()?.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("_minted"));
     Some(Setup {
         folder,
         root: target.root.clone(),
-        work,
+        seed_root,
+        seed_dir,
         fast,
         stem,
         program: engine.program,
@@ -453,7 +453,6 @@ fn setup(target: &Target, _options: &Options) -> Option<Setup> {
         named,
         patience: Duration::from_secs_f32((2.0 * seconds).max(3.0)).min(LIMIT),
         reads,
-        lock: home.join("lock"),
     })
 }
 
@@ -828,7 +827,7 @@ fn pages_of(synctex: &Path) -> Pages {
     out
 }
 
-type Seed = (PathBuf, Stamp, u64);
+type Seed = (PathBuf, u64);
 
 fn digest(bytes: &[u8]) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
@@ -917,18 +916,104 @@ fn aux_files(work: &Path, folder: &Path, stem: &str) -> Vec<PathBuf> {
     out.into_iter().collect()
 }
 
+pub(super) fn snapshot(
+    target: &Target,
+    work: &Path,
+    folder: &Path,
+    home: &Path,
+    stem: &str,
+    seconds: f32,
+    old_seconds: f32,
+    latexmk: &Path,
+) {
+    let seed_root = seed_root(home, stem);
+    if std::fs::create_dir_all(&seed_root).is_err() {
+        return;
+    }
+    let prev = current_seed(&seed_root);
+    let numbers: Vec<u64> = std::fs::read_dir(&seed_root).ok().into_iter().flatten().flatten().filter_map(|entry| number(&entry)).collect();
+    let mut next = numbers.iter().max().map_or(1, |max| max + 1);
+    let dir = loop {
+        let candidate = seed_root.join(next.to_string());
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => next += 1,
+            Err(_) => return,
+        }
+    };
+    let files_dir = dir.join("files");
+    if std::fs::create_dir(&files_dir).is_err() {
+        return;
+    }
+    let work_real = real(work);
+    let mut manifest = Vec::new();
+    for rel in aux_files(&work_real, folder, stem) {
+        let src = work_real.join(&rel);
+        let dst = files_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = std::fs::read(&src) else { continue };
+        if std::fs::write(&dst, &bytes).is_ok() {
+            manifest.push((rel, digest(&bytes)));
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(&manifest) {
+        let _ = std::fs::write(dir.join("manifest.json"), bytes);
+    }
+    let _ = std::fs::copy(work_real.join(format!("{stem}.fls")), dir.join("fls"));
+    let path = run::search_path(latexmk);
+    let source = target.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let transcript = read(&home.join(format!("{stem}.txt"))).unwrap_or_default();
+    let engine = match engine_of(&transcript, &source, work, folder, &path) {
+        Some(engine) => Some(Engine { seconds, ..engine }),
+        None if transcript.contains("All targets") && transcript.contains("up-to-date") => {
+            let kept = prev.as_ref().and_then(|dir| std::fs::read(dir.join("engine.json")).ok()).and_then(|bytes| serde_json::from_slice::<Engine>(&bytes).ok());
+            kept.map(|engine| Engine { seconds: engine.seconds.max(old_seconds).max(seconds), ..engine })
+                .or_else(|| engine_of_log(&read(&work_real.join(format!("{stem}.log")))?, &path).map(|engine| Engine { seconds: old_seconds.max(seconds), ..engine }))
+        }
+        None => None,
+    };
+    if let Some(engine) = engine
+        && let Ok(bytes) = serde_json::to_vec(&engine)
+    {
+        let _ = std::fs::write(dir.join("engine.json"), bytes);
+    }
+    let part = seed_root.join("current.part");
+    if std::fs::write(&part, next.to_string()).is_ok() {
+        let _ = std::fs::rename(&part, seed_root.join("current"));
+    }
+    for old in numbers.iter().filter(|old| **old + KEEP < next) {
+        let _ = std::fs::remove_dir_all(seed_root.join(old.to_string()));
+    }
+}
+
+pub(super) fn restore_seeds(home: &Path, stem: &str, work: &Path) {
+    let Some(seed_gen) = current_seed(&seed_root(home, stem)) else { return };
+    let files_dir = seed_gen.join("files");
+    let mut files = BTreeSet::new();
+    walk_dir(&files_dir, &files_dir, &mut files);
+    for rel in files {
+        let dst = work.join(&rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(files_dir.join(&rel), &dst);
+    }
+}
+
 fn copy_seeds(setup: &Setup, to: &Path, seeds: &mut Vec<Seed>) {
-    let work = real(&setup.work);
-    for rel in aux_files(&work, &setup.folder, &setup.stem) {
-        let src = work.join(&rel);
+    let mut files = BTreeSet::new();
+    walk_dir(&setup.seed_dir, &setup.seed_dir, &mut files);
+    for rel in files {
+        let src = setup.seed_dir.join(&rel);
         let dst = to.join(&rel);
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let stamp = run::stamp(&src);
         let Ok(bytes) = std::fs::read(&src) else { continue };
         if std::fs::write(&dst, &bytes).is_ok() {
-            seeds.push((rel, stamp, digest(&bytes)));
+            seeds.push((rel, digest(&bytes)));
         }
     }
 }
@@ -979,17 +1064,9 @@ pub(super) fn confined() -> bool {
     })
 }
 
-fn shared(path: &Path) -> Option<Option<File>> {
-    let Ok(file) = File::open(path) else { return Some(None) };
-    file.try_lock_shared().ok()?;
-    Some(Some(file))
-}
-
 fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Option<Running> {
-    let lock = shared(&setup.lock)?;
     let folder = fresh_folder(&setup.fast)?;
     copy_seeds(setup, &folder, seeds);
-    drop(lock);
     let feed = folder.join("feed");
     std::fs::create_dir(&feed).ok()?;
     let temp = folder.join("temp");
@@ -1611,16 +1688,10 @@ impl Standby {
         if self.running.process.ended() {
             return true;
         }
-        let changed = |(path, stamp, hash): &Seed| {
-            let path = self.setup.work.join(path);
-            run::stamp(&path) != *stamp && std::fs::read(&path).map_or(true, |bytes| digest(&bytes) != *hash)
-        };
-        if self.seeds.iter().any(changed) {
+        let Some(current) = current_seed(&self.setup.seed_root).and_then(|dir| read_manifest(&dir)) else {
             return true;
-        }
-        let now = aux_files(&self.setup.work, &self.setup.folder, &self.setup.stem);
-        now.len() != self.seeds.len()
-            || !now.iter().all(|rel| self.seeds.iter().any(|(known, _, _)| known == rel))
+        };
+        current != self.seeds
     }
 
     fn others_changed(&self, saved: &[PathBuf]) -> Vec<PathBuf> {

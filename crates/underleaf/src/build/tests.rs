@@ -2279,3 +2279,52 @@ fn glimpse_cuts_inside_appendices_and_after_braced_if_macro() {
     assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
     same_as_exact(&target, &glimpse, "Yak");
 }
+
+#[test]
+fn standby_uses_private_seed_copy_during_build_and_cancel_restores_aux() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(24))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let aux = folder.path("p/main.aux");
+    let orig_aux = std::fs::read(&aux).unwrap();
+
+    // A standby can launch and produce a glimpse while the exact build lock is held.
+    let held = super::run::lock(&target, &Cancel::default()).unwrap();
+    assert!(target.building());
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark10x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse under lock");
+    drop(held);
+    same_as_exact(&target, &glimpse, "Zebra");
+    let orig_aux = std::fs::read(&aux).unwrap_or(orig_aux);
+
+    // Cancelling an exact build after main.aux is truncated restores the last finished .aux files.
+    let started = folder.path("started");
+    swap(&folder, "p/main.tex", "Zebra", "Yak");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "$pdflatex = 'internal slow %O %S';\nsub slow {{ open(my $f, '>', '{}'); print $f 'x'; close $f; open(my $g, '>', '{}'); close $g; exec('sleep', '30'); }}\n",
+            aux.display(),
+            started.display()
+        ),
+    );
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let building = scope.spawn(|| target.build(&Options::default(), &cancel));
+        let begun = Instant::now();
+        while !started.exists() && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.exists(), "custom pdflatex did not start");
+        assert_eq!(std::fs::read(&aux).unwrap(), b"x");
+        cancel.cancel();
+        assert!(matches!(building.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert_eq!(std::fs::read(&aux).unwrap(), orig_aux);
+
+    std::fs::remove_file(folder.path("p/latexmkrc")).unwrap();
+    let standby = ready(&target);
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse after cancel");
+    same_as_exact(&target, &glimpse, "Yak");
+}
