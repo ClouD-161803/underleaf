@@ -1,6 +1,6 @@
 # underleaf
 
-Edit TeX at unforeseen SPEED.
+Edit TeX at UNFORESEEN SPEED.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/ClouD-161803/underleaf/releases/download/readme-gif/underleaf-dark.gif">
@@ -17,20 +17,20 @@ Underleaf is a minimal, vim-first, and ridiculously fast LaTeX editor.
 
 Major features:
 
-- millisecond recompiles
-- full support of vim motions, including on the PDF panel
-- fast switch between source and PDF with the `Enter` key, at the CHARACTER resolution (as opposed to LINE, sorry Overleaf)
-- two zoom levels for the PDF: text width and page width. Why would you need anything else?
-- support for PDF in separate window
-- dynamic switching between light and dark themes for the PDF
-- a word count
+- millisecond recompiles;
+- full support of vim motions, including on the PDF panel;
+- fast switching between source and PDF with the `Enter` key, at the CHARACTER resolution (as opposed to LINE, sorry Overleaf);
+- two default zoom levels for the PDF: text width and page width (why would you need anything else?);
+- support for PDF in separate window;
+- dynamic switching between light and dark themes for the PDF;
+- a word count.
 
 Optionally, also:
 
-- spell checker
-- format-on-save
+- spell checker;
+- format-on-save.
 
-It is built on top of [Zed](https://github.com/zed-industries/zed).
+Underleaf is built on top of [Zed](https://github.com/zed-industries/zed).
 
 ## Why Zed
 
