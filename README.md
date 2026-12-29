@@ -70,7 +70,7 @@ You are good to go.
 
 ```json
 {
-  "context": "VimControl && vim_mode != operator && !menu && extension == tex",
+  "context": "VimControl && vim_mode != operator && !menu && !(extension == md || extension == markdown || extension == tex)",
   "bindings": {
     "j": ["workspace::SendKeystrokes", "g j"],
     "k": ["workspace::SendKeystrokes", "g k"]
