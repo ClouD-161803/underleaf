@@ -1,15 +1,48 @@
 # underleaf
 
-With underleaf, you read the PDF of a LaTeX paper in a native pane inside the Zed editor, beside the source file. You compile, navigate with vim motions, and jump between source and PDF in one window without a separate viewer.
+Edit TeX at unforeseen SPEED.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/ClouD-161803/underleaf/releases/download/readme-gif/underleaf-dark.gif">
   <img src="https://github.com/ClouD-161803/underleaf/releases/download/readme-gif/underleaf-light.gif" alt="A LaTeX paper in Zed, with the source on the left and its PDF on the right. A citation is followed and left again, an equation is edited and saved, and the contrast and fit buttons of the PDF are pressed.">
 </picture>
 
+## A few words
+
+Looking at the code is becoming a thing of the past. Let alone editing it manually. But there is one exception...
+
+LaTeX.
+
+Underleaf is a minimal, vim-first, and ridiculously fast LaTeX editor.
+
+Major features:
+
+- millisecond recompiles
+- full support of vim motions, including on the PDF panel
+- fast switch between source and PDF with the `Enter` key, at the CHARACTER resolution (as opposed to LINE, sorry Overleaf)
+- two zoom levels for the PDF: text width and page width. Why would you need anything else?
+- support for PDF in separate window
+- dynamic switching between light and dark themes for the PDF
+- a word count
+
+Optionally, also:
+
+- spell checker
+- format-on-save
+
+It is built on top of [Zed](https://github.com/zed-industries/zed).
+
+## Why Zed
+
+Zed is (was?) by far my favorite IDE (especially with the "disable AI" toggle turned ON). Unfortunately their team does not seem to want to support PDF rendering natively, or extensions that are not themes or language servers.
+
+You can therefore think of this repo as a Zed "LaTeX expansion pack".
+
+This repo does not contain the source code for Zed, which is instead fetched at install time at a fixed stable release version. It does also NOT create a second instance of Zed on your machine, it replaces it. Therefore, if you already use Zed and want the latest updates, I would not recommend using this tool, as I will NOT be updating it at every new Zed release.
+
 ## Install
 
-You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer.
+You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer if you already have it installed on your machine.
 
 ```bash
 git clone https://github.com/ClouD-161803/underleaf
@@ -17,48 +50,33 @@ cd underleaf
 ./install
 ```
 
-With `./install`, Zed is cloned into `build/zed`, patched from `patches/zed/`, and built. If `/Applications/Zed.app` is a stock Zed, the stock app is moved to `/Applications/Zed.app.stock`. The new app is placed at `/Applications/Zed.app` with the same name, bundle identifier, settings, and `zed` command.
+With `./install`, the source code for Zed is cloned into `./build/zed`, then built with underleaf on top. The new Zed app instance is placed at `/Applications/Zed.app` (the standard location, so if you already have Zed locally, it gets moved to `/Applications/Zed.app.stock`; your settings and config are carried over; to revert to your stock Zed you can always run `./install --restore`).
 
-Run `./install --restore` while Zed is closed to delete the underleaf app and move `/Applications/Zed.app.stock` back to `/Applications/Zed.app`.
-
-Zed's built-in updater is turned off at build time to prevent automatic updates from overwriting this build. To update, run `git pull` and `./install` again.
+Zed's built-in updater is turned off at build time to prevent automatic updates from overwriting this build. To update underleaf, run `git pull` and `./install` again.
 
 ## Usage
 
-When you open a folder under `~/git/overleaf/`, the PDF pane opens automatically to the right of the source. In any other folder, run `underleaf: open pdf` from the command palette.
+1. Open Zed (Spotlight, cli `zed` command, and standard double click all work);
+2. You will be prompted to enter your macOS password as this is a custom app. Enter it and press "Always allow";
+3. If you have never set up Zed before, you will land on an "Onboarding" page. You can import your VS Code keymaps and settings under "Base Keymap" and "Import Settings". Don't forget to toggle the "Vim Mode" switch ON.
+4. Open a LaTeX project (you can always clone an Overleaf project with their Git integration);
+5. Run `underleaf: open pdf` from the Zed command palette (`cmd-shift-p` if you have the VS Code keymaps).
 
-Press `Enter` in vim normal mode in a `.tex` file to jump to the matching character in the PDF. Press `Enter` in the PDF pane to jump back to the matching character in the source. You can also double-click in either pane to make the same jump.
+You are good to go.
 
-Every save or disk change in the paper folder starts a `latexmk` build. If a build fails, the last working PDF is kept in view. When you save with `cmd-s`, the page you edited is shown at once. Until the `latexmk` build finishes and replaces all pages, cross-references, citations, the table of contents, and page numbers may still be from the last build.
+6. (Optional, recommended) By default, `j` and `k` jump the whole unwrapped line (and hence the whole paragraph). You _could_ press `g j` and `g k` to jump one wrapped line at a time, at each press. Better, remap `j` and `k` to `g j` and `g k` for LaTeX and Markdown only. Run `zed: open keymap file` from the Zed command palette and add this block inside the outer `[ ]` brackets:
 
-Build files are written in the paper folder. In a Git repository they are listed in `.git/info/exclude`, hence they are ignored without a change to your `.gitignore`.
+```json
+{
+  "context": "VimControl && vim_mode != operator && !menu && extension == tex",
+  "bindings": {
+    "j": ["workspace::SendKeystrokes", "g j"],
+    "k": ["workspace::SendKeystrokes", "g k"]
+  }
+}
+```
 
-When you edit a figure file under `figures/`, the pane builds and shows this figure alone. Press `cmd-alt-p` to return to the whole paper.
-
-In a Git repository with an upstream branch, lines changed by coauthors since your last pull are marked with change bars in the PDF margin.
-
-Build errors, unbalanced delimiters and environments, undefined references and citations, and duplicate labels appear in Zed's diagnostics panel.
-
-With Zed's `latex` extension installed, misspelled words and errors of grammar, e.g. a doubled word, are underlined in the text of a `.tex` file while you type. Press `cmd-.` on an underlined word to choose a correction. Words are looked up in the American and British dictionaries of macOS, and sentences are read by its grammar checker, with which not every error is found. Both run on your machine, and nothing is sent over the network. Names that appear in the `.bib` files of the paper are accepted. Names of people are also accepted when they are written in full, e.g. Gabriel Melka, after an initial, or in a chain, e.g. Karush–Kuhn–Tucker. For any other word, choose "Add … to the dictionary" in the same menu. This dictionary is shared by all apps on your Mac. The preamble, tables, algorithms, and math are not checked.
-
-Click the contrast button in the toolbar to switch the PDF pane between light and dark mode. Text and vector figures are recolored while keeping hues, and raster images keep their original colors.
-
-## Keys
-
-| Key | Where | Action |
-|---|---|---|
-| `Enter` | `.tex` (vim normal) or PDF | Jump to the matching character on the other side |
-| `ctrl-w l`, `ctrl-w h` | Vim normal/visual or PDF | Focus the pane to the right or left |
-| `/` | PDF | Open find |
-| `g d` | PDF | Follow a reference, citation, or link under the caret |
-| `ctrl-o` | PDF | Return to the previous location in the PDF |
-| `v`, `y` | PDF | Toggle visual selection, copy the selection |
-| `cmd-r` | PDF | Save modified paper files and recompile |
-| `cmd-alt-p` | `.tex` or PDF | Return to the full paper |
-
-## Fix on save
-
-Mechanical fixes on save are not enabled automatically. Install Zed's `latex` extension first, then add this block to your Zed `settings.json`:
+7. (Optional, recommended) Install the Zed `latex` extension to enable the spell checker and format-on-save (for the latter, also add this block to your Zed `settings.json`):
 
 ```json
 "languages": {
@@ -74,22 +92,17 @@ Mechanical fixes on save are not enabled automatically. Install Zed's `latex` ex
 }
 ```
 
-With this setting enabled, `underleaf fix` edits only lines you changed since the last Git commit. Trailing spaces are removed, a plain space before `\ref` or `\cite` is replaced with `~`, `\ ` is added after `e.g.` and `i.e.`, and `...` is replaced with `\dots`.
+## Navigation
 
-## Command line
+- `Enter` to switch between source and PDF (double click also works);
+- `ctrl-w {h, l}` to toggle focus between `left, right` panels if you just want to switch focus without the cursor jumping at the character under it;
+- `cmd-s` (or equivalently `cmd-r`) to save and recompile, don't blink or you might miss it;
+- `/` to open "find". Yes, in either panel;
+- `g d` to follow a hyperlink... `ctrl-o` to go back;
+- the rest of vim motions work as usual
 
-Scripts and agents can call the `underleaf` binary directly.
+For the spell checker, on an underlined word, `cmd-.` opens the spell checking menu.
 
-```bash
-/Applications/Zed.app/Contents/MacOS/underleaf status [path]
-/Applications/Zed.app/Contents/MacOS/underleaf build [path]
-/Applications/Zed.app/Contents/MacOS/underleaf words [path]
-```
-
-The exit code is `0` when a build succeeded and `1` when it failed.
-
-## Scope and license
-
-The underleaf crates and `latexmk` do not make network requests. Zed's network features (calls, sign-in, and extensions) are left unchanged.
-
-underleaf is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE).
+## License
+ 
+[GPL-3.0-or-later](LICENSE).
