@@ -34,7 +34,7 @@ Underleaf is built on top of [Zed](https://github.com/zed-industries/zed).
 
 ## Why Zed
 
-Zed is (was?) by far my favorite IDE (especially with the "disable AI" toggle turned ON). Unfortunately their team does not seem to want to support PDF rendering natively, or extensions that are _not_ themes or language servers.
+Zed is (was?) by far my favorite IDE (especially with the "disable AI" toggle turned ON). Unfortunately their team does not seem to want to support PDF rendering, or extensions that are _not_ themes or language servers.
 
 You can therefore think of underleaf as a Zed "LaTeX expansion pack".
 
