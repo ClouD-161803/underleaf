@@ -27,12 +27,17 @@ const DROPPED: &[&str] = &[
     "file-line-error", "output-format", "draftmode",
 ];
 const ENGINES: &[&str] = &["pdflatex"];
+const OUTER: &[&str] = &["document", "appendix", "appendices", "subappendices"];
 const SETTINGS: &str = r"\pdfcompresslevel=0\pdfobjcompresslevel=0\AddToHook{begindocument/before}{\nofiles}";
 const FROZEN: &str = r"\PassOptionsToPackage{frozencache}{minted}";
 #[cfg(not(test))]
 const END: &str = "\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\end{document}\n";
 #[cfg(test)]
 const END: &str = "\\immediate\\write-1{underleaf-cut=\\the\\pdfelapsedtime}\\AddToHook{enddocument/end}{\\immediate\\write-1{underleaf-hooks=\\the\\pdfelapsedtime}}\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\end{document}\n";
+#[cfg(not(test))]
+const RAW_END: &str = "\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\par\\clearpage\\csname @@end\\endcsname\n";
+#[cfg(test)]
+const RAW_END: &str = "\\immediate\\write-1{underleaf-cut=\\the\\pdfelapsedtime}\\immediate\\write-1{underleaf-shipped=\\the\\ReadonlyShipoutCounter}\\par\\clearpage\\csname @@end\\endcsname\n";
 const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "global", "csname", "newcommand", "renewcommand", "providecommand"];
 const NAMED: &[&str] = &["currfile.sty", "import.sty", "standalone.sty", "standalone.cls", "subfiles.sty", "subfiles.cls"];
 const UNSAFE: &[char] = &['%', '"', '{', '}', '\\', '#'];
@@ -113,6 +118,7 @@ struct Process {
 
 static LIVE: Mutex<Vec<(i32, PathBuf)>> = Mutex::new(Vec::new());
 static HALTED: AtomicBool = AtomicBool::new(false);
+static PAGES_CACHE: Mutex<Option<(PathBuf, Stamp, Arc<Pages>)>> = Mutex::new(None);
 
 fn engines() -> MutexGuard<'static, Vec<(i32, PathBuf)>> {
     LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -215,7 +221,7 @@ struct Pipes {
 
 struct Fed {
     pipes: Pipes,
-    pages: Pages,
+    pages: Arc<Pages>,
 }
 
 struct Running {
@@ -505,6 +511,10 @@ fn group_name(bytes: &[u8], at: usize) -> Option<&str> {
 
 pub(super) fn depths(text: &str, start: i32) -> Vec<i32> {
     let live = live_kept(text);
+    depths_from_live(&live, start)
+}
+
+fn depths_from_live(live: &str, start: i32) -> Vec<i32> {
     let bytes = live.as_bytes();
     let mut out = vec![start];
     let mut depth = start;
@@ -544,7 +554,7 @@ pub(super) fn depths(text: &str, start: i32) -> Vec<i32> {
                 match word {
                     "begin" | "end" => {
                         let name = group_name(bytes, after);
-                        if name != Some("document") {
+                        if !name.is_some_and(|name| OUTER.contains(&name)) {
                             depth += if word == "begin" { 1 } else { -1 };
                         }
                         if let Some(name) = name {
@@ -555,7 +565,7 @@ pub(super) fn depths(text: &str, start: i32) -> Vec<i32> {
                     "begingroup" | "bgroup" if !was => depth += 1,
                     "endgroup" | "egroup" if !was => depth -= 1,
                     "fi" if !was => depth -= 1,
-                    word if word.starts_with("if") && !was && !BRACED.contains(&word) => depth += 1,
+                    word if word.starts_with("if") && !was && !BRACED.contains(&word) && bytes.get(after) != Some(&b'{') => depth += 1,
                     _ => {}
                 }
                 at = after;
@@ -742,6 +752,20 @@ fn send(file: &mut File, bytes: &[u8], watch: &Watch) -> Option<()> {
 
 fn write(file: &mut File, lines: &[Vec<u8>], watch: &Watch) -> Option<()> {
     send(file, &lines.concat(), watch)
+}
+
+fn pages_of_cached(synctex: &Path) -> Arc<Pages> {
+    let key = (real(synctex), run::stamp(synctex));
+    let mut guard = PAGES_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((path, stamp, pages)) = guard.as_ref()
+        && *path == key.0
+        && *stamp == key.1
+    {
+        return pages.clone();
+    }
+    let pages = Arc::new(pages_of(synctex));
+    *guard = Some((key.0, key.1, pages.clone()));
+    pages
 }
 
 fn pages_of(synctex: &Path) -> Pages {
@@ -1032,7 +1056,7 @@ fn launch(setup: &Setup, plan: &Plan, seeds: &mut Vec<Seed>, layout: bool) -> Op
                     end(watch.pid as i32);
                     return None;
                 };
-                Some(Fed { pipes, pages: if layout { pages_of(&synctex) } else { Pages::new() } })
+                Some(Fed { pipes, pages: if layout { pages_of_cached(&synctex) } else { Arc::new(Pages::new()) } })
             })
             .ok()?
     };
@@ -1118,13 +1142,12 @@ impl Layout<'_> {
         (line..len.max(line + 1)).find_map(|at| self.page(file, at)).or_else(|| (0..line).rev().find_map(|at| self.page(file, at)))
     }
 
-    fn nexts(&self, file: &Path, lines: &[Vec<u8>]) -> Vec<Option<u32>> {
-        let mut out = vec![None; lines.len() + 1];
-        for at in (0..lines.len()).rev() {
-            let here = self.page(file, at).or_else(|| input_name(&lines[at]).and_then(|name| resolve(self.folder, &name)).and_then(|path| self.first(&path)));
-            out[at] = here.or(out[at + 1]);
-        }
-        out
+    fn next_page(&self, file: &Path, lines: &[Vec<u8>], from: usize) -> Option<u32> {
+        (from..lines.len()).find_map(|at| {
+            self.page(file, at).or_else(|| {
+                input_name(&lines[at]).and_then(|name| resolve(self.folder, &name)).and_then(|path| self.first(&path))
+            })
+        })
     }
 }
 
@@ -1135,31 +1158,56 @@ struct Now {
 
 fn cut(plan: &Plan, now: &Now, from: Spot, layout: &Layout, last: u32, root: &Path) -> Option<Spot> {
     let begin = body(&now.root)?;
-    let depth = root_depths(&now.root);
-    let live = live(&text(&now.root));
-    let end = live.split_inclusive('\n').position(|line| line.contains("\\end{document}"))?;
     let child = plan.child.as_ref().zip(now.child.as_ref());
     if let (Some((inner, lines)), Spot::Child(start)) = (child, from) {
+        let depth = root_depths(&now.root);
         let inner_depth = depths(&text(lines), depth.get(inner.at).copied().unwrap_or(1));
-        let next = layout.nexts(&inner.path, lines);
         for at in start + 1..lines.len() {
-            if quiet(&inner_depth, lines, at) && next[at + 1].is_some_and(|page| page > last) {
+            if quiet(&inner_depth, lines, at) && layout.next_page(&inner.path, lines, at + 1).is_some_and(|page| page > last) {
                 return Some(Spot::Child(at));
             }
         }
     }
     let start = match (from, child) {
-        (Spot::Root(at), _) => at + 1,
-        (Spot::Child(_), Some((inner, _))) => inner.at + 1,
+        (Spot::Root(at), _) => (at + 1).max(begin),
+        (Spot::Child(_), Some((inner, _))) => (inner.at + 1).max(begin),
         (Spot::Child(_), None) => return None,
     };
-    let next = layout.nexts(root, &now.root);
-    for at in start.max(begin)..end {
-        if quiet(&depth, &now.root, at) && next[at + 1].is_some_and(|page| page > last) {
-            return Some(Spot::Root(at));
+    let warm_root = plan.child.is_none() && start >= plan.point && now.root.get(..plan.point) == plan.root.get(..plan.point);
+    let base = if warm_root { plan.point } else { begin };
+    let mut window_end = (start + 400).min(now.root.len());
+    loop {
+        let slice = &now.root[base..window_end];
+        let live = live_kept(&text(slice));
+        let depth = depths_from_live(&live, 0);
+        let end = live.split_inclusive('\n').position(|line| line.contains("\\end{document}")).unwrap_or(slice.len());
+        for rel in start.saturating_sub(base)..end {
+            let at = base + rel;
+            if quiet(&depth, slice, rel) && layout.next_page(root, &now.root, at + 1).is_some_and(|page| page > last) {
+                return Some(Spot::Root(at));
+            }
+        }
+        if end < slice.len() || window_end >= now.root.len() {
+            return None;
+        }
+        window_end = now.root.len();
+    }
+}
+
+fn in_outer(root: &[Vec<u8>], at: usize) -> bool {
+    let mut depth = 0i32;
+    for line in part(root, 0, at) {
+        if !line.windows(6).any(|window| window == b"append") {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line);
+        let line = uncomment(&line);
+        for name in &OUTER[1..] {
+            depth += line.matches(&format!("\\begin{{{name}}}")).count() as i32;
+            depth -= line.matches(&format!("\\end{{{name}}}")).count() as i32;
         }
     }
-    None
+    depth > 0
 }
 
 fn wait(process: &mut Process, cancel: &Cancel, until: Instant) -> Option<bool> {
@@ -1175,19 +1223,24 @@ fn wait(process: &mut Process, cancel: &Cancel, until: Instant) -> Option<bool> 
 fn relink(synctex: &Path, fifos: &[(PathBuf, PathBuf)]) -> Option<()> {
     let content = std::fs::read(synctex).ok()?;
     let mut out = Vec::with_capacity(content.len() + 256);
-    for line in content.split_inclusive(|byte| *byte == b'\n') {
-        let replaced = line.strip_prefix(b"Input:").and_then(|rest| {
-            let text = String::from_utf8_lossy(rest);
-            let (tag, path) = text.split_once(':')?;
-            let path = clean(Path::new(path.trim_end()));
-            let (_, real) = fifos.iter().find(|(fifo, _)| clean(fifo) == path)?;
-            Some(format!("Input:{tag}:{}\n", real.display()))
-        });
-        match replaced {
-            Some(line) => out.extend_from_slice(line.as_bytes()),
-            None => out.extend_from_slice(line),
+    let mut at = 0;
+    let mut copied = 0;
+    while at < content.len() {
+        let end = content[at..].iter().position(|&byte| byte == b'\n').map_or(content.len(), |n| at + n + 1);
+        if content[at..end].starts_with(b"Input:") {
+            let text = String::from_utf8_lossy(&content[at + 6..end]);
+            if let Some((tag, path)) = text.split_once(':') {
+                let path = clean(Path::new(path.trim_end()));
+                if let Some((_, real)) = fifos.iter().find(|(fifo, _)| clean(fifo) == path) {
+                    out.extend_from_slice(&content[copied..at]);
+                    out.extend_from_slice(format!("Input:{tag}:{}\n", real.display()).as_bytes());
+                    copied = end;
+                }
+            }
         }
+        at = end;
     }
+    out.extend_from_slice(&content[copied..]);
     let part = synctex.with_extension("part");
     std::fs::write(&part, out).ok()?;
     std::fs::rename(&part, synctex).ok()
@@ -1243,7 +1296,16 @@ fn feed_root(pipes: &mut Pipes, lines: &[Vec<u8>], from: usize, to: usize, extra
 fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) -> Option<Glimpse> {
     let Run { setup, plan, now, extras, cut, least, begun } = job;
     let watch = Watch { stop: running.stop.clone(), cancel: Some(cancel.clone()), until: begun + setup.patience, pid: running.process.child.id() };
-    let ending: Vec<u8> = if cut.is_some() { END.as_bytes().to_vec() } else { Vec::new() };
+    let cut_root = match (cut, &plan.child) {
+        (Some(Spot::Root(at)), _) => Some(at),
+        (Some(Spot::Child(_)), Some(inner)) => Some(inner.at),
+        _ => None,
+    };
+    let ending: Vec<u8> = match cut_root {
+        Some(at) if in_outer(&now.root, at) => RAW_END.as_bytes().to_vec(),
+        Some(_) => END.as_bytes().to_vec(),
+        None => Vec::new(),
+    };
     let root_end = match cut {
         Some(Spot::Root(at)) => at,
         _ => now.root.len(),
@@ -1321,7 +1383,116 @@ fn finish(job: Run, running: &mut Running, mut pipes: Pipes, cancel: &Cancel) ->
     Some(Glimpse { pdf, synctex, pages, seconds: begun.elapsed().as_secs_f32(), texts })
 }
 
+fn record_edit_target(setup: &Setup, plan: &Plan, now: &Now, begin: usize, edit: &Edit, changed: bool) {
+    if !changed || (real(&edit.file) == real(&setup.root) && edit.line < begin) {
+        return;
+    }
+    let target = if real(&edit.file) == real(&setup.root)
+        || plan.child.as_ref().is_some_and(|inner| inner.path == real(&edit.file))
+    {
+        Edit { file: edit.file.clone(), line: edit.line }
+    } else {
+        let Some(at) = input_of(&now.root, &setup.folder, &edit.file, begin) else { return };
+        Edit { file: setup.root.clone(), line: at }
+    };
+    let _ = std::fs::write(setup.fast.join("edit.json"), serde_json::to_vec(&target).unwrap_or_default());
+}
+
 impl Standby {
+    pub fn record_edit(&self, saved: &[PathBuf]) {
+        self.record_edit_from(saved, &[]);
+    }
+
+    pub fn record_edit_of(&self, texts: &[(PathBuf, String)]) {
+        let given: Vec<(PathBuf, &str)> = texts.iter().map(|(path, text)| (real(path), text.as_str())).collect();
+        self.record_edit_from(&[], &given);
+    }
+
+    fn read_now(&self, given: &[(PathBuf, &str)]) -> Option<Now> {
+        Some(Now {
+            root: read_lines(&real(&self.setup.root), given)?,
+            child: match &self.plan.child {
+                Some(inner) => Some(read_lines(&inner.path, given)?),
+                None => None,
+            },
+        })
+    }
+
+    fn first_spot(&self, now: &Now) -> (Option<Spot>, Spot, impl Fn(Spot) -> (usize, u8, usize) + use<>) {
+        let changed_root = first_change(&self.plan.root, &now.root);
+        let changed_child = match (&self.plan.child, &now.child) {
+            (Some(inner), Some(lines)) => first_change(&inner.lines, lines),
+            _ => None,
+        };
+        let at = self.plan.child.as_ref().map(|inner| inner.at);
+        let point = match at {
+            Some(_) => Spot::Child(self.plan.point),
+            None => Spot::Root(self.plan.point),
+        };
+        let order = move |spot: Spot| match (spot, at) {
+            (Spot::Root(line), Some(at)) if line > at => (line, 1, 0),
+            (Spot::Root(line), _) => (line, 0, 0),
+            (Spot::Child(line), at) => (at.unwrap_or(0), 1, line + 1),
+        };
+        let mut first: Option<Spot> = None;
+        for spot in [changed_root.map(Spot::Root), changed_child.map(Spot::Child)].into_iter().flatten() {
+            if first.is_none_or(|first| order(spot) < order(first)) {
+                first = Some(spot);
+            }
+        }
+        (first, point, order)
+    }
+
+    fn other_file(&self, saved: &[PathBuf], forced: Option<&PathBuf>, extras: &[Extra]) -> Option<PathBuf> {
+        let root = real(&self.setup.root);
+        forced.cloned().or_else(|| extras.first().map(|extra| extra.path.clone())).or_else(|| {
+            saved.iter().map(|path| real(path)).find(|path| {
+                *path != root && self.plan.child.as_ref().is_none_or(|inner| *path != inner.path) && path.extension().is_some_and(|ext| ext == "tex")
+            })
+        })
+    }
+
+    fn edit_target(&self, given: &[(PathBuf, &str)], kept: Option<&Kept>, first: Option<Spot>, forced: Option<&PathBuf>, other: Option<PathBuf>) -> Option<(Edit, bool)> {
+        let changed = first.is_some() || other.is_some();
+        let edit = match first.filter(|_| forced.is_none()) {
+            Some(Spot::Root(line)) => Edit { file: self.setup.root.clone(), line },
+            Some(Spot::Child(line)) => Edit { file: self.plan.child.as_ref()?.path.clone(), line },
+            None => match other {
+                Some(file) => {
+                    let new = read_lines(&file, given)?;
+                    let old = kept.and_then(|kept| kept.read(&file)).map(|bytes| lines(&bytes));
+                    let line = old.and_then(|old| first_change(&old, &new)).unwrap_or(0);
+                    Edit { file, line }
+                }
+                None => {
+                    let file = self.plan.child.as_ref().map_or(self.setup.root.clone(), |inner| inner.path.clone());
+                    Edit { file, line: self.plan.point }
+                }
+            },
+        };
+        Some((edit, changed))
+    }
+
+    fn record_edit_from(&self, saved: &[PathBuf], given: &[(PathBuf, &str)]) {
+        let Some(now) = self.read_now(given) else { return };
+        let root = real(&self.setup.root);
+        let fed = |path: &PathBuf| *path == root || self.plan.child.as_ref().is_some_and(|inner| *path == inner.path);
+        if saved.iter().map(|path| real(path)).any(|path| !fed(&path) && !self.setup.reads.contains(&path)) {
+            return;
+        }
+        let Some(begin) = body(&now.root) else { return };
+        let Some(extras) = extras_for(&self.setup, &self.plan, &now.root, given) else { return };
+        let (extras, earlier) = match extras {
+            Ok(extras) => (extras, None),
+            Err(path) => (Vec::new(), Some(path)),
+        };
+        let (first, _, _) = self.first_spot(&now);
+        let other = self.other_file(saved, earlier.as_ref(), &extras);
+        let kept = Kept::of(&self.setup.synctex);
+        let Some((edit, changed)) = self.edit_target(given, kept.as_ref(), first, earlier.as_ref(), other) else { return };
+        record_edit_target(&self.setup, &self.plan, &now, begin, &edit, changed);
+    }
+
     pub fn glimpse(self, saved: &[PathBuf], cancel: &Cancel) -> Option<Glimpse> {
         self.glimpse_from(saved, &[], cancel)
     }
@@ -1336,66 +1507,42 @@ impl Standby {
         if self.running.process.ended() {
             return None;
         }
-        let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
-        let now = Now {
-            root: read_lines(&real(&self.setup.root), given)?,
-            child: match &self.plan.child {
-                Some(inner) => Some(read_lines(&inner.path, given)?),
-                None => None,
-            },
-        };
+        let now = self.read_now(given)?;
         let root = real(&self.setup.root);
         let fed = |path: &PathBuf| *path == root || self.plan.child.as_ref().is_some_and(|inner| *path == inner.path);
         if saved.iter().map(|path| real(path)).any(|path| !fed(&path) && !self.setup.reads.contains(&path)) {
             return None;
         }
         let begin = body(&now.root)?;
+        let (extras, earlier) = match extras_for(&self.setup, &self.plan, &now.root, given)? {
+            Ok(extras) => (extras, None),
+            Err(path) => (Vec::new(), Some(path)),
+        };
+        let (first, point, order) = self.first_spot(&now);
+        let pre_other = self.other_file(saved, earlier.as_ref(), &extras);
+        let kept_files = Kept::of(&self.setup.synctex);
+        if let Some((pre_edit, pre_changed)) = self.edit_target(given, kept_files.as_ref(), first, earlier.as_ref(), pre_other) {
+            record_edit_target(&self.setup, &self.plan, &now, begin, &pre_edit, pre_changed);
+        }
+        let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
         let changed = self.others_changed(saved);
         let body_child = |path: &PathBuf| input_of(&now.root, &self.setup.folder, path, begin);
         if !changed.iter().all(|path| body_child(path).is_some()) {
             return None;
         }
-        let (extras, earlier) = match extras_for(&self.setup, &self.plan, &now.root, given)? {
-            Ok(extras) => (extras, None),
-            Err(path) => (Vec::new(), Some(path)),
-        };
         let forced = changed.iter().chain(earlier.iter()).min_by_key(|path| body_child(path)).cloned();
-        let changed_root = first_change(&self.plan.root, &now.root);
-        let changed_child = match (&self.plan.child, &now.child) {
-            (Some(inner), Some(lines)) => first_change(&inner.lines, lines),
-            _ => None,
-        };
         let at = self.plan.child.as_ref().map(|inner| inner.at);
-        let point = match at {
-            Some(_) => Spot::Child(self.plan.point),
-            None => Spot::Root(self.plan.point),
-        };
-        let order = |spot: Spot| match (spot, at) {
-            (Spot::Root(line), Some(at)) if line > at => (line, 1, 0),
-            (Spot::Root(line), _) => (line, 0, 0),
-            (Spot::Child(line), at) => (at.unwrap_or(0), 1, line + 1),
-        };
-        let mut first: Option<Spot> = None;
-        for spot in [changed_root.map(Spot::Root), changed_child.map(Spot::Child)].into_iter().flatten() {
-            if first.is_none_or(|first| order(spot) < order(first)) {
-                first = Some(spot);
-            }
-        }
         let warm = forced.is_none()
             && first.is_none_or(|first| match (first, at) {
                 (Spot::Root(line), Some(at)) => line > at,
                 (spot, _) => order(spot) >= order(point),
             });
-        let mut layout = Layout { pages: &pages, kept: Kept::of(&self.setup.synctex), folder: &self.setup.folder, shifts: HashMap::new() };
+        let mut layout = Layout { pages: &pages, kept: kept_files, folder: &self.setup.folder, shifts: HashMap::new() };
         layout.shift(&root, &now.root);
         if let (Some(inner), Some(lines)) = (&self.plan.child, &now.child) {
             layout.shift(&inner.path, lines);
         }
-        let other = forced.clone().or_else(|| extras.first().map(|extra| extra.path.clone())).or_else(|| {
-            saved.iter().map(|path| real(path)).find(|path| {
-                *path != real(&self.setup.root) && self.plan.child.as_ref().is_none_or(|inner| *path != inner.path) && path.extension().is_some_and(|ext| ext == "tex")
-            })
-        });
+        let other = self.other_file(saved, forced.as_ref(), &extras);
         let (edit, page, from) = match first.filter(|_| forced.is_none()) {
             Some(Spot::Root(line)) => {
                 (Edit { file: self.setup.root.clone(), line }, layout.near(&root, line, now.root.len()), Spot::Root(line))
@@ -1421,8 +1568,14 @@ impl Standby {
                 }
             },
         };
+        let changed_edit = first.is_some() || forced.is_some() || !extras.is_empty() || saved.iter().map(|path| real(path)).any(|path| {
+            path != root && self.plan.child.as_ref().is_none_or(|inner| path != inner.path) && path.extension().is_some_and(|ext| ext == "tex")
+        });
+        record_edit_target(&self.setup, &self.plan, &now, begin, &edit, changed_edit);
         let kept = |glimpse| {
-            let _ = std::fs::write(self.setup.fast.join("edit.json"), serde_json::to_vec(&edit).unwrap_or_default());
+            if changed_edit && real(&edit.file) != root {
+                let _ = std::fs::write(self.setup.fast.join("edit.json"), serde_json::to_vec(&edit).unwrap_or_default());
+            }
             glimpse
         };
         if warm {
@@ -1472,7 +1625,9 @@ impl Standby {
 
     fn others_changed(&self, saved: &[PathBuf]) -> Vec<PathBuf> {
         let fls = read(&self.running.folder.join(format!("{}.fls", self.setup.stem))).unwrap_or_default();
-        let read_paths = reads_of(&fls, &self.setup.folder);
+        let mut read_paths = reads_of(&fls, &self.setup.folder);
+        read_paths.sort();
+        read_paths.dedup();
         let fifos: Vec<PathBuf> = self.running.fifos.iter().map(|(fifo, _)| clean(fifo)).collect();
         let fast = clean(&self.running.folder);
         let ours = |path: &PathBuf| fifos.contains(path) || path.starts_with(&fast) || path.to_string_lossy().contains("/texmf");

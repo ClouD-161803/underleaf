@@ -2217,3 +2217,65 @@ fn a_standby_runs_tex_as_the_exact_build_did() {
         assert!(run(&target).ok);
     }
 }
+
+#[test]
+fn cancelled_and_failed_glimpses_record_the_edit_place() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(40))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let edit_path = target.folder().join("fast").join("main").join("edit.json");
+    let recorded_line = || -> usize {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&edit_path).unwrap()).unwrap();
+        json["line"].as_u64().unwrap() as usize
+    };
+    let text = std::fs::read_to_string(folder.path("p/main.tex")).unwrap();
+    let late_line = text.lines().position(|line| line.contains("Mark35x3")).unwrap();
+
+    // A cancelled glimpse still records the edited body line.
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark35x3", "Zebra");
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &cancel), None);
+    assert_eq!(recorded_line(), late_line);
+
+    // A failed glimpse (TeX error) still records the edited body line so the next standby parks there.
+    let earlier_line = text.lines().position(|line| line.contains("Mark20x3")).unwrap();
+    let standby = ready(&target);
+    assert!(standby.point() > 100, "{}", standby.point());
+    swap(&folder, "p/main.tex", "Mark20x3", "\\nosuchtide");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+    assert_eq!(recorded_line(), earlier_line);
+
+    // A preamble edit does not overwrite edit.json.
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "\\usepackage{natbib}", "\\usepackage{natbib}\n% note");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+    assert_eq!(recorded_line(), earlier_line);
+}
+
+#[test]
+fn glimpse_cuts_inside_appendices_and_after_braced_if_macro() {
+    let main = format!(
+        "\\documentclass{{article}}\n\\usepackage{{appendix}}\n\\newcommand{{\\ifarxiv}}[2]{{#1}}\n\\begin{{document}}\n\\ifarxiv{{Yes}}{{No}}\n\n{}\\begin{{appendices}}\n{}\\end{{appendices}}\n\\end{{document}}\n",
+        paragraphs(20),
+        paragraphs(24).replace("Mark", "App"),
+    );
+    let folder = Folder::with(&[("p/main.tex", &main)]);
+    let target = folder.target("p/main.tex");
+    let pages = texts(run(&target).pdf.as_ref().unwrap()).len();
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "App8x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("first appendix glimpse");
+    assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
+    same_as_exact(&target, &glimpse, "Zebra");
+
+    let standby = ready(&target);
+    assert!(standby.point() > 150, "expected engine to park inside appendices, got {}", standby.point());
+    swap(&folder, "p/main.tex", "App8x5", "Yak");
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("warm appendix glimpse");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
+    same_as_exact(&target, &glimpse, "Yak");
+}
