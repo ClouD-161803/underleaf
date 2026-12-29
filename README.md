@@ -54,7 +54,7 @@ With `./install`, the source code for Zed is cloned into `./build/zed`, then bui
 
 Zed's built-in updater is turned off at build time to prevent automatic updates from overwriting this build. To update underleaf, run `git pull` and `./install` again.
 
-## Usage
+## Setup
 
 1. Open Zed (Spotlight, cli `zed` command, and standard double click all work);
 2. You will be prompted to enter your macOS password as this is a custom app. Enter it and press "Always allow";
