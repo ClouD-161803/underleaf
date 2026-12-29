@@ -42,7 +42,7 @@ This repo does not contain the source code for Zed, which is instead fetched at 
 
 ## Install
 
-You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer if you already have it installed on your machine.
+You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer if you already have it installed on your machine. Then:
 
 ```bash
 git clone https://github.com/ClouD-161803/underleaf
