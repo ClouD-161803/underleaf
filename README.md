@@ -52,7 +52,9 @@ cd underleaf
 
 With `./install`, the source code for Zed is cloned into `./build/zed`, then built with underleaf on top. The new Zed app instance is placed at `/Applications/Zed.app` (the standard location, so if you already have Zed locally, it gets moved to `/Applications/Zed.app.stock`; your settings and config are carried over; to revert to your stock Zed you can always run `./install --restore`).
 
-Zed's built-in updater is turned off at build time to prevent automatic updates from overwriting this build. To update underleaf, run `git pull` and `./install` again.
+Zed's built-in updater is turned off at build time to prevent automatic updates from overwriting this build.
+
+To update underleaf, run `git pull` and `./install` again.
 
 ## Setup
 
