@@ -622,21 +622,30 @@ impl Paper {
         let brings = served.is_some_and(|keyed| keyed.texts.iter().any(|(path, _)| saved.contains(path)));
         let clean = brings && state == Some(Some(true));
         let pending = !clean && state.is_some_and(|state| state.is_some());
+        let unkeyed = self
+            .preparing
+            .as_ref()
+            .filter(|(made, _)| served.is_none() && self.matches_disk(made, &saved, told, cx))
+            .map(|(made, _)| made.clone());
         let ready = self.prepared.as_ref().filter(|prepared| {
             let covered = prepared.texts.iter().all(|(path, _)| saved.contains(path));
-            served.is_none() && covered && !saved.is_empty() && self.on_disk(&prepared.texts, if told { &saved } else { &[] }, cx) == Some(true)
+            served.is_none()
+                && unkeyed.is_none()
+                && covered
+                && !saved.is_empty()
+                && self.matches_disk(&prepared.texts, &saved, told, cx)
         });
         let ready = ready.map(|prepared| prepared.pdf.clone());
-        let matched = clean || pending || ready.is_some();
+        let matched = clean || pending || unkeyed.is_some() || ready.is_some();
         if let Some(pdf) = ready {
             self.show(pdf, cx);
         }
-        let beside = flying && (clean || pending);
+        let beside = (flying && (clean || pending)) || unkeyed.is_some();
         self.run(saved, matched, beside, cx);
         self.keyed = match keyed {
             Some(keyed) if clean => Some(Keyed { saved: true, _expire: Task::ready(()), ..keyed }),
             Some(keyed) if pending => Some(keyed),
-            _ => None,
+            _ => unkeyed.map(|texts| Keyed { texts, shown: false, saved: true, _expire: Task::ready(()) }),
         };
     }
 
@@ -855,6 +864,20 @@ impl Paper {
             clean &= saved.contains(path) || !buffer.is_dirty();
         }
         Some(clean)
+    }
+
+    fn matches_disk(&self, texts: &Texts, saved: &[PathBuf], told: bool, cx: &App) -> bool {
+        let buffers: Vec<_> = self.buffers.iter().filter_map(WeakEntity::upgrade).collect();
+        texts.iter().all(|(path, text)| {
+            let Some(buffer) = buffers.iter().find(|buffer| tex_of(buffer.read(cx), cx).as_ref() == Some(path)) else {
+                return false;
+            };
+            let buffer = buffer.read(cx);
+            alike(&buffer.text(), text)
+                && ((told && saved.contains(path))
+                    || !buffer.is_dirty()
+                    || std::fs::read_to_string(path).ok().is_some_and(|disk| alike(&disk, text)))
+        })
     }
 
     fn resume(&mut self, cx: &mut Context<Self>) {

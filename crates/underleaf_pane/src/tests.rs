@@ -3164,3 +3164,36 @@ async fn a_file_touched_outside_shows_no_unsaved_page(cx: &mut TestAppContext) {
     assert!(shown.iter().all(|(_, _, words)| !words.contains("TidesWe")), "{shown:?}");
 }
 
+#[gpui::test]
+async fn a_save_without_the_key_during_a_prepare_keeps_it_and_shows_its_page(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
+    type_in(&editor, "Tides ", cx);
+    let shown = loads(&paper, cx);
+    let held = paper.update(cx, |paper, _| paper.hold());
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.is_preparing() && paper.waits())).await;
+    let builds = paper.read_with(cx, |paper, _| paper.builds());
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let saving = editor.update_in(cx, |editor, window, cx| {
+        editor.save(SaveOptions::default(), project, window, cx)
+    });
+    let start = Instant::now();
+    while paper.read_with(cx, |paper, _| paper.builds() == builds) {
+        if !cx.executor().tick() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() < PATIENCE);
+    }
+    assert!(paper.read_with(cx, |paper, _| paper.is_preparing() && paper.state() == BuildState::Building));
+    drop(held);
+    glimpsed(&paper, cx);
+    saving.await.unwrap();
+    rebuilt(&paper, cx).await;
+    let shown = shown.borrow();
+    assert!(!shown.is_empty());
+    let (glimpse, _, words) = &shown[0];
+    assert!(glimpse, "{shown:?}");
+    assert!(words.contains("TidesWepresent"), "{words}");
+}
+
