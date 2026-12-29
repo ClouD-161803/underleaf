@@ -799,12 +799,16 @@ impl Paper {
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
+        self.wake_with(Vec::new(), cx);
+    }
+
+    fn wake_with(&mut self, texts: Texts, cx: &mut Context<Self>) {
         let held = self.standby.take();
         let (target, options, cancel) = (self.target.clone(), self.options, Cancel::default());
         let stop = cancel.clone();
         let standby = guarded(cx, move || {
             let held = held.filter(|held| held.options == options && !held.standby.stale());
-            held.or_else(|| (!stop.cancelled()).then(|| engine(&target, options, &Vec::new())).flatten())
+            held.or_else(|| (!stop.cancelled()).then(|| engine(&target, options, &texts)).flatten())
         });
         let task = cx.spawn(async move |this, cx| {
             let standby = standby.await;
@@ -815,6 +819,21 @@ impl Paper {
             .ok();
         });
         self.waking = Some(Job { cancel, _task: task });
+    }
+
+    fn position_standby(&mut self, cx: &mut Context<Self>) {
+        if self.standby.is_none() {
+            return;
+        }
+        let texts = self.texts(cx);
+        if texts.is_empty() {
+            return;
+        }
+        let advanced = self.standby.as_mut().is_some_and(|engine| engine.standby.advance(&texts));
+        if !advanced {
+            discard(self.standby.take(), cx);
+            self.wake_with(texts, cx);
+        }
     }
 
     fn adopt(&mut self, next: Option<Engine>, builds: usize, cx: &mut Context<Self>) {
@@ -853,6 +872,10 @@ impl Paper {
         if stale {
             discard(self.prepared.take(), cx);
             cx.emit(PaperEvent::Prepared);
+        }
+        let first = self.pause.is_none();
+        if first {
+            self.position_standby(cx);
         }
         self.pause = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
@@ -921,6 +944,14 @@ impl Paper {
         let made = self.prepared.as_ref().is_some_and(|prepared| prepared.texts == texts);
         let hidden = !self.view.as_ref().and_then(WeakEntity::upgrade).is_some_and(|view| seen(&view, cx));
         if texts.is_empty() || made || hidden || self.refused.as_ref() == Some(&texts) || self.pdf.is_none() {
+            return;
+        }
+        self.position_standby(cx);
+        if self.keyed.is_none() && self.standby.as_ref().is_some_and(|engine| engine.standby.is_catching_up()) {
+            self.pause = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                this.update(cx, |this, cx| this.prepare(cx)).ok();
+            }));
             return;
         }
         let Some(Engine { standby, .. }) = self.standby.take() else {

@@ -3251,3 +3251,30 @@ async fn a_cold_glimpse_runs_beside_the_exact_build_and_three_quick_saves_each_s
     }
 }
 
+#[gpui::test]
+async fn typing_moves_standby_forward_and_restarts_on_upward_edit(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
+    assert!(paper.read_with(cx, |paper, _| paper.has_standby()));
+    edit_buffer(&editor, "\\end{document}", "\nLater note.\n\n\\end{document}", cx);
+    assert!(paper.read_with(cx, |paper, _| paper.has_standby()));
+    prepared(&paper, cx).await;
+    save(&workspace, &editor, cx).await;
+    rebuilt(&paper, cx).await;
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.has_standby())).await;
+
+    let shown = loads(&paper, cx);
+    edit_buffer(&editor, "We present", "Early We present", cx);
+    prepared(&paper, cx).await;
+    save(&workspace, &editor, cx).await;
+    rebuilt(&paper, cx).await;
+    let shown = shown.borrow();
+    assert!(shown.iter().any(|(glimpse, _, words)| *glimpse && words.contains("EarlyWepresent")), "{shown:?}");
+    let start = Instant::now();
+    while engines(&folder) != 1 {
+        assert!(start.elapsed() < Duration::from_secs(5), "{}", engines(&folder));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
