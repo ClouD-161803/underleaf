@@ -42,7 +42,7 @@ This repo does not contain the source code for Zed, which is instead fetched at 
 
 ## Install
 
-You need macOS on Apple silicon, Rust (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer if you already have it installed on your machine. Then:
+You need macOS on Apple silicon, [Rust](https://rust-lang.org/tools/install/) (`rustup`), and a TeX distribution with `latexmk` and `synctex`. Quit Zed before running the installer if you already have it installed on your machine. Then:
 
 ```bash
 git clone https://github.com/ClouD-161803/underleaf
@@ -76,7 +76,7 @@ You are good to go.
 }
 ```
 
-7. (Optional, recommended) Install the Zed `latex` extension to enable the spell checker and format-on-save (for the latter, also add this block to your Zed `settings.json`):
+7. (Optional, recommended) Install the Zed `latex` extension (`cmd-shift-x` with the VS Code keymaps) to enable the spell checker and format-on-save (for the latter, also add this block to your Zed `settings.json`):
 
 ```json
 "languages": {
