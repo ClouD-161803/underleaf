@@ -2388,12 +2388,14 @@ fn early_edit_restarts_cold_without_waiting_for_late_prefix() {
     assert_eq!(recorded_line(), late_line);
     swap(&folder, "p/main.tex", "\\usepackage{natbib}\n% note", "\\usepackage{natbib}");
 
-    // An earlier body edit restarts cold without waiting for the late prefix.
+    // An earlier body edit restarts cold without waiting for the late prefix, and cuts early even after an unbuilt late edit.
     let standby = target.standby(&Options::default()).expect("standby");
+    swap(&folder, "p/main.tex", "Mark55x3", "Zebra");
     swap(&folder, "p/main.tex", "Mark2x1", "Yak");
     super::fast::COLD.with(|cold| cold.set(false));
     let glimpse = standby.glimpse(std::slice::from_ref(&main_path), &Cancel::default()).expect("cold early glimpse");
     assert!(super::fast::COLD.with(|cold| cold.get()));
+    assert!(glimpse.pages < 5, "expected early cut, got {} pages", glimpse.pages);
     assert_eq!(recorded_line(), early_line);
     same_as_exact(&target, &glimpse, "Yak");
 }

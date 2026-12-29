@@ -1234,8 +1234,10 @@ impl Shift {
             line
         } else if line >= self.new {
             line - self.new + self.old
+        } else if self.new >= self.old {
+            line.saturating_sub(self.new - self.old).max(self.same)
         } else {
-            self.same
+            line.min(self.old)
         }
     }
 }
@@ -1739,22 +1741,64 @@ impl Standby {
         self.glimpse_from(&[], &given, cancel)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_edit(
-        &self,
-        saved: &[PathBuf],
-        given: &[(PathBuf, &str)],
-        now: &Now,
-        begin: usize,
-        first: Option<Spot>,
-        forced: Option<&PathBuf>,
-        extras: &[Extra],
-        point: Spot,
-        order: &impl Fn(Spot) -> (usize, u8, usize),
-        layout: &mut Layout<'_>,
-    ) -> Option<(Edit, Option<u32>, Spot, bool)> {
+    fn glimpse_from(mut self, saved: &[PathBuf], given: &[(PathBuf, &str)], cancel: &Cancel) -> Option<Glimpse> {
+        let begun = Instant::now();
+        if self.running.process.ended() {
+            return None;
+        }
+        let now = self.read_now(given)?;
         let root = real(&self.setup.root);
-        let other = self.other_file(saved, forced, extras);
+        let fed = |path: &PathBuf| *path == root || self.plan.child.as_ref().is_some_and(|inner| *path == inner.path);
+        if saved.iter().map(|path| real(path)).any(|path| !fed(&path) && !self.setup.reads.contains(&path)) {
+            return None;
+        }
+        let begin = body(&now.root)?;
+        let (extras, earlier) = match extras_for(&self.setup, &self.plan, &now.root, given)? {
+            Ok(extras) => (extras, None),
+            Err(path) => (Vec::new(), Some(path)),
+        };
+        let (first, point, order) = self.first_spot(&now);
+        let pre_other = self.other_file(saved, earlier.as_ref(), &extras);
+        let kept_files = Kept::of(&self.setup.synctex);
+        let at = self.plan.child.as_ref().map(|inner| inner.at);
+        let pre_warm = earlier.is_none()
+            && first.is_none_or(|first| match (first, at) {
+                (Spot::Root(line), Some(at)) => line > at,
+                (spot, _) => order(spot) >= order(point),
+            });
+        let (pipes, pages, forced) = if !pre_warm {
+            if first.is_some_and(|first| matches!(first, Spot::Root(line) if line < begin)) {
+                return None;
+            }
+            if let Some((pre_edit, pre_changed)) = self.edit_target(given, kept_files.as_ref(), first, earlier.as_ref(), pre_other) {
+                record_edit_target(&self.setup, &self.plan, &now, begin, &pre_edit, pre_changed);
+            }
+            if cancel.cancelled() {
+                return None;
+            }
+            self.running.stop.store(true, Ordering::Relaxed);
+            self.running.feed.take();
+            self.running.process.finish();
+            (None, pages_of_cached(&self.setup.synctex), earlier)
+        } else {
+            if let Some((pre_edit, pre_changed)) = self.edit_target(given, kept_files.as_ref(), first, earlier.as_ref(), pre_other) {
+                record_edit_target(&self.setup, &self.plan, &now, begin, &pre_edit, pre_changed);
+            }
+            let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
+            let changed = self.others_changed(saved);
+            let body_child = |path: &PathBuf| input_of(&now.root, &self.setup.folder, path, begin);
+            if !changed.iter().all(|path| body_child(path).is_some()) {
+                return None;
+            }
+            let forced = changed.iter().chain(earlier.iter()).min_by_key(|path| body_child(path)).cloned();
+            (Some(pipes), pages, forced)
+        };
+        let mut layout = Layout { pages: &pages, kept: kept_files, folder: &self.setup.folder, shifts: HashMap::new() };
+        layout.shift(&root, &now.root);
+        if let (Some(inner), Some(lines)) = (&self.plan.child, &now.child) {
+            layout.shift(&inner.path, lines);
+        }
+        let other = self.other_file(saved, forced.as_ref(), &extras);
         let (edit, page, from) = match first.filter(|_| forced.is_none()) {
             Some(Spot::Root(line)) => {
                 (Edit { file: self.setup.root.clone(), line }, layout.near(&root, line, now.root.len()), Spot::Root(line))
@@ -1783,110 +1827,6 @@ impl Standby {
         let changed_edit = first.is_some() || forced.is_some() || !extras.is_empty() || saved.iter().map(|path| real(path)).any(|path| {
             path != root && self.plan.child.as_ref().is_none_or(|inner| path != inner.path) && path.extension().is_some_and(|ext| ext == "tex")
         });
-        Some((edit, page, from, changed_edit))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_cold(
-        &self,
-        now_root: &Lines,
-        given: &[(PathBuf, &str)],
-        edit: &Edit,
-        page: Option<u32>,
-        from: Spot,
-        layout: &Layout<'_>,
-        root: &Path,
-        begun: Instant,
-        cancel: &Cancel,
-    ) -> Option<Glimpse> {
-        #[cfg(test)]
-        COLD.with(|cold| cold.set(true));
-        let plan = Plan { point: 0, ..plan_for(&self.setup, now_root.clone(), Some(edit), given)? };
-        let Ok(extras) = extras_for(&self.setup, &plan, &plan.root, given)? else { return None };
-        let now = Now { root: plan.root.clone(), child: plan.child.as_ref().map(|inner| inner.lines.clone()) };
-        let from = match (&plan.child, edit) {
-            (Some(_), edit) => Spot::Child(edit.line),
-            (None, edit) if real(&edit.file) == real(&self.setup.root) => Spot::Root(edit.line),
-            _ => from,
-        };
-        let mut seeds = Vec::new();
-        let mut running = launch(&self.setup, &plan, &mut seeds, false)?;
-        let fed = take(&mut running, cancel, begun + self.setup.patience)?;
-        let cut = cut_after(&plan, &now, from, layout, page, root);
-        let job = Run { setup: &self.setup, plan: &plan, now: &now, extras: &extras, cut, least: page, begun };
-        finish(job, &mut running, fed.pipes, cancel)
-    }
-
-    fn glimpse_from(mut self, saved: &[PathBuf], given: &[(PathBuf, &str)], cancel: &Cancel) -> Option<Glimpse> {
-        let begun = Instant::now();
-        if self.running.process.ended() {
-            return None;
-        }
-        let now = self.read_now(given)?;
-        let root = real(&self.setup.root);
-        let fed = |path: &PathBuf| *path == root || self.plan.child.as_ref().is_some_and(|inner| *path == inner.path);
-        if saved.iter().map(|path| real(path)).any(|path| !fed(&path) && !self.setup.reads.contains(&path)) {
-            return None;
-        }
-        let begin = body(&now.root)?;
-        let (extras, earlier) = match extras_for(&self.setup, &self.plan, &now.root, given)? {
-            Ok(extras) => (extras, None),
-            Err(path) => (Vec::new(), Some(path)),
-        };
-        let (first, point, order) = self.first_spot(&now);
-        let pre_other = self.other_file(saved, earlier.as_ref(), &extras);
-        let kept_files = Kept::of(&self.setup.synctex);
-        let at = self.plan.child.as_ref().map(|inner| inner.at);
-        let pre_warm = earlier.is_none()
-            && first.is_none_or(|first| match (first, at) {
-                (Spot::Root(line), Some(at)) => line > at,
-                (spot, _) => order(spot) >= order(point),
-            });
-        if !pre_warm {
-            if first.is_some_and(|first| matches!(first, Spot::Root(line) if line < begin)) {
-                return None;
-            }
-            if let Some((pre_edit, pre_changed)) = self.edit_target(given, kept_files.as_ref(), first, earlier.as_ref(), pre_other) {
-                record_edit_target(&self.setup, &self.plan, &now, begin, &pre_edit, pre_changed);
-            }
-            if cancel.cancelled() {
-                return None;
-            }
-            self.running.stop.store(true, Ordering::Relaxed);
-            self.running.feed.take();
-            self.running.process.finish();
-            let pages = pages_of_cached(&self.setup.synctex);
-            let mut layout = Layout { pages: &pages, kept: kept_files, folder: &self.setup.folder, shifts: HashMap::new() };
-            layout.shift(&root, &now.root);
-            if let (Some(inner), Some(lines)) = (&self.plan.child, &now.child) {
-                layout.shift(&inner.path, lines);
-            }
-            let (edit, page, from, changed_edit) = self.resolve_edit(saved, given, &now, begin, first, earlier.as_ref(), &extras, point, &order, &mut layout)?;
-            record_edit_target(&self.setup, &self.plan, &now, begin, &edit, changed_edit);
-            let kept = |glimpse| {
-                if changed_edit && real(&edit.file) != root {
-                    write_edit(&self.setup.fast, &edit);
-                }
-                glimpse
-            };
-            return self.run_cold(&now.root, given, &edit, page, from, &layout, &root, begun, cancel).map(kept);
-        }
-        if let Some((pre_edit, pre_changed)) = self.edit_target(given, kept_files.as_ref(), first, earlier.as_ref(), pre_other) {
-            record_edit_target(&self.setup, &self.plan, &now, begin, &pre_edit, pre_changed);
-        }
-        let Fed { pipes, pages } = take(&mut self.running, cancel, begun + self.setup.patience)?;
-        let changed = self.others_changed(saved);
-        let body_child = |path: &PathBuf| input_of(&now.root, &self.setup.folder, path, begin);
-        if !changed.iter().all(|path| body_child(path).is_some()) {
-            return None;
-        }
-        let forced = changed.iter().chain(earlier.iter()).min_by_key(|path| body_child(path)).cloned();
-        let mut layout = Layout { pages: &pages, kept: kept_files, folder: &self.setup.folder, shifts: HashMap::new() };
-        layout.shift(&root, &now.root);
-        if let (Some(inner), Some(lines)) = (&self.plan.child, &now.child) {
-            layout.shift(&inner.path, lines);
-        }
-        let (edit, page, from, changed_edit) = self.resolve_edit(saved, given, &now, begin, first, forced.as_ref(), &extras, point, &order, &mut layout)?;
         record_edit_target(&self.setup, &self.plan, &now, begin, &edit, changed_edit);
         let kept = |glimpse| {
             if changed_edit && real(&edit.file) != root {
@@ -1894,15 +1834,32 @@ impl Standby {
             }
             glimpse
         };
-        if forced.is_none() {
-            let cut = cut_after(&self.plan, &now, from, &layout, page, &root);
-            let job = Run { setup: &self.setup, plan: &self.plan, now: &now, extras: &extras, cut, least: page, begun };
-            return finish(job, &mut self.running, pipes, cancel).map(kept);
+        if let Some(pipes) = pipes {
+            if forced.is_none() {
+                let cut = cut_after(&self.plan, &now, from, &layout, page, &root);
+                let job = Run { setup: &self.setup, plan: &self.plan, now: &now, extras: &extras, cut, least: page, begun };
+                return finish(job, &mut self.running, pipes, cancel).map(kept);
+            }
+            drop(pipes);
+            self.running.stop.store(true, Ordering::Relaxed);
+            self.running.process.finish();
         }
-        drop(pipes);
-        self.running.stop.store(true, Ordering::Relaxed);
-        self.running.process.finish();
-        self.run_cold(&now.root, given, &edit, page, from, &layout, &root, begun, cancel).map(kept)
+        #[cfg(test)]
+        COLD.with(|cold| cold.set(true));
+        let plan = Plan { point: 0, ..plan_for(&self.setup, now.root.clone(), Some(&edit), given)? };
+        let Ok(extras) = extras_for(&self.setup, &plan, &plan.root, given)? else { return None };
+        let now = Now { root: plan.root.clone(), child: plan.child.as_ref().map(|inner| inner.lines.clone()) };
+        let from = match (&plan.child, &edit) {
+            (Some(_), edit) => Spot::Child(edit.line),
+            (None, edit) if real(&edit.file) == real(&self.setup.root) => Spot::Root(edit.line),
+            _ => from,
+        };
+        let mut seeds = Vec::new();
+        let mut running = launch(&self.setup, &plan, &mut seeds, false)?;
+        let fed = take(&mut running, cancel, begun + self.setup.patience)?;
+        let cut = cut_after(&plan, &now, from, &layout, page, &root);
+        let job = Run { setup: &self.setup, plan: &plan, now: &now, extras: &extras, cut, least: page, begun };
+        finish(job, &mut running, fed.pipes, cancel).map(kept)
     }
 
     pub fn stale(&self) -> bool {
