@@ -2217,3 +2217,185 @@ fn a_standby_runs_tex_as_the_exact_build_did() {
         assert!(run(&target).ok);
     }
 }
+
+#[test]
+fn cancelled_and_failed_glimpses_record_the_edit_place() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(40))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let edit_path = target.folder().join("fast").join("main").join("edit.json");
+    let recorded_line = || -> usize {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&edit_path).unwrap()).unwrap();
+        json["line"].as_u64().unwrap() as usize
+    };
+    let text = std::fs::read_to_string(folder.path("p/main.tex")).unwrap();
+    let late_line = text.lines().position(|line| line.contains("Mark35x3")).unwrap();
+
+    // A cancelled glimpse still records the edited body line.
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark35x3", "Zebra");
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &cancel), None);
+    assert_eq!(recorded_line(), late_line);
+
+    // A failed glimpse (TeX error) still records the edited body line so the next standby parks there.
+    let earlier_line = text.lines().position(|line| line.contains("Mark20x3")).unwrap();
+    let standby = ready(&target);
+    assert!(standby.point() > 100, "{}", standby.point());
+    swap(&folder, "p/main.tex", "Mark20x3", "\\nosuchtide");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+    assert_eq!(recorded_line(), earlier_line);
+
+    // A preamble edit does not overwrite edit.json.
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "\\usepackage{natbib}", "\\usepackage{natbib}\n% note");
+    assert_eq!(standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()), None);
+    assert_eq!(recorded_line(), earlier_line);
+}
+
+#[test]
+fn glimpse_cuts_inside_appendices_and_after_braced_if_macro() {
+    let main = format!(
+        "\\documentclass{{article}}\n\\usepackage{{appendix}}\n\\newcommand{{\\ifarxiv}}[2]{{#1}}\n\\begin{{document}}\n\\ifarxiv{{Yes}}{{No}}\n\n{}\\begin{{appendices}}\n{}\\end{{appendices}}\n\\end{{document}}\n",
+        paragraphs(20),
+        paragraphs(24).replace("Mark", "App"),
+    );
+    let folder = Folder::with(&[("p/main.tex", &main)]);
+    let target = folder.target("p/main.tex");
+    let pages = texts(run(&target).pdf.as_ref().unwrap()).len();
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "App8x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("first appendix glimpse");
+    assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
+    same_as_exact(&target, &glimpse, "Zebra");
+
+    let standby = ready(&target);
+    assert!(standby.point() > 150, "expected engine to park inside appendices, got {}", standby.point());
+    swap(&folder, "p/main.tex", "App8x5", "Yak");
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("warm appendix glimpse");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    assert!(glimpse.pages < pages, "{} of {pages}", glimpse.pages);
+    same_as_exact(&target, &glimpse, "Yak");
+}
+
+#[test]
+fn standby_uses_private_seed_copy_during_build_and_cancel_restores_aux() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(24))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let aux = folder.path("p/main.aux");
+    let orig_aux = std::fs::read(&aux).unwrap();
+
+    // A standby can launch and produce a glimpse while the exact build lock is held.
+    let held = super::run::lock(&target, &Cancel::default()).unwrap();
+    assert!(target.building());
+    let standby = ready(&target);
+    swap(&folder, "p/main.tex", "Mark10x3", "Zebra");
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse under lock");
+    drop(held);
+    same_as_exact(&target, &glimpse, "Zebra");
+    let orig_aux = std::fs::read(&aux).unwrap_or(orig_aux);
+
+    // Cancelling an exact build after main.aux is truncated restores the last finished .aux files.
+    let started = folder.path("started");
+    swap(&folder, "p/main.tex", "Zebra", "Yak");
+    folder.write(
+        "p/latexmkrc",
+        &format!(
+            "$pdflatex = 'internal slow %O %S';\nsub slow {{ open(my $f, '>', '{}'); print $f 'x'; close $f; open(my $g, '>', '{}'); close $g; exec('sleep', '30'); }}\n",
+            aux.display(),
+            started.display()
+        ),
+    );
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let building = scope.spawn(|| target.build(&Options::default(), &cancel));
+        let begun = Instant::now();
+        while !started.exists() && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.exists(), "custom pdflatex did not start");
+        assert_eq!(std::fs::read(&aux).unwrap(), b"x");
+        cancel.cancel();
+        assert!(matches!(building.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert_eq!(std::fs::read(&aux).unwrap(), orig_aux);
+
+    std::fs::remove_file(folder.path("p/latexmkrc")).unwrap();
+    let standby = ready(&target);
+    let glimpse = standby.glimpse(&[folder.path("p/main.tex")], &Cancel::default()).expect("glimpse after cancel");
+    same_as_exact(&target, &glimpse, "Yak");
+}
+
+#[test]
+fn standby_advances_forward_without_restarting_and_flags_upward_edits() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(60))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let edit_path = target.folder().join("fast").join("main").join("edit.json");
+    let recorded_line = || -> usize {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&edit_path).unwrap()).unwrap();
+        json["line"].as_u64().unwrap() as usize
+    };
+    let main_path = folder.path("p/main.tex");
+    let main = std::fs::read_to_string(&main_path).unwrap();
+    let early_line = main.lines().position(|line| line.contains("Mark2x1")).unwrap();
+    let late_line = main.lines().position(|line| line.contains("Mark55x3")).unwrap();
+
+    let mut standby = ready(&target);
+    assert!(standby.point() < 20, "{}", standby.point());
+    let late_texts = [(main_path.clone(), main.replacen("Mark55x3", "Zebra", 1))];
+    assert!(standby.advance(&late_texts));
+    standby.ready();
+    assert!(standby.point() > 300, "{}", standby.point());
+    assert_eq!(recorded_line(), late_line);
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse_of(&late_texts, &Cancel::default()).expect("warm advanced glimpse");
+    assert!(!super::fast::COLD.with(|cold| cold.get()));
+    std::fs::write(&main_path, &late_texts[0].1).unwrap();
+    same_as_exact(&target, &glimpse, "Zebra");
+
+    let mut standby = ready(&target);
+    assert!(standby.point() > 300, "{}", standby.point());
+    let early_texts = [(main_path.clone(), late_texts[0].1.replacen("Mark2x1", "Yak", 1))];
+    assert!(!standby.advance(&early_texts));
+    assert_eq!(recorded_line(), early_line);
+}
+
+#[test]
+fn early_edit_restarts_cold_without_waiting_for_late_prefix() {
+    let folder = Folder::with(&[("p/main.tex", &long_paper(60))]);
+    let target = folder.target("p/main.tex");
+    assert!(run(&target).ok);
+    let edit_path = target.folder().join("fast").join("main").join("edit.json");
+    let recorded_line = || -> usize {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&edit_path).unwrap()).unwrap();
+        json["line"].as_u64().unwrap() as usize
+    };
+    let main_path = folder.path("p/main.tex");
+    let main = std::fs::read_to_string(&main_path).unwrap();
+    let late_line = main.lines().position(|line| line.contains("Mark55x3")).unwrap();
+    let early_line = main.lines().position(|line| line.contains("Mark2x1")).unwrap();
+    std::fs::create_dir_all(edit_path.parent().unwrap()).unwrap();
+    std::fs::write(&edit_path, serde_json::json!({"file": main_path, "line": late_line}).to_string()).unwrap();
+
+    // A preamble edit while catching up returns None without touching edit.json.
+    let standby = target.standby(&Options::default()).expect("standby");
+    swap(&folder, "p/main.tex", "\\usepackage{natbib}", "\\usepackage{natbib}\n% note");
+    assert_eq!(standby.glimpse(std::slice::from_ref(&main_path), &Cancel::default()), None);
+    assert_eq!(recorded_line(), late_line);
+    swap(&folder, "p/main.tex", "\\usepackage{natbib}\n% note", "\\usepackage{natbib}");
+
+    // An earlier body edit restarts cold without waiting for the late prefix, and cuts early even after an unbuilt late edit.
+    let standby = target.standby(&Options::default()).expect("standby");
+    swap(&folder, "p/main.tex", "Mark55x3", "Zebra");
+    swap(&folder, "p/main.tex", "Mark2x1", "Yak");
+    super::fast::COLD.with(|cold| cold.set(false));
+    let glimpse = standby.glimpse(std::slice::from_ref(&main_path), &Cancel::default()).expect("cold early glimpse");
+    assert!(super::fast::COLD.with(|cold| cold.get()));
+    assert!(glimpse.pages < 5, "expected early cut, got {} pages", glimpse.pages);
+    assert_eq!(recorded_line(), early_line);
+    same_as_exact(&target, &glimpse, "Yak");
+}

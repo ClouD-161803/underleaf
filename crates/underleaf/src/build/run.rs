@@ -710,6 +710,7 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     let begun = Instant::now();
     let began = nanos(SystemTime::now());
     let old = load(target);
+    let old_seconds = old.as_ref().map_or(0.0, |old| old.outcome.seconds);
     let stem = stem(target);
     let folder = target.root.parent().unwrap_or(Path::new("/")).to_path_buf();
     let wrapper = match &target.figure {
@@ -753,7 +754,16 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         wrapper,
         passed: false,
     };
-    let result = attempts(&job, &mut place, cancel)?;
+    let result = match attempts(&job, &mut place, cancel) {
+        Ok(result) => result,
+        Err(Error::Cancelled) => {
+            if in_place {
+                super::fast::restore_seeds(&home, &stem, &job.out);
+            }
+            return Err(Error::Cancelled);
+        }
+        Err(error) => return Err(error),
+    };
     let fls_out = if in_place { fls_outputs(&folder, &stem) } else { Vec::new() };
     if in_place {
         ensure_git_excluded(&folder, &stem, &fls_out, hand_bbl);
@@ -818,5 +828,8 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
     };
     let state = State { outcome: outcome.clone(), options: *options, good, published, sources };
     save(&state_path(target), &state)?;
+    if result.ok && in_place {
+        super::fast::snapshot(target, &job.out, &folder, &home, &stem, outcome.seconds, old_seconds, &latexmk);
+    }
     Ok(outcome)
 }
