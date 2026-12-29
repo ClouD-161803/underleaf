@@ -59,7 +59,7 @@ Zed's built-in updater is turned off at build time to prevent automatic updates 
 1. Open Zed (Spotlight, cli `zed` command, and standard double click all work);
 2. You will be prompted to enter your macOS password as this is a custom app. Enter it and press "Always allow";
 3. If you have never set up Zed before, you will land on an "Onboarding" page. You can import your VS Code keymaps and settings under "Base Keymap" and "Import Settings". Don't forget to toggle the "Vim Mode" switch ON.
-4. Open a LaTeX project (you can always clone an Overleaf project with their Git integration);
+4. Open a LaTeX project (you can always clone an Overleaf project with their [Git integration](https://docs.overleaf.com/integrations-and-add-ons/git-integration-and-github-synchronization/git-integration));
 5. Run `underleaf: open pdf` from the Zed command palette (`cmd-shift-p` if you have the VS Code keymaps).
 
 You are good to go.
