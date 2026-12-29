@@ -207,6 +207,7 @@ pub struct Paper {
     early: Option<Pdf>,
     standby: Option<Engine>,
     waking: Option<Job>,
+    glimpsing: Option<Job>,
     settling: Option<Task<()>>,
     edited: Vec<PathBuf>,
     buffers: Vec<WeakEntity<Buffer>>,
@@ -326,6 +327,7 @@ impl Paper {
         cx.on_app_quit(|this, cx| {
             this.cancel.cancel();
             this.waking = None;
+            this.glimpsing = None;
             this.preparing = None;
             cx.background_executor().timer(STOP)
         })
@@ -337,6 +339,7 @@ impl Paper {
             early: None,
             standby: None,
             waking: None,
+            glimpsing: None,
             settling: None,
             edited: Vec::new(),
             buffers: Vec::new(),
@@ -660,6 +663,7 @@ impl Paper {
         self.pause = None;
         self.keyed = None;
         self.builds += 1;
+        let builds = self.builds;
         discard(self.prepared.take(), cx);
         self.fault = None;
         self.cancel.cancel();
@@ -673,6 +677,7 @@ impl Paper {
         let seen = self.pdf.as_ref().and_then(|pdf| pdf.written);
         let text_box = self.pdf.as_ref().map(|pdf| pdf.text_box);
         self.waking = None;
+        self.glimpsing = None;
         let fast = self.standby.take();
         let (fast, idle) = if matched {
             self.standby = fast;
@@ -687,16 +692,30 @@ impl Paper {
         {
             self.glimpses += fast.is_some() as usize;
         }
-        let glimpse = fast.map(|Engine { standby, .. }| {
-            let (target, cancel) = (target.clone(), cancel.clone());
-            guarded(cx, move || {
-                let glimpse = shield::run(|| standby.glimpse(&saved, &cancel)).flatten();
-                let early = glimpse.filter(|_| !cancel.cancelled());
-                let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
-                let next = (!cancel.cancelled()).then(|| engine(&target, options, &Vec::new()));
-                Some((early, next.flatten()))
-            })
-        });
+        if let Some(Engine { standby, .. }) = fast {
+            let (target, stop) = (target.clone(), Cancel::default());
+            let glimpse_cancel = stop.clone();
+            let (next_tx, next_rx) = oneshot::channel();
+            let task = guarded(cx, move || {
+                shield::run(|| standby.record_edit(&saved));
+                let next = (!stop.cancelled()).then(|| engine(&target, options, &Vec::new())).flatten();
+                let _ = next_tx.send(next);
+                if stop.cancelled() {
+                    return None;
+                }
+                let glimpse = shield::run(|| standby.glimpse(&saved, &stop)).flatten();
+                let early = glimpse.filter(|_| !stop.cancelled());
+                early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten())
+            });
+            let glimpsing_task = cx.spawn(async move |this, cx| {
+                if let Ok(next) = next_rx.await {
+                    this.update(cx, |this, cx| this.adopt(next, builds, cx)).ok();
+                }
+                let early = task.await;
+                this.update(cx, |this, cx| this.glimpsed(builds, early, cx)).ok();
+            });
+            self.glimpsing = Some(Job { cancel: glimpse_cancel, _task: glimpsing_task });
+        }
         let build = move || {
             let root = target.root.clone();
             let found = std::thread::spawn(move || found(&root));
@@ -709,11 +728,6 @@ impl Paper {
             }))
         };
         self.work = Some(cx.spawn(async move |this, cx| {
-            if let Some(glimpse) = glimpse {
-                let (early, next) = glimpse.await.unwrap_or((None, None));
-                this.update(cx, |this, cx| this.glimpsed(early, next, cx))
-                    .ok();
-            }
             let build = cx.background_spawn(async move { shield::run(build).flatten() });
             let result = build.await;
             this.update(cx, |this, cx| match result {
@@ -727,6 +741,7 @@ impl Paper {
                         .map_or(text::FAULT.into(), |error| error.to_string());
                     log::error!("{fault}");
                     this.fault = Some(fault.clone());
+                    this.glimpsing = None;
                     this.keyed = None;
                     this.forget_early(false, cx);
                     this.set_state(BuildState::Failed, cx);
@@ -737,13 +752,11 @@ impl Paper {
         }));
     }
 
-    fn glimpsed(&mut self, early: Option<Early>, next: Option<Engine>, cx: &mut Context<Self>) {
-        if self.cancel.cancelled() {
-            discard(next, cx);
+    fn glimpsed(&mut self, builds: usize, early: Option<Early>, cx: &mut Context<Self>) {
+        self.glimpsing = None;
+        if self.cancel.cancelled() || self.builds != builds || self.state != BuildState::Building {
             return;
         }
-        self.keep(next, cx);
-        self.waking = None;
         if let Some(pdf) = early.and_then(|early| self.join(early, cx)) {
             self.show(pdf, cx);
         }
@@ -802,6 +815,18 @@ impl Paper {
             .ok();
         });
         self.waking = Some(Job { cancel, _task: task });
+    }
+
+    fn adopt(&mut self, next: Option<Engine>, builds: usize, cx: &mut Context<Self>) {
+        let usable = (builds == self.builds || self.state == BuildState::Building)
+            && self.standby.is_none()
+            && next.as_ref().is_some_and(|next| next.options == self.options);
+        if usable {
+            self.keep(next, cx);
+            self.waking = None;
+        } else {
+            discard(next, cx);
+        }
     }
 
     fn keep(&mut self, next: Option<Engine>, cx: &mut Context<Self>) {
@@ -907,25 +932,33 @@ impl Paper {
         }
         let (target, options, cancel) = (self.target.clone(), self.options, Cancel::default());
         let (given, stop, builds) = (texts.clone(), cancel.clone(), self.builds);
+        let (next_tx, next_rx) = oneshot::channel();
         let task = guarded(cx, move || {
             let cancel = stop;
+            shield::run(|| standby.record_edit_of(&given));
+            let next = (!cancel.cancelled()).then(|| engine(&target, options, &given)).flatten();
+            let _ = next_tx.send(next);
+            if cancel.cancelled() {
+                return None;
+            }
             let glimpse = shield::run(|| standby.glimpse_of(&given, &cancel)).flatten();
             let early = glimpse.filter(|_| !cancel.cancelled());
-            let early = early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten());
-            let next = (!cancel.cancelled()).then(|| engine(&target, options, &given));
-            Some((early, next.flatten()))
+            early.and_then(|glimpse| shield::run(|| open(glimpse)).flatten())
         });
         let made = texts.clone();
         #[cfg(test)]
         let gate = self.gate.take();
         let landing = cx.spawn(async move |this, cx| {
-            let (early, next) = task.await.unwrap_or((None, None));
+            if let Ok(next) = next_rx.await {
+                this.update(cx, |this, cx| this.adopt(next, builds, cx)).ok();
+            }
+            let early = task.await;
             #[cfg(test)]
             if let Some(gate) = gate {
                 this.update(cx, |this, _| this.waits = true).ok();
                 gate.await.ok();
             }
-            this.update(cx, |this, cx| this.landed(made, builds, early, next, cx)).ok();
+            this.update(cx, |this, cx| this.landed(made, builds, early, cx)).ok();
         });
         self.preparing = Some((texts, Job { cancel, _task: landing }));
     }
@@ -935,7 +968,6 @@ impl Paper {
         texts: Texts,
         builds: usize,
         early: Option<Early>,
-        next: Option<Engine>,
         cx: &mut Context<Self>,
     ) {
         self.preparing = None;
@@ -947,12 +979,6 @@ impl Paper {
         let building = self.state == BuildState::Building;
         let keyed = self.keyed.as_mut().filter(|keyed| same(&keyed.texts, &texts) && (current || !fresh && building));
         let wanted = keyed.map(|keyed| keyed.shown = true).is_some();
-        if fresh {
-            self.keep(next, cx);
-            self.waking = None;
-        } else {
-            discard(next, cx);
-        }
         let early = early.filter(|_| current || wanted);
         if let Some(pdf) = early.and_then(|early| self.join(early, cx)) {
             if wanted {
@@ -1053,6 +1079,7 @@ impl Paper {
             BuildState::Failed
         };
         self.outcome = Some(outcome);
+        self.glimpsing = None;
         self.keyed = None;
         self.publish_findings(cx);
         let loaded = pdf.is_some();
