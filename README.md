@@ -38,7 +38,7 @@ Zed is (was?) by far my favorite IDE (especially with the "disable AI" toggle tu
 
 You can therefore think of underleaf as a Zed "LaTeX expansion pack".
 
-This repo does not contain the source code for Zed, which is instead fetched at install time at a fixed stable release version. It does also NOT create a second instance of Zed on your machine, it replaces it. Therefore, if you already use Zed and want the latest updates, I would not recommend using this tool, as I will NOT be updating it at every new Zed release.
+This repo does not contain the source code for Zed, which is instead fetched at install time at a fixed stable release version. Installing underleaf does NOT create a second instance of Zed on your machine, it replaces it. Therefore, if you already use Zed and want the latest updates, I would not recommend using this tool, as I will NOT be updating it at every new Zed release.
 
 ## Install
 
