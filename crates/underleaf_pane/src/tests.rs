@@ -3252,6 +3252,37 @@ async fn a_cold_glimpse_runs_beside_the_exact_build_and_three_quick_saves_each_s
 }
 
 #[gpui::test]
+async fn an_undo_saved_during_a_build_stays_on_the_page(cx: &mut TestAppContext) {
+    let (folder, paper, _view, mut window) = standing(cx).await;
+    let cx = &mut window;
+    let root = edit(&folder, "We present", "Tides We present");
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+
+    let (rc, started) = (folder.root().with_file_name("latexmkrc"), folder.root().with_file_name("started"));
+    let held = "$pdflatex = 'internal held %O %S';\nsub held { system('pdflatex', @_); open(my $f, '>', 'started'); close $f; exec('sleep', '30'); }\n";
+    std::fs::write(&rc, held).unwrap();
+    let (target, cancel) = (build::paper(&folder.root()), build::Cancel::default());
+    std::thread::scope(|scope| {
+        let building = scope.spawn(|| target.build(&build::Options::default(), &cancel));
+        let start = Instant::now();
+        while !started.exists() && start.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        assert!(matches!(building.join().unwrap(), Err(build::Error::Cancelled)));
+    });
+    std::fs::remove_file(&rc).unwrap();
+
+    let root = edit(&folder, "Tides We present", "We present");
+    let shown = loads(&paper, cx);
+    paper.update(cx, |paper, cx| paper.build_saved(&[root], cx));
+    wait(cx, |cx| paper.read_with(cx, |paper, _| paper.state() == BuildState::Ready)).await;
+    let page = words(&paper, 0, cx);
+    assert!(page.contains("AbstractWepresent"), "{page}");
+    assert!(shown.borrow().iter().all(|(_, _, words)| !words.contains("TidesWepresent")), "{:?}", shown.borrow());
+}
+
+#[gpui::test]
 async fn typing_moves_standby_forward_and_restarts_on_upward_edit(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (workspace, editor, _, paper, cx) = editing(&folder, cx).await;
