@@ -42,6 +42,7 @@ const SKIPPED: &[&str] = &["newif", "let", "def", "gdef", "edef", "xdef", "globa
 const NAMED: &[&str] = &["currfile.sty", "import.sty", "standalone.sty", "standalone.cls", "subfiles.sty", "subfiles.cls"];
 const UNSAFE: &[char] = &['%', '"', '{', '}', '\\', '#'];
 const NOISE: &[&str] = &["synctex", "fls", "fdb_latexmk", "blg", "log"];
+const BUILT: &[&str] = &["pdf", "synctex.gz", "fls", "log", "blg", "fdb_latexmk"];
 const AUX: &[&str] = &[
     "aux", "bbl", "bcf", "brf", "idx", "ilg", "ind", "lof", "lot", "nav", "out", "run.xml", "snm", "thm", "toc",
     "vrb", "glo", "gls", "acn", "acr", "alg", "ist", "los", "pyg", "mtc", "ptc", "cb", "cb2",
@@ -972,7 +973,9 @@ pub(super) fn snapshot(
     if let Ok(bytes) = serde_json::to_vec(&manifest) {
         let _ = std::fs::write(dir.join("manifest.json"), bytes);
     }
-    let _ = std::fs::copy(work_real.join(format!("{stem}.fls")), dir.join("fls"));
+    for kind in BUILT {
+        let _ = std::fs::copy(work_real.join(format!("{stem}.{kind}")), dir.join(kind));
+    }
     let path = run::search_path(latexmk);
     let source = target.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let transcript = read(&home.join(format!("{stem}.txt"))).unwrap_or_default();
@@ -999,17 +1002,27 @@ pub(super) fn snapshot(
     }
 }
 
-pub(super) fn restore_seeds(home: &Path, stem: &str, work: &Path) {
+pub(super) fn restore_seeds(home: &Path, stem: &str, work: &Path, hand_bbl: bool) {
     let Some(seed_gen) = current_seed(&seed_root(home, stem)) else { return };
     let files_dir = seed_gen.join("files");
     let mut files = BTreeSet::new();
     walk_dir(&files_dir, &files_dir, &mut files);
+    if hand_bbl {
+        files.remove(Path::new(&format!("{stem}.bbl")));
+    }
     for rel in files {
         let dst = work.join(&rel);
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::copy(files_dir.join(&rel), &dst);
+    }
+    for kind in BUILT {
+        let (src, dst) = (seed_gen.join(kind), work.join(format!("{stem}.{kind}")));
+        if src.is_file() {
+            let _ = std::fs::remove_file(&dst);
+            let _ = std::fs::copy(src, dst);
+        }
     }
 }
 

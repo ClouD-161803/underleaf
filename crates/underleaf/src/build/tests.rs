@@ -2399,3 +2399,133 @@ fn early_edit_restarts_cold_without_waiting_for_late_prefix() {
     assert_eq!(recorded_line(), early_line);
     same_as_exact(&target, &glimpse, "Yak");
 }
+
+const HELD: &str = "$pdflatex = 'internal held %O %S';\nsub held { MADE open(my $f, '>', 'STARTED'); close $f; exec('sleep', '30'); }\n";
+const WHOLE: &str = "system('pdflatex', @_);";
+const TORN: &str = "open(my $p, '>', \"$aux_dir/$root_filename.pdf\"); print $p '%PDF-1.5'; close $p;";
+
+fn stopped(folder: &Folder, target: &Target, made: &str) {
+    let started = folder.path("started");
+    let _ = std::fs::remove_file(&started);
+    folder.write("p/latexmkrc", &HELD.replace("MADE", made).replace("STARTED", &started.display().to_string()));
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let building = scope.spawn(|| target.build(&Options::default(), &cancel));
+        let begun = Instant::now();
+        while !started.exists() && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        assert!(matches!(building.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert!(started.exists());
+    std::fs::remove_file(folder.path("p/latexmkrc")).unwrap();
+}
+
+fn shows(outcome: &Outcome, word: &str) -> bool {
+    assert!(outcome.ok, "{outcome:?}");
+    texts(outcome.pdf.as_ref().unwrap()).iter().any(|text| text.contains(word))
+}
+
+#[test]
+fn an_undo_after_a_cancelled_build_shows_the_text_again() {
+    for made in [WHOLE, TORN] {
+        let folder = Folder::with(&[("p/main.tex", &long_paper(24))]);
+        let target = folder.target("p/main.tex");
+        let first = run(&target);
+        let pdf = first.pdf.clone().unwrap();
+        let written = pdf.metadata().unwrap().modified().unwrap();
+
+        swap(&folder, "p/main.tex", "Mark10x3", "Zebra");
+        stopped(&folder, &target, made);
+        assert!(crate::pdf::Document::open(&folder.path("p/main.pdf")).is_ok(), "{made}");
+
+        swap(&folder, "p/main.tex", "Zebra", "Mark10x3");
+        let undone = run(&target);
+        assert!(shows(&undone, "Mark10x3") && !shows(&undone, "Zebra"), "{made}");
+        assert_eq!(texts(&folder.path("p/main.pdf")), texts(&pdf));
+        assert_eq!(undone.findings, first.findings);
+
+        let transcript = std::fs::read_to_string(target.folder().join("main.txt")).unwrap();
+        assert!(!transcript.contains("Running 'pdflatex"), "{transcript}");
+        assert_eq!(pdf.metadata().unwrap().modified().unwrap(), written);
+
+        swap(&folder, "p/main.tex", "Mark10x3", "Zebra");
+        stopped(&folder, &target, made);
+        assert!(shows(&run(&target), "Zebra"), "{made}");
+    }
+}
+
+#[test]
+fn an_undo_after_a_cancelled_build_of_a_figure_shows_it_again() {
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{figure}\n\\end{document}\n"),
+        ("p/figure.tex", "Walrus\n"),
+    ]);
+    let target = Target { figure: Some(folder.path("p/figure.tex")), ..folder.target("p/main.tex") };
+    assert!(shows(&run(&target), "Walrus"));
+    folder.write("p/figure.tex", "Zebra\n");
+    stopped(&folder, &target, WHOLE);
+    folder.write("p/figure.tex", "Walrus\n");
+    assert!(shows(&run(&target), "Walrus"));
+}
+
+#[test]
+fn a_hand_written_bbl_is_not_undone_by_a_cancel() {
+    let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} Walrus\n\\end{thebibliography}\n";
+    let folder = Folder::with(&[
+        ("p/main.tex", "\\documentclass{article}\n\\begin{document}\n\\cite{a}\n\\input{main.bbl}\n\\end{document}\n"),
+        ("p/main.bbl", bbl),
+    ]);
+    let target = folder.target("p/main.tex");
+    assert!(shows(&run(&target), "Walrus"));
+    let edited = bbl.replace("Walrus", "Zebra");
+    folder.write("p/main.bbl", &edited);
+    stopped(&folder, &target, WHOLE);
+    assert_eq!(std::fs::read_to_string(folder.path("p/main.bbl")).unwrap(), edited);
+    assert!(shows(&run(&target), "Zebra"));
+}
+
+#[test]
+fn an_undo_after_a_build_that_hangs_shows_the_text_again() {
+    let folder = Folder::with(&[("p/main.tex", &PLAIN.replace("hello", "Walrus"))]);
+    let target = folder.target("p/main.tex");
+    assert!(shows(&run(&target), "Walrus"));
+    swap(&folder, "p/main.tex", "Walrus", "Zebra");
+    folder.write("p/latexmkrc", &HELD.replace("MADE", WHOLE).replace("STARTED", &folder.path("started").display().to_string()));
+    let outcome = super::run::build_within(&target, &Options::default(), &Cancel::default(), Duration::from_secs(5)).unwrap();
+    assert!(!outcome.ok && folder.path("started").exists());
+    std::fs::remove_file(folder.path("p/latexmkrc")).unwrap();
+    swap(&folder, "p/main.tex", "Zebra", "Walrus");
+    assert!(shows(&run(&target), "Walrus"));
+}
+
+#[test]
+fn an_undo_after_a_killed_process_shows_the_text_again() {
+    if std::env::var_os("UNDERLEAF_APART").is_some() {
+        let base = PathBuf::from(std::env::var_os("UNDERLEAF_BASE").unwrap());
+        let _ = run(&paper(&base.join("p/main.tex")).within(&base.join("cache")));
+        return;
+    }
+    let folder = Folder::with(&[("p/main.tex", &PLAIN.replace("hello", "Walrus"))]);
+    let target = folder.target("p/main.tex");
+    assert!(shows(&run(&target), "Walrus"));
+    swap(&folder, "p/main.tex", "Walrus", "Zebra");
+    let started = folder.path("started");
+    folder.write("p/latexmkrc", &HELD.replace("MADE", WHOLE).replace("STARTED", &started.display().to_string()));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "build::tests::an_undo_after_a_killed_process_shows_the_text_again", "--nocapture"])
+        .env("UNDERLEAF_APART", "1")
+        .env("UNDERLEAF_BASE", folder.path(""))
+        .spawn()
+        .unwrap();
+    while !started.exists() {
+        assert!(child.try_wait().unwrap().is_none(), "the build ended before it was killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(folder.path("p/latexmkrc")).unwrap();
+    swap(&folder, "p/main.tex", "Zebra", "Walrus");
+    assert!(shows(&run(&target), "Walrus"));
+}

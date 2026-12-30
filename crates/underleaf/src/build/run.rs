@@ -130,7 +130,7 @@ pub fn building(target: &Target) -> bool {
     }
 }
 
-pub struct Lock(pub File);
+pub struct Lock(pub File, bool);
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -138,9 +138,14 @@ impl Drop for Lock {
     }
 }
 
+fn unfinished(path: &Path) -> Option<(i32, i32)> {
+    let ids: Vec<i32> = read(path)?.split_whitespace().filter_map(|id| id.parse().ok()).collect();
+    let &[parent, group] = ids.as_slice() else { return None };
+    Some((parent, group))
+}
+
 fn stray(path: &Path) {
-    let ids: Vec<i32> = read(path).unwrap_or_default().split_whitespace().filter_map(|id| id.parse().ok()).collect();
-    let &[parent, group] = ids.as_slice() else { return };
+    let Some((parent, group)) = unfinished(path) else { return };
     if parent <= 0 || group <= 1 || unsafe { libc::kill(parent, 0) } == 0 {
         return;
     }
@@ -155,8 +160,9 @@ pub fn lock(target: &Target, cancel: &Cancel) -> Result<Lock, Error> {
     loop {
         match file.try_lock() {
             Ok(()) => {
+                let left = unfinished(&path).is_some();
                 std::fs::write(&path, std::process::id().to_string())?;
-                return Ok(Lock(file));
+                return Ok(Lock(file, left));
             }
             Err(TryLockError::WouldBlock) if cancel.cancelled() => return Err(Error::Cancelled),
             Err(TryLockError::WouldBlock) => {
@@ -754,16 +760,26 @@ pub fn build_within(target: &Target, options: &Options, cancel: &Cancel, limit: 
         wrapper,
         passed: false,
     };
+    let undo = || {
+        sweep(&job.out, &stem, false);
+        if in_place {
+            super::fast::restore_seeds(&home, &stem, &job.out, hand_bbl);
+        }
+    };
+    if held.1 {
+        undo();
+    }
     let result = match attempts(&job, &mut place, cancel) {
         Ok(result) => result,
         Err(Error::Cancelled) => {
-            if in_place {
-                super::fast::restore_seeds(&home, &stem, &job.out);
-            }
+            undo();
             return Err(Error::Cancelled);
         }
         Err(error) => return Err(error),
     };
+    if !result.ok && Instant::now() >= job.until {
+        sweep(&job.out, &stem, false);
+    }
     let fls_out = if in_place { fls_outputs(&folder, &stem) } else { Vec::new() };
     if in_place {
         ensure_git_excluded(&folder, &stem, &fls_out, hand_bbl);
